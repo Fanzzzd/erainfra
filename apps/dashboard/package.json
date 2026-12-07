@@ -18,21 +18,21 @@
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "convex": "catalog:",
-    "lucide-react": "1.70.0",
+    "lucide-react": "1.84.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "tailwind-merge": "3.7.0"
+    "tailwind-merge": "3.7.1"
   },
   "devDependencies": {
     "@erainfra/typescript-config": "workspace:*",
     "@tailwindcss/vite": "4.3.5",
-    "@tanstack/router-plugin": "1.169.0",
+    "@tanstack/router-plugin": "1.170.0",
     "@types/node": "catalog:",
-    "@types/react": "19.3.0",
+    "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
-    "@vitejs/plugin-react": "6.2.1",
+    "@vitejs/plugin-react": "6.3.0",
     "tailwindcss": "4.3.5",
     "typescript": "catalog:",
-    "vite": "8.3.6"
+    "vite": "8.4.0"
   }
 }
