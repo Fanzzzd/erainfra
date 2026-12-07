@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.19
 
-FROM docker.io/library/golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS guest
+FROM docker.io/library/golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS guest
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -16,11 +16,11 @@ FROM docker.io/library/ubuntu:24.04@sha256:561618e2c15bf2397621dd04f96926663a3b5
 
 ARG TARGETARCH
 ARG RUNNER_VERSION=2.338.2
-ARG NODE_VERSION=22.23.4
-ARG NODE_24_VERSION=24.22.2
+ARG NODE_VERSION=22.23.5
+ARG NODE_24_VERSION=24.23.0
 ARG PNPM_VERSION=11.21.0
 ARG GO_VERSION=1.27.4
-ARG GH_VERSION=2.103.3
+ARG GH_VERSION=2.106.1
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -220,20 +220,20 @@ RUN install -d \
     --output /opt/action-cache/pnpm_action-setup/73e46992e05b19abd31f2f3c20e0e7370d762115.tar.gz \
     https://api.github.com/repos/pnpm/action-setup/tarball/73e46992e05b19abd31f2f3c20e0e7370d762115 \
   && curl --fail --location --retry 5 \
-    --output /opt/action-cache/actions_setup-node/949feb2413d6458794dcd2491c4babbbce0c15c1.tar.gz \
-    https://api.github.com/repos/actions/setup-node/tarball/949feb2413d6458794dcd2491c4babbbce0c15c1 \
+    --output /opt/action-cache/actions_setup-node/8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce.tar.gz \
+    https://api.github.com/repos/actions/setup-node/tarball/8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce \
   && curl --fail --location --retry 5 \
-    --output /opt/action-cache/actions_setup-go/b7ad1dad31e06c5925ef5d2fc7ad053ef454303e.tar.gz \
-    https://api.github.com/repos/actions/setup-go/tarball/b7ad1dad31e06c5925ef5d2fc7ad053ef454303e \
+    --output /opt/action-cache/actions_setup-go/d8cbb8045d7f43706b9177cceb36c1f91a6644d5.tar.gz \
+    https://api.github.com/repos/actions/setup-go/tarball/d8cbb8045d7f43706b9177cceb36c1f91a6644d5 \
   && printf '%s  %s\n' \
     cebb825b471e77ce4dd7f1f37ccdfb3ae5b68e78f6f6d2f6e2521c3cfce27e72 \
     /opt/action-cache/actions_checkout/3d3c42e5aac5ba805825da76410c181273ba90b1.tar.gz \
     9db1e996f00876d332c63e3235b4760eba86ccf0732e1d176fde36c5cb458688 \
     /opt/action-cache/pnpm_action-setup/73e46992e05b19abd31f2f3c20e0e7370d762115.tar.gz \
-    fb9d410de60555a0468c6520684b9f66bddc53f33a2b81c1745cd12a24606aef \
-    /opt/action-cache/actions_setup-node/949feb2413d6458794dcd2491c4babbbce0c15c1.tar.gz \
-    74c28703108155983aa31b9e375058a1e4ad8c19c5b7889dca7d95b1e3b0c4d9 \
-    /opt/action-cache/actions_setup-go/b7ad1dad31e06c5925ef5d2fc7ad053ef454303e.tar.gz \
+    d76999940ba965ad21c7322d6dd9d65052b620f6979a3157314103f23b0c62c3 \
+    /opt/action-cache/actions_setup-node/8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce.tar.gz \
+    be99e709fa4d9f7d2a06c5c8ef8e82c689e3d7976e09e07275cbe34ab8f69691 \
+    /opt/action-cache/actions_setup-go/d8cbb8045d7f43706b9177cceb36c1f91a6644d5.tar.gz \
     | sha256sum --check --strict \
   && chmod -R a-w /opt/action-cache
 
@@ -248,8 +248,8 @@ RUN install -d \
 # hosted runner could never be restored here, and every job reinstalled from
 # the registry.
 RUN case "$TARGETARCH" in \
-      amd64) node_arch=x64; node_sha=1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce ;; \
-      arm64) node_arch=arm64; node_sha=6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b ;; \
+      amd64) node_arch=x64; node_sha=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 ;; \
+      arm64) node_arch=arm64; node_sha=2babb9eb5264860d540849f4b064a6fbdebcdc323657d9d382ce23d313fd5e09 ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && node_dir="/opt/hostedtoolcache/node/${NODE_VERSION}/${node_arch}" \
@@ -276,8 +276,8 @@ RUN case "$TARGETARCH" in \
 # onto PATH: the default `node` stays the 22 this image was built and smoke-tested
 # around, and only a workflow that asks setup-node for 24 sees this one.
 RUN case "$TARGETARCH" in \
-      amd64) node_arch=x64; node_sha=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75 ;; \
-      arm64) node_arch=arm64; node_sha=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8 ;; \
+      amd64) node_arch=x64; node_sha=2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369 ;; \
+      arm64) node_arch=arm64; node_sha=2887a787e600588c0bac69748f8544b5627aff1e6957634225e6f59940297d7b ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && node_dir="/opt/hostedtoolcache/node/${NODE_24_VERSION}/${node_arch}" \
@@ -321,8 +321,8 @@ RUN case "$TARGETARCH" in \
 # is extracted. Only the binary is taken -- the release also carries man pages
 # and completions this image has no reader for.
 RUN case "$TARGETARCH" in \
-      amd64) gh_arch=amd64; gh_sha=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d ;; \
-      arm64) gh_arch=arm64; gh_sha=ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63 ;; \
+      amd64) gh_arch=amd64; gh_sha=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d ;; \
+      arm64) gh_arch=arm64; gh_sha=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024 ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && curl --fail --location --retry 5 \
