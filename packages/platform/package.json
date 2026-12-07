@@ -19,8 +19,8 @@
   "devDependencies": {
     "@erainfra/typescript-config": "workspace:*",
     "@types/node": "catalog:",
-    "convex-test": "0.0.69",
+    "convex-test": "0.0.75",
     "typescript": "catalog:",
-    "vitest": "5.1.0"
+    "vitest": "5.1.2"
   }
 }
