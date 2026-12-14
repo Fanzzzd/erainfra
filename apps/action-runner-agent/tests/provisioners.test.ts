@@ -25,16 +25,16 @@ const agentSource = readFileSync(new URL("../provision.ts", import.meta.url), "u
 const readinessSource = readFileSync(new URL("../readiness.ts", import.meta.url), "utf8");
 
 // The runner archive pin, shared by the checksum and drift tests below.
-const PINNED_RUNNER_VERSION = "2.338.2";
-const PINNED_RUNNER_SHA256 = "a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc";
+const PINNED_RUNNER_VERSION = "2.339.0";
+const PINNED_RUNNER_SHA256 = "49e22434985b55afba13e17301bdb2a67eee043f5528f65f261a6e7dda2bfded";
 
 // The tooling pins, in the same shape: a version, a digest of the vendor's own
 // artifact, and nothing resolved at build time.
 const PINNED_GIT_VERSION = "2.55.0";
 const PINNED_GIT_WINDOWS_REVISION = "4";
 const PINNED_GIT_SHA256 = "0cbc0b34a74b3aff3ace0910328549155a770e228331b19cb1498218a120e7ff";
-const PINNED_NODE_VERSION = "24.22.2";
-const PINNED_NODE_SHA256 = "9231bf64d19bef391dd5ee8af65411d3799c3c44a842d2320849cc1da60b6b6d";
+const PINNED_NODE_VERSION = "24.24.0";
+const PINNED_NODE_SHA256 = "50f26ad6f4edf20c2e85800d344addc9c8173b174c2920cb926d4514282622c6";
 const PINNED_PYTHON_VERSION = "3.13.15";
 const PINNED_PYTHON_SHA256 = "edec09c4853aeae9ac36efb8c9f95b6b8e2fee65eee56d9767a8b7c69c574403";
 
