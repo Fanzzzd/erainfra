@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.19
 
-FROM docker.io/library/golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS guest
+FROM docker.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS guest
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -15,12 +15,12 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags='-s -w' \
 FROM docker.io/library/ubuntu:24.04@sha256:561618e2c15bf2397621dd04f96926663a3b5616c189cf7e38db7e82f5c538ea
 
 ARG TARGETARCH
-ARG RUNNER_VERSION=2.338.2
-ARG NODE_VERSION=22.23.4
-ARG NODE_24_VERSION=24.22.2
+ARG RUNNER_VERSION=2.339.1
+ARG NODE_VERSION=22.24.0
+ARG NODE_24_VERSION=24.24.0
 ARG PNPM_VERSION=11.21.0
-ARG GO_VERSION=1.27.4
-ARG GH_VERSION=2.103.3
+ARG GO_VERSION=1.27.5
+ARG GH_VERSION=2.108.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -164,8 +164,8 @@ RUN getent group docker >/dev/null || groupadd --system docker \
   && passwd --lock root
 
 RUN case "$TARGETARCH" in \
-      amd64) runner_arch=x64; runner_sha=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40 ;; \
-      arm64) runner_arch=arm64; runner_sha=670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945 ;; \
+      amd64) runner_arch=x64; runner_sha=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f ;; \
+      arm64) runner_arch=arm64; runner_sha=e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0 ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && install -d -o runner -g docker /opt/runner /opt/hostedtoolcache /home/runner/work \
@@ -220,20 +220,20 @@ RUN install -d \
     --output /opt/action-cache/pnpm_action-setup/73e46992e05b19abd31f2f3c20e0e7370d762115.tar.gz \
     https://api.github.com/repos/pnpm/action-setup/tarball/73e46992e05b19abd31f2f3c20e0e7370d762115 \
   && curl --fail --location --retry 5 \
-    --output /opt/action-cache/actions_setup-node/949feb2413d6458794dcd2491c4babbbce0c15c1.tar.gz \
-    https://api.github.com/repos/actions/setup-node/tarball/949feb2413d6458794dcd2491c4babbbce0c15c1 \
+    --output /opt/action-cache/actions_setup-node/8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce.tar.gz \
+    https://api.github.com/repos/actions/setup-node/tarball/8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce \
   && curl --fail --location --retry 5 \
-    --output /opt/action-cache/actions_setup-go/b7ad1dad31e06c5925ef5d2fc7ad053ef454303e.tar.gz \
-    https://api.github.com/repos/actions/setup-go/tarball/b7ad1dad31e06c5925ef5d2fc7ad053ef454303e \
+    --output /opt/action-cache/actions_setup-go/d8cbb8045d7f43706b9177cceb36c1f91a6644d5.tar.gz \
+    https://api.github.com/repos/actions/setup-go/tarball/d8cbb8045d7f43706b9177cceb36c1f91a6644d5 \
   && printf '%s  %s\n' \
     cebb825b471e77ce4dd7f1f37ccdfb3ae5b68e78f6f6d2f6e2521c3cfce27e72 \
     /opt/action-cache/actions_checkout/3d3c42e5aac5ba805825da76410c181273ba90b1.tar.gz \
     9db1e996f00876d332c63e3235b4760eba86ccf0732e1d176fde36c5cb458688 \
     /opt/action-cache/pnpm_action-setup/73e46992e05b19abd31f2f3c20e0e7370d762115.tar.gz \
-    fb9d410de60555a0468c6520684b9f66bddc53f33a2b81c1745cd12a24606aef \
-    /opt/action-cache/actions_setup-node/949feb2413d6458794dcd2491c4babbbce0c15c1.tar.gz \
-    74c28703108155983aa31b9e375058a1e4ad8c19c5b7889dca7d95b1e3b0c4d9 \
-    /opt/action-cache/actions_setup-go/b7ad1dad31e06c5925ef5d2fc7ad053ef454303e.tar.gz \
+    d76999940ba965ad21c7322d6dd9d65052b620f6979a3157314103f23b0c62c3 \
+    /opt/action-cache/actions_setup-node/8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce.tar.gz \
+    be99e709fa4d9f7d2a06c5c8ef8e82c689e3d7976e09e07275cbe34ab8f69691 \
+    /opt/action-cache/actions_setup-go/d8cbb8045d7f43706b9177cceb36c1f91a6644d5.tar.gz \
     | sha256sum --check --strict \
   && chmod -R a-w /opt/action-cache
 
@@ -248,8 +248,8 @@ RUN install -d \
 # hosted runner could never be restored here, and every job reinstalled from
 # the registry.
 RUN case "$TARGETARCH" in \
-      amd64) node_arch=x64; node_sha=1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce ;; \
-      arm64) node_arch=arm64; node_sha=6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b ;; \
+      amd64) node_arch=x64; node_sha=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2 ;; \
+      arm64) node_arch=arm64; node_sha=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152 ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && node_dir="/opt/hostedtoolcache/node/${NODE_VERSION}/${node_arch}" \
@@ -276,8 +276,8 @@ RUN case "$TARGETARCH" in \
 # onto PATH: the default `node` stays the 22 this image was built and smoke-tested
 # around, and only a workflow that asks setup-node for 24 sees this one.
 RUN case "$TARGETARCH" in \
-      amd64) node_arch=x64; node_sha=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75 ;; \
-      arm64) node_arch=arm64; node_sha=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8 ;; \
+      amd64) node_arch=x64; node_sha=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;; \
+      arm64) node_arch=arm64; node_sha=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && node_dir="/opt/hostedtoolcache/node/${NODE_24_VERSION}/${node_arch}" \
@@ -298,8 +298,8 @@ RUN case "$TARGETARCH" in \
 # file, so the Go that compiles runner-center-guest and the Go a workflow gets
 # are one version rather than two that drift apart unwatched.
 RUN case "$TARGETARCH" in \
-      amd64) go_arch=x64; go_dist=amd64; go_sha=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 ;; \
-      arm64) go_arch=arm64; go_dist=arm64; go_sha=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92 ;; \
+      amd64) go_arch=x64; go_dist=amd64; go_sha=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;; \
+      arm64) go_arch=arm64; go_dist=arm64; go_sha=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && go_dir="/opt/hostedtoolcache/go/${GO_VERSION}/${go_arch}" \
@@ -321,8 +321,8 @@ RUN case "$TARGETARCH" in \
 # is extracted. Only the binary is taken -- the release also carries man pages
 # and completions this image has no reader for.
 RUN case "$TARGETARCH" in \
-      amd64) gh_arch=amd64; gh_sha=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d ;; \
-      arm64) gh_arch=arm64; gh_sha=ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63 ;; \
+      amd64) gh_arch=amd64; gh_sha=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e ;; \
+      arm64) gh_arch=arm64; gh_sha=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02 ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && curl --fail --location --retry 5 \
