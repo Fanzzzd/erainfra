@@ -19,6 +19,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -76,13 +77,19 @@ type Index struct {
 	// than a race with the wall clock.
 	Now           func() time.Time
 	MaxCandidates int
+	// ExactCacheTTL bounds how long a positive exact-key index resolution is
+	// kept before re-listing the store. Zero or negative disables it.
+	ExactCacheTTL time.Duration
 	// Retention is the eviction policy. A zero field takes its default.
 	Retention Retention
 
-	access    accessLog
-	memo      metadataMemo
-	names     nameMemo
-	nameLocks nameLocks
+	access       accessLog
+	memo         metadataMemo
+	exact        exactIndexCache
+	entryFlights flightGroup[string, entryLoadResult]
+	exactFlights flightGroup[exactFlightKey, exactFlightResult]
+	names        nameMemo
+	nameLocks    nameLocks
 	// staleSaves counts saves refused because the name belongs to a newer
 	// repository (see claimName).
 	staleSaves atomic.Int64
@@ -96,7 +103,12 @@ func New(store objectstore.Store, logger *slog.Logger) *Index {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Index{store: store, logger: logger, MaxCandidates: defaultMaxCandidates}
+	return &Index{
+		store:         store,
+		logger:        logger,
+		MaxCandidates: defaultMaxCandidates,
+		ExactCacheTTL: DefaultExactCacheTTL,
+	}
 }
 
 func (i *Index) now() time.Time {
@@ -116,10 +128,33 @@ func (i *Index) maxCandidates() int {
 // maxLookupConcurrency bounds parallel scope/key probes within one lookup.
 const maxLookupConcurrency = 16
 
+type entryLoadResult struct {
+	entry Entry
+	found bool
+}
+
+type exactFlightKey struct {
+	repo       string
+	repoID     int64
+	scopes     string
+	multiScope bool
+	verSeg     string
+	key        string
+	verifyBlob bool
+}
+
+type exactFlightResult struct {
+	entry Entry
+	found bool
+}
+
 type lookupProbe struct {
 	ref        string
 	encodedKey string
-	matches    func(savedKey string) bool
+	// exactKey is non-empty for single-scope exact probes that may use the
+	// short-TTL exact-key cache and coalesce concurrent listings.
+	exactKey string
+	matches  func(savedKey string) bool
 }
 
 // runProbes evaluates probes concurrently while returning the exact same result
@@ -137,8 +172,7 @@ func (i *Index) runProbes(
 		return nil, nil
 	}
 	if len(probes) == 1 {
-		p := probes[0]
-		return i.newest(ctx, claims, p.ref, versionSeg, p.encodedKey, version, p.matches, verifyBlob)
+		return i.probeScope(ctx, claims, probes[0], versionSeg, version, verifyBlob)
 	}
 
 	probeCtx, cancel := context.WithCancel(ctx)
@@ -167,8 +201,7 @@ func (i *Index) runProbes(
 					ch <- probeResult{idx: idx, err: err}
 					continue
 				}
-				p := probes[idx]
-				entry, err := i.newest(probeCtx, claims, p.ref, versionSeg, p.encodedKey, version, p.matches, verifyBlob)
+				entry, err := i.probeScope(probeCtx, claims, probes[idx], versionSeg, version, verifyBlob)
 				ch <- probeResult{idx: idx, entry: entry, err: err}
 			}
 		}()
@@ -201,6 +234,170 @@ func (i *Index) runProbes(
 	}
 	wg.Wait()
 	return nil, nil
+}
+
+func (i *Index) lookupExactCached(
+	ctx context.Context,
+	claims cachetoken.Claims,
+	scopes []string,
+	repoSeg, verSeg, key, version, scopesKey string,
+	verifyBlob bool,
+) (*Entry, bool, error) {
+	if i.ExactCacheTTL <= 0 {
+		return nil, false, nil
+	}
+	object, ok := i.exact.get(repoSeg, verSeg, key, scopesKey, claims.RepositoryID, i.now())
+	if !ok {
+		return nil, false, nil
+	}
+	entry, ok := i.memo.get(object)
+	if !ok {
+		return nil, false, nil
+	}
+	if !ownedBy(claims, &entry) || !strings.EqualFold(entry.Repository, claims.Repository) ||
+		entry.Key != key || entry.Version != version || !slices.Contains(scopes, entry.Ref) {
+		return nil, false, nil
+	}
+	if !verifyBlob {
+		return &entry, true, nil
+	}
+	verified, err := i.servable(ctx, &entry, claims.Repository)
+	if err != nil {
+		return nil, false, err
+	}
+	if verified == nil {
+		return nil, true, nil
+	}
+	return verified, true, nil
+}
+
+func (i *Index) probeScope(
+	ctx context.Context,
+	claims cachetoken.Claims,
+	p lookupProbe,
+	versionSeg, version string,
+	verifyBlob bool,
+) (*Entry, error) {
+	if p.exactKey == "" {
+		return i.newest(ctx, claims, p.ref, versionSeg, p.encodedKey, version, p.matches, verifyBlob)
+	}
+	repoSeg := repositorySegment(claims.Repository)
+	singleScope := []string{p.ref}
+	if entry, hit, err := i.lookupExactCached(ctx, claims, singleScope, repoSeg, versionSeg, p.exactKey, version, p.ref, verifyBlob); hit || err != nil {
+		return entry, err
+	}
+	fk := exactFlightKey{
+		repo:       repoSeg,
+		repoID:     claims.RepositoryID,
+		scopes:     p.ref,
+		multiScope: false,
+		verSeg:     versionSeg,
+		key:        p.exactKey,
+		verifyBlob: verifyBlob,
+	}
+	res, err := i.exactFlights.Do(ctx, fk, func(flightCtx context.Context) (exactFlightResult, error) {
+		if entry, hit, err := i.lookupExactCached(flightCtx, claims, singleScope, repoSeg, versionSeg, p.exactKey, version, p.ref, verifyBlob); hit || err != nil {
+			if err != nil {
+				return exactFlightResult{}, err
+			}
+			if entry == nil {
+				return exactFlightResult{}, nil
+			}
+			return exactFlightResult{entry: *entry, found: true}, nil
+		}
+		gen := i.exact.generation(repoSeg)
+		entry, err := i.newest(flightCtx, claims, p.ref, versionSeg, p.encodedKey, version, p.matches, verifyBlob)
+		if err != nil || entry == nil {
+			return exactFlightResult{}, err
+		}
+		if i.ExactCacheTTL > 0 {
+			i.exact.putIfUnchanged(gen, repoSeg, versionSeg, p.exactKey, p.ref, claims.RepositoryID, entry.Object, entry.Blob, i.now(), i.ExactCacheTTL)
+		}
+		return exactFlightResult{entry: *entry, found: true}, nil
+	})
+	if err != nil || !res.found {
+		return nil, err
+	}
+	entry := res.entry
+	if !ownedBy(claims, &entry) || !strings.EqualFold(entry.Repository, claims.Repository) {
+		return nil, nil
+	}
+	return &entry, nil
+}
+
+func (i *Index) resolveExact(
+	ctx context.Context,
+	claims cachetoken.Claims,
+	scopes []string,
+	verSeg, key, version string,
+	verifyBlob bool,
+) (*Entry, error) {
+	if key == "" || len(scopes) == 0 || claims.RepositoryID <= 0 {
+		return nil, nil
+	}
+	exact := func(saved string) bool { return saved == key }
+	encoded := keyName(key) + "."
+	if len(scopes) == 1 {
+		return i.probeScope(ctx, claims, lookupProbe{
+			ref:        scopes[0],
+			encodedKey: encoded,
+			exactKey:   key,
+			matches:    exact,
+		}, verSeg, version, verifyBlob)
+	}
+
+	repoSeg := repositorySegment(claims.Repository)
+	scopesKey := scopeListKey(scopes)
+	if entry, hit, err := i.lookupExactCached(ctx, claims, scopes, repoSeg, verSeg, key, version, scopesKey, verifyBlob); hit || err != nil {
+		return entry, err
+	}
+
+	fk := exactFlightKey{
+		repo:       repoSeg,
+		repoID:     claims.RepositoryID,
+		scopes:     scopesKey,
+		multiScope: true,
+		verSeg:     verSeg,
+		key:        key,
+		verifyBlob: verifyBlob,
+	}
+	res, err := i.exactFlights.Do(ctx, fk, func(flightCtx context.Context) (exactFlightResult, error) {
+		if entry, hit, err := i.lookupExactCached(flightCtx, claims, scopes, repoSeg, verSeg, key, version, scopesKey, verifyBlob); hit || err != nil {
+			if err != nil {
+				return exactFlightResult{}, err
+			}
+			if entry == nil {
+				return exactFlightResult{}, nil
+			}
+			return exactFlightResult{entry: *entry, found: true}, nil
+		}
+		gen := i.exact.generation(repoSeg)
+		probes := make([]lookupProbe, len(scopes))
+		for idx, ref := range scopes {
+			probes[idx] = lookupProbe{
+				ref:        ref,
+				encodedKey: encoded,
+				exactKey:   key,
+				matches:    exact,
+			}
+		}
+		entry, err := i.runProbes(flightCtx, claims, verSeg, version, verifyBlob, probes)
+		if err != nil || entry == nil {
+			return exactFlightResult{}, err
+		}
+		if i.ExactCacheTTL > 0 {
+			i.exact.putIfUnchanged(gen, repoSeg, verSeg, key, scopesKey, claims.RepositoryID, entry.Object, entry.Blob, i.now(), i.ExactCacheTTL)
+		}
+		return exactFlightResult{entry: *entry, found: true}, nil
+	})
+	if err != nil || !res.found {
+		return nil, err
+	}
+	entry := res.entry
+	if !ownedBy(claims, &entry) || !strings.EqualFold(entry.Repository, claims.Repository) {
+		return nil, nil
+	}
+	return &entry, nil
 }
 
 // Lookup resolves a restore. keys arrive in the client's order: v1 sends them
@@ -239,17 +436,11 @@ func (i *Index) Lookup(ctx context.Context, claims cachetoken.Claims, keys []str
 	}
 	verSeg := versionSegment(version)
 
-	// Fast path: probe the primary key's exact match across all scopes first so
-	// warm primary-key hits pay only len(scopes) listings instead of fanning out
-	// over every restore key.
+	// Fast path: resolve the primary key's exact match across all scopes first
+	// so warm primary-key hits reuse the exact-key cache and coalesce
+	// concurrent lookups without fanning out over every restore key.
 	firstKey := cleanKeys[0]
-	firstExact := func(saved string) bool { return saved == firstKey }
-	firstExactName := keyName(firstKey) + "."
-	primaryProbes := make([]lookupProbe, len(scopes))
-	for idx, ref := range scopes {
-		primaryProbes[idx] = lookupProbe{ref: ref, encodedKey: firstExactName, matches: firstExact}
-	}
-	entry, err := i.runProbes(ctx, claims, verSeg, version, true, primaryProbes)
+	entry, err := i.resolveExact(ctx, claims, scopes, verSeg, firstKey, version, true)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +463,7 @@ func (i *Index) Lookup(ctx context.Context, claims cachetoken.Claims, keys []str
 		exact := func(saved string) bool { return saved == k }
 		exactName := keyName(k) + "."
 		for _, ref := range scopes {
-			fallbackProbes = append(fallbackProbes, lookupProbe{ref: ref, encodedKey: exactName, matches: exact})
+			fallbackProbes = append(fallbackProbes, lookupProbe{ref: ref, encodedKey: exactName, exactKey: k, matches: exact})
 		}
 		startsWith := func(saved string) bool { return strings.HasPrefix(saved, k) }
 		prefixName := keyPrefixName(k)
@@ -313,13 +504,7 @@ func (i *Index) lookupExact(ctx context.Context, claims cachetoken.Claims, key, 
 		return nil, nil
 	}
 	verSeg := versionSegment(version)
-	exact := func(saved string) bool { return saved == key }
-	encoded := keyName(key) + "."
-	probes := make([]lookupProbe, len(scopes))
-	for idx, ref := range scopes {
-		probes[idx] = lookupProbe{ref: ref, encodedKey: encoded, matches: exact}
-	}
-	entry, err := i.runProbes(ctx, claims, verSeg, version, verifyBlob, probes)
+	entry, err := i.resolveExact(ctx, claims, scopes, verSeg, key, version, verifyBlob)
 	if err != nil {
 		return nil, err
 	}
@@ -358,9 +543,11 @@ func (i *Index) LookupPrefixUnchecked(ctx context.Context, claims cachetoken.Cla
 	return nil, nil
 }
 
-// MarkDirty schedules repository for the next quota/dangling-entry sweep.
+// MarkDirty schedules repository for the next quota/dangling-entry sweep and
+// invalidates its cached exact-key index entries.
 func (i *Index) MarkDirty(repository string) {
-	i.markDirty(repository)
+	i.exact.deleteRepo(repository)
+	i.scheduleDirty(repository)
 }
 
 // newest lists one scope and returns the most recently created match that the
@@ -428,30 +615,50 @@ func (i *Index) newest(ctx context.Context, claims cachetoken.Claims, ref, versi
 	return nil, nil
 }
 
-// candidate reads one listed entry document, using the immutable metadata memo
-// after the first validated read. One that has gone or cannot be trusted is nil
-// with no error.
-func (i *Index) candidate(ctx context.Context, object, repository, ref, version string) (*Entry, error) {
+// loadEntry reads and parses one immutable metadata object, coalescing
+// concurrent cold reads through entryFlights and storing valid entries in the
+// SIEVE metadata memo.
+func (i *Index) loadEntry(ctx context.Context, object string) (*Entry, error) {
 	if cached, ok := i.memo.get(object); ok {
-		if !strings.EqualFold(cached.Repository, repository) || cached.Ref != ref || cached.Version != version {
-			i.logger.Error("cache entry metadata contradicts its own location",
-				"object", object, "repository", cached.Repository, "ref", cached.Ref)
-			return nil, nil
-		}
 		return &cached, nil
 	}
-	body, err := i.store.GetBytes(ctx, object, maxEntryMetadataBytes)
-	if err != nil {
-		if errors.Is(err, objectstore.ErrNotFound) {
-			// Raced with an eviction.
-			return nil, nil
+	res, err := i.entryFlights.Do(ctx, object, func(flightCtx context.Context) (entryLoadResult, error) {
+		if cached, ok := i.memo.get(object); ok {
+			return entryLoadResult{entry: cached, found: true}, nil
 		}
+		body, err := i.store.GetBytes(flightCtx, object, maxEntryMetadataBytes)
+		if err != nil {
+			if errors.Is(err, objectstore.ErrNotFound) {
+				// Raced with an eviction.
+				return entryLoadResult{}, nil
+			}
+			return entryLoadResult{}, err
+		}
+		var entry Entry
+		if err := json.Unmarshal(body, &entry); err != nil {
+			i.logger.Warn("cache entry metadata does not parse", "object", object, "error", err)
+			return entryLoadResult{}, nil
+		}
+		entry.Object = object
+		if repo, ok := repositoryOf(object, entriesRoot); !ok || strings.EqualFold(entry.Repository, repo) {
+			i.memo.put(object, entry)
+		}
+		return entryLoadResult{entry: entry, found: true}, nil
+	})
+	if err != nil || !res.found {
 		return nil, err
 	}
-	var entry Entry
-	if err := json.Unmarshal(body, &entry); err != nil {
-		i.logger.Warn("cache entry metadata does not parse", "object", object, "error", err)
-		return nil, nil
+	entry := res.entry
+	return &entry, nil
+}
+
+// candidate reads one listed entry document, using the immutable metadata memo
+// and coalescing concurrent cold fetches. One that has gone or cannot be
+// trusted is nil with no error.
+func (i *Index) candidate(ctx context.Context, object, repository, ref, version string) (*Entry, error) {
+	entry, err := i.loadEntry(ctx, object)
+	if err != nil || entry == nil {
+		return nil, err
 	}
 	// Defence in depth: the listing already narrowed by repository, ref and
 	// version, so a document that disagrees means the layout and the reader
@@ -461,9 +668,7 @@ func (i *Index) candidate(ctx context.Context, object, repository, ref, version 
 			"object", object, "repository", entry.Repository, "ref", entry.Ref)
 		return nil, nil
 	}
-	entry.Object = object
-	i.memo.put(object, entry)
-	return &entry, nil
+	return entry, nil
 }
 
 // servable answers an entry as a hit only if its bytes are there.
@@ -479,9 +684,11 @@ func (i *Index) servable(ctx context.Context, entry *Entry, repository string) (
 		if errors.Is(err, objectstore.ErrNotFound) {
 			i.logger.Warn("cache entry names a blob that is gone; answering a miss",
 				"object", entry.Object, "blob", entry.Blob)
+			i.exact.deleteKey(entry.Repository, entry.Version, entry.Key)
+			i.exact.deleteBlob(entry.Blob)
 			// The next quota tick sweeps this repository, which removes the
 			// entry so the key can be saved again.
-			i.markDirty(repository)
+			i.scheduleDirty(repository)
 			return nil, nil
 		}
 		return nil, err
@@ -576,9 +783,12 @@ func (i *Index) Commit(ctx context.Context, entry Entry) error {
 	if err := i.store.PutBytes(ctx, object, "application/json", body); err != nil {
 		return err
 	}
+	// Invalidate any cached exact-key resolution for this key so subsequent
+	// lookups see the newly published entry immediately.
+	i.exact.deleteKey(entry.Repository, entry.Version, entry.Key)
 	// The repository just grew. The next quota pass looks at it rather than
 	// waiting for the full sweep.
-	i.markDirty(entry.Repository)
+	i.scheduleDirty(entry.Repository)
 	return nil
 }
 
@@ -591,7 +801,11 @@ func (i *Index) PresignBlob(ctx context.Context, blob string, ttl time.Duration)
 // OpenBlob streams an entry's bytes through this service, for deployments
 // whose store is not reachable from the jobs themselves.
 func (i *Index) OpenBlob(ctx context.Context, blob string) (io.ReadCloser, int64, error) {
-	return i.store.Open(ctx, blob)
+	body, size, err := i.store.Open(ctx, blob)
+	if errors.Is(err, objectstore.ErrNotFound) {
+		i.exact.deleteBlob(blob)
+	}
+	return body, size, err
 }
 
 // scopePrefix is where one repository's entries for one ref and one version

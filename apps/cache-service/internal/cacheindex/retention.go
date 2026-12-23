@@ -31,7 +31,6 @@ package cacheindex
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -148,7 +147,7 @@ type Record struct {
 // Created is the entry's creation time.
 func (r Record) Created() time.Time { return time.UnixMilli(r.CreatedAt).UTC() }
 
-func (i *Index) markDirty(repository string) {
+func (i *Index) scheduleDirty(repository string) {
 	i.dirtyMu.Lock()
 	defer i.dirtyMu.Unlock()
 	if i.dirty == nil {
@@ -173,104 +172,39 @@ func (i *Index) takeDirty() []string {
 // sweeps so busy build caches stay within a few megabytes.
 const maxMetadataMemoEntries = 32768
 
-// metadataMemo caches parsed entry documents by object name. An entry is
-// immutable — its object name carries its key, version, scope and creation
-// millisecond — so a document read once is the document forever, and only the
-// first read or sweep pays a store GET per entry.
+// metadataMemo caches parsed entry documents by object name using a bounded
+// SIEVE cache. An entry is immutable because its object name carries its key,
+// version, scope and creation millisecond, so a document read once stays valid
+// until evicted.
 type metadataMemo struct {
-	mu      sync.RWMutex
-	entries map[string]Entry
-	order   []string
+	once  sync.Once
+	cache *sieveCache[string, Entry]
+}
+
+func (m *metadataMemo) ensure() *sieveCache[string, Entry] {
+	m.once.Do(func() {
+		m.cache = newSieveCache[string, Entry](maxMetadataMemoEntries)
+	})
+	return m.cache
 }
 
 func (m *metadataMemo) get(object string) (Entry, bool) {
-	m.mu.RLock()
-	entry, ok := m.entries[object]
-	m.mu.RUnlock()
-	return entry, ok
+	return m.ensure().Get(object)
 }
 
 func (m *metadataMemo) put(object string, entry Entry) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.entries == nil {
-		m.entries = map[string]Entry{}
-	}
-	if _, exists := m.entries[object]; exists {
-		m.entries[object] = entry
-		return
-	}
-	if len(m.entries) >= maxMetadataMemoEntries {
-		// Drop the oldest eighth in one pass to bound memory and amortize
-		// slice compaction.
-		target := maxMetadataMemoEntries - maxMetadataMemoEntries/8
-		head := 0
-		for head < len(m.order) && len(m.entries) > target {
-			delete(m.entries, m.order[head])
-			head++
-		}
-		if head > 0 {
-			remaining := copy(m.order, m.order[head:])
-			clear(m.order[remaining:])
-			m.order = m.order[:remaining]
-		}
-	}
-	m.entries[object] = entry
-	m.order = append(m.order, object)
-	if len(m.order) > maxMetadataMemoEntries && len(m.order) >= len(m.entries)*2 {
-		m.compactLocked()
-	}
+	m.ensure().Put(object, entry)
 }
 
 func (m *metadataMemo) forget(object string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.entries, object)
-	if len(m.order) > maxMetadataMemoEntries && len(m.order) >= len(m.entries)*2 {
-		m.compactLocked()
-	}
+	m.ensure().Delete(object)
 }
 
 // keepOnly drops every memoised entry under prefix that is not in keep.
 func (m *metadataMemo) keepOnly(prefix string, keep map[string]bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for object := range m.entries {
-		if strings.HasPrefix(object, prefix) && !keep[object] {
-			delete(m.entries, object)
-		}
-	}
-	m.compactLocked()
-}
-
-// compactLocked drops forgotten entries and earlier duplicates from m.order
-// while preserving FIFO eviction order for live entries.
-func (m *metadataMemo) compactLocked() {
-	if len(m.order) == 0 {
-		return
-	}
-	if len(m.entries) == 0 {
-		clear(m.order)
-		m.order = m.order[:0]
-		return
-	}
-	seen := make(map[string]struct{}, len(m.entries))
-	write := len(m.order)
-	for i := len(m.order) - 1; i >= 0; i-- {
-		object := m.order[i]
-		if _, alive := m.entries[object]; !alive {
-			continue
-		}
-		if _, dup := seen[object]; dup {
-			continue
-		}
-		seen[object] = struct{}{}
-		write--
-		m.order[write] = object
-	}
-	kept := copy(m.order, m.order[write:])
-	clear(m.order[kept:])
-	m.order = m.order[:kept]
+	m.ensure().KeepOnly(func(object string) bool {
+		return strings.HasPrefix(object, prefix)
+	}, keep)
 }
 
 // snapshot is one repository's objects, as listed.
@@ -390,28 +324,11 @@ func (i *Index) scan(ctx context.Context, repository string, garbage bool) (map[
 	return snapshots, nil
 }
 
-// entryAt reads one entry document, through the memo. A document that has gone
-// (another replica evicted it) or does not parse answers nil and no error: it
-// is not an entry anyone can restore.
+// entryAt reads one entry document, through the memo and flight coalescer. A
+// document that has gone (another replica evicted it) or does not parse answers
+// nil and no error: it is not an entry anyone can restore.
 func (i *Index) entryAt(ctx context.Context, object string) (*Entry, error) {
-	if entry, ok := i.memo.get(object); ok {
-		return &entry, nil
-	}
-	body, err := i.store.GetBytes(ctx, object, maxEntryMetadataBytes)
-	if err != nil {
-		if errors.Is(err, objectstore.ErrNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var entry Entry
-	if err := json.Unmarshal(body, &entry); err != nil {
-		i.logger.Warn("cache entry metadata does not parse", "object", object, "error", err)
-		return nil, nil
-	}
-	entry.Object = object
-	i.memo.put(object, entry)
-	return &entry, nil
+	return i.loadEntry(ctx, object)
 }
 
 // records turns a snapshot's entry names into records, reading each document at
@@ -520,6 +437,7 @@ func (i *Index) evict(ctx context.Context, record Record) error {
 		return err
 	}
 	i.memo.forget(record.Object)
+	i.exact.deleteKey(record.Repository, record.Version, record.Key)
 	if err := i.store.Delete(ctx, accessRoot+record.Object); err != nil {
 		return err
 	}
@@ -578,7 +496,7 @@ func (i *Index) SweepDirty(ctx context.Context) (SweepReport, error) {
 		total.add(report)
 		if err != nil {
 			// Put it back: the quota is still owed.
-			i.markDirty(repository)
+			i.scheduleDirty(repository)
 			return total, err
 		}
 	}
@@ -615,6 +533,7 @@ func (i *Index) sweep(ctx context.Context, repository string) (SweepReport, erro
 		prefix += repositorySegment(repository) + "/"
 	}
 	i.memo.keepOnly(prefix, seen)
+	i.exact.keepOnly(repository, seen)
 	return total, nil
 }
 
@@ -966,12 +885,14 @@ func (i *Index) Remove(ctx context.Context, repository string, match Match) ([]R
 	removed := make([]Record, 0, len(selected))
 	for _, record := range selected {
 		if err := i.evict(ctx, record); err != nil {
+			i.exact.deleteMatch(repository, match)
 			return removed, err
 		}
 		removed = append(removed, record)
 	}
+	i.exact.deleteMatch(repository, match)
 	if len(removed) > 0 {
-		i.markDirty(repository)
+		i.scheduleDirty(repository)
 	}
 	return removed, nil
 }
@@ -990,12 +911,14 @@ func (i *Index) RemoveMatching(ctx context.Context, repository string, match Mat
 			continue
 		}
 		if err := i.evict(ctx, record); err != nil {
+			i.exact.deleteMatch(repository, match)
 			return removed, err
 		}
 		removed = append(removed, record)
 	}
+	i.exact.deleteMatch(repository, match)
 	if len(removed) > 0 {
-		i.markDirty(repository)
+		i.scheduleDirty(repository)
 	}
 	return removed, nil
 }

@@ -397,16 +397,11 @@ func TestMetadataMemoIsBounded(t *testing.T) {
 	for n := range maxMetadataMemoEntries + 100 {
 		memo.put(fmt.Sprintf("entries/o/r/ref/ver/k.%016x", n), Entry{Key: "k"})
 	}
-	memo.mu.RLock()
-	size := len(memo.entries)
-	orderLen := len(memo.order)
-	memo.mu.RUnlock()
-	if size > maxMetadataMemoEntries {
-		t.Fatalf("metadataMemo grew to %d, want <= %d", size, maxMetadataMemoEntries)
+	c := memo.ensure()
+	if got := c.Len(); got > maxMetadataMemoEntries {
+		t.Fatalf("metadataMemo grew to %d, want <= %d", got, maxMetadataMemoEntries)
 	}
-	if orderLen > maxMetadataMemoEntries*2 {
-		t.Fatalf("metadataMemo.order grew to %d, want <= %d", orderLen, maxMetadataMemoEntries*2)
-	}
+	assertSieveInvariants(t, c)
 }
 
 func TestMetadataMemoOrderBoundedUnderForgetChurn(t *testing.T) {
@@ -415,28 +410,22 @@ func TestMetadataMemoOrderBoundedUnderForgetChurn(t *testing.T) {
 	for n := range keepLive {
 		memo.put(fmt.Sprintf("entries/o/r/ref/ver/live.%016x", n), Entry{Key: "live"})
 	}
-	// Churn distinct keys with put+forget while len(entries) stays well below
+	// Churn distinct keys with put+forget while live count stays well below
 	// maxMetadataMemoEntries.
 	for n := range maxMetadataMemoEntries * 3 {
 		key := fmt.Sprintf("entries/o/r/ref/ver/churn.%016x", n)
 		memo.put(key, Entry{Key: "churn"})
 		memo.forget(key)
 	}
-	// Also churn the exact same key repeatedly to ensure duplicates are
-	// compacted out too.
+	// Also churn the exact same key repeatedly to ensure no tombstones remain.
 	for range maxMetadataMemoEntries * 3 {
 		memo.put("entries/o/r/ref/ver/same.0000000000000001", Entry{Key: "same"})
 		memo.forget("entries/o/r/ref/ver/same.0000000000000001")
 	}
 
-	memo.mu.RLock()
-	entriesLen := len(memo.entries)
-	orderLen := len(memo.order)
-	memo.mu.RUnlock()
-	if entriesLen != keepLive {
-		t.Fatalf("live entries = %d, want %d", entriesLen, keepLive)
+	c := memo.ensure()
+	if got := c.Len(); got != keepLive {
+		t.Fatalf("live entries = %d, want %d", got, keepLive)
 	}
-	if orderLen > maxMetadataMemoEntries*2 {
-		t.Fatalf("metadataMemo.order grew to %d under forget churn, want <= %d", orderLen, maxMetadataMemoEntries*2)
-	}
+	assertSieveInvariants(t, c)
 }

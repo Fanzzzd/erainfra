@@ -125,6 +125,7 @@ func New(cfg config.Config, store objectstore.Store, logger *slog.Logger) (*Serv
 		return nil, fmt.Errorf("create ERAINFRA_CACHE_SPOOL_DIR: %w", err)
 	}
 	index := cacheindex.New(store, logger)
+	index.ExactCacheTTL = cfg.ExactCacheTTL
 	index.Retention = cacheindex.Retention{
 		IdleTTL:        cfg.IdleTTL,
 		RepoQuotaBytes: cfg.RepoQuotaBytes,

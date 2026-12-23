@@ -328,7 +328,8 @@ func (i *Index) claimName(ctx context.Context, repository string, id int64) erro
 			"bytes", record.Size, "savedBy", record.RepositoryID, "heldBy", held, "repositoryId", id)
 	}
 	if removed > 0 {
-		i.markDirty(repository)
+		i.exact.deleteRepo(repository)
+		i.scheduleDirty(repository)
 	}
 	claim := nameRecord{Repository: repository, RepositoryID: id, Since: i.now().UnixMilli()}
 	body, err := json.Marshal(claim)
