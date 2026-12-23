@@ -2,7 +2,7 @@ import { v } from "convex/values";
 
 import type { Doc } from "./_generated/dataModel";
 import { query } from "./_generated/server";
-import { countAttemptsSince } from "./attemptCounts";
+import { attemptCountResultValidator, countAttemptsSince } from "./attemptCounts";
 import { requireDashboardAuth } from "./dashboardAuth";
 import { egressRecordValidator } from "./egress";
 import { runnerCause, runnerCauseValidator } from "./runnerCauses";
@@ -141,12 +141,14 @@ export const list = query({
  * Count of Attempts created at or after `since` (epoch ms). Sums maintained
  * 15-minute `attemptCountBuckets` rows from the first full bucket at or after
  * `since`, and performs a bounded `by_creation_time` read on `attempts` only
- * when `since` is not 15-minute aligned. Reads no `machines` rows so Worker
- * heartbeats never invalidate it.
+ * when `since` is not 15-minute aligned (or before `attemptCountState` is
+ * initialized). Reports `truncated: true` when a read cap, pending or partial
+ * backfill, or bucket retention floor makes the count a lower bound. Reads no
+ * `machines` rows so Worker heartbeats never invalidate it.
  */
 export const runsToday = query({
   args: { since: v.number() },
-  returns: v.number(),
+  returns: attemptCountResultValidator,
   handler: async (ctx, args) => {
     await requireDashboardAuth(ctx);
     return countAttemptsSince(ctx, args.since);

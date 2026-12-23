@@ -2,7 +2,7 @@ import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import { internalMutation } from "./_generated/server";
-import { queryExpiredAttemptCountBuckets } from "./attemptCounts";
+import { backfillAttemptCountBucketsBatch, queryExpiredAttemptCountBuckets } from "./attemptCounts";
 import {
   finishRetirement,
   keepForReturningWorker,
@@ -351,6 +351,7 @@ export const run = internalMutation({
     for (const bucket of expiredAttemptCountBuckets) {
       await ctx.db.delete(bucket._id);
     }
+    await backfillAttemptCountBucketsBatch(ctx, now);
 
     let slotsRepaired = 0;
     for (const machine of machines) {

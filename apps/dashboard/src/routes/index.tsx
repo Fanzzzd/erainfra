@@ -737,7 +737,13 @@ function FleetSummaryTiles({ machines }: { machines: MachineRowData[] | undefine
       />
       <StatTile
         label="Runs today"
-        value={runsToday === undefined ? undefined : String(runsToday)}
+        value={
+          runsToday === undefined
+            ? undefined
+            : runsToday.truncated
+              ? `${runsToday.count}+`
+              : String(runsToday.count)
+        }
         detail="Scale-set Attempts since midnight"
       />
     </div>

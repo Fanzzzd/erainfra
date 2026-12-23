@@ -387,6 +387,17 @@ export default defineSchema({
     count: v.number(),
   }).index("by_bucket_start", ["bucketStartMs"]),
 
+  // Singleton cutover and backfill cursor for `attemptCountBuckets` (attemptCounts.ts).
+  // Keeps pre-deploy backfill (`_creationTime < liveFromMs`) strictly disjoint from
+  // live `insertAttempt` increments (`_creationTime >= liveFromMs`).
+  attemptCountState: defineTable({
+    key: v.string(),
+    liveFromMs: v.number(),
+    backfillCursor: v.union(v.string(), v.null()),
+    backfillFloorMs: v.number(),
+    backfillDone: v.boolean(),
+  }).index("by_key", ["key"]),
+
   // One bounded resource series per Attempt (at most 360 points per column), replaced whole by
   // every upload from the Worker that ran it. Read only by the Attempt page.
   attemptMetrics: defineTable(attemptMetricsFields).index("by_attempt", ["attemptId"]),
