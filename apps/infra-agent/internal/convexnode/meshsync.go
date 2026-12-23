@@ -254,12 +254,15 @@ func (m *meshLoop) revokePendingRoutes() {
 		}
 		tb, err := m.readRoutes(m.o.RoutesFile)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				m.routesRevokePending = false
-				return
-			}
-			if m.desiredIngress == nil {
-				m.ingress = nil
+			if errors.Is(err, os.ErrNotExist) || m.desiredIngress == nil {
+				// A running gateway proxy retains its last in-memory table when RoutesFile
+				// disappears, so write an empty revoking table to clear stale routes even if
+				// Sidecar.ApplyDesired keeps failing.
+				if m.desiredIngress == nil {
+					m.ingress = nil
+				} else {
+					m.ingress = &MeshIngress{}
+				}
 				m.tableRevision = revokingRevision(m.desiredRevision)
 				m.routesDirty = true
 				m.routesRevokePending = false

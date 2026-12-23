@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -953,4 +954,261 @@ func TestGatewayDemotionAfterRestartIgnoresReadError(t *testing.T) {
 	if changed, err := proxy.Reload(); err != nil || !changed {
 		t.Fatalf("proxy demotion reload = (%v, %v), want (true, nil)", changed, err)
 	}
+}
+
+// When RoutesFile disappears before an Infra Agent restart, a running gateway.Proxy retains its
+// last in-memory route table. Restarting the Infra Agent while Sidecar.ApplyDesired keeps failing
+// (and Convex answers Unchanged) must still write an empty revoking table so the proxy drops
+// stale routes, both when the Node stays a gateway and when it is demoted.
+func TestGatewayMissingRoutesFileAfterRestartRevokesProxyRoutes(t *testing.T) {
+	serveHost := func(t *testing.T, p *gateway.Proxy, host string) (int, string) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+"/", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+
+	t.Run("gateway_stays_gateway", func(t *testing.T) {
+		localApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("local-app-ok"))
+		}))
+		t.Cleanup(localApp.Close)
+		localPort := portOf(t, localApp.Listener.Addr().String())
+
+		f := newFakeConvex(t)
+		routes := filepath.Join(t.TempDir(), "routes.json")
+		g1 := newMeshNode(t, f, "gw")
+		g1.loop.o.RoutesFile = routes
+
+		app1, _ := provenPeer(f, "app-1")
+		app2, _ := provenPeer(f, "app-2")
+
+		// Rev 1: gateway serves a local App route and a mesh route.
+		f.gateway(g1.credential, true)
+		f.route("localapp", g1.credential, localPort, 0)
+		f.route("web1", app1, 62001, 61234)
+
+		g1.heartbeat()
+		g1.advance(0)
+		g1.advance(3 * time.Second)
+
+		proxy, err := gateway.New(gateway.Config{Zones: []string{"example.test"}, RoutesFile: routes, Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := proxy.Reload(); err != nil || !changed {
+			t.Fatalf("proxy initial reload = (%v, %v), want (true, nil)", changed, err)
+		}
+		if code, body := serveHost(t, proxy, "localapp.example.test"); code != http.StatusOK || body != "local-app-ok" {
+			t.Fatalf("initial localapp response = (%d, %q), want (200, local-app-ok)", code, body)
+		}
+
+		// Remove RoutesFile: proxy.Reload fails, and the proxy keeps serving the stale table.
+		if err := os.Remove(routes); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := proxy.Reload(); changed || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("proxy reload after remove = (%v, %v), want (false, ErrNotExist)", changed, err)
+		}
+		if code, body := serveHost(t, proxy, "localapp.example.test"); code != http.StatusOK || body != "local-app-ok" {
+			t.Fatalf("stale localapp response = (%d, %q), want (200, local-app-ok)", code, body)
+		}
+
+		// Rev 2: revoke localapp, keep web1, add web2 whose listener bind keeps failing.
+		f.unroute("localapp")
+		f.route("web2", app2, 62002, 61235)
+
+		// Restart the Infra Agent sharing the same RoutesFile path.
+		g2 := newMeshNode(t, f, "gw")
+		g2.loop.o.RoutesFile = routes
+		g2.sidecar.SetFailLink("ingress.web2", true)
+		var seenBeforeApply []gateway.Table
+		g2.loop.o.Sidecar = applySpySidecar{
+			Sidecar: g2.manager,
+			beforeApply: func() {
+				if tb, err := gateway.ReadTable(routes); err == nil {
+					seenBeforeApply = append(seenBeforeApply, tb)
+				}
+			},
+		}
+
+		_, _, fullBefore, unchangedBefore := f.counts()
+		g2.heartbeat()
+		g2.advance(0)
+		g2.advance(3 * time.Second)
+
+		if g2.loop.applied || g2.loop.converged || g2.loop.routesRevokePending || g2.loop.routesDirty {
+			t.Fatalf("post-restart state = applied:%v converged:%v revokePending:%v dirty:%v",
+				g2.loop.applied, g2.loop.converged, g2.loop.routesRevokePending, g2.loop.routesDirty)
+		}
+		if len(seenBeforeApply) != 1 || !seenBeforeApply[0].Gateway || len(seenBeforeApply[0].Routes) != 0 {
+			t.Fatalf("table before ApplyDesired = %+v, want Gateway:true Routes:[]", seenBeforeApply)
+		}
+		tb := readRoutes(t, routes)
+		if !tb.Gateway || len(tb.Routes) != 0 {
+			t.Fatalf("revoking routes = %+v, want Gateway:true Routes:[]", tb)
+		}
+		if tb.Revision != revokingRevision(g2.loop.desiredRevision) {
+			t.Fatalf("revoking revision = %q, want %q", tb.Revision, revokingRevision(g2.loop.desiredRevision))
+		}
+		if changed, err := proxy.Reload(); err != nil || !changed {
+			t.Fatalf("proxy revoking reload = (%v, %v), want (true, nil)", changed, err)
+		}
+		if code, _ := serveHost(t, proxy, "localapp.example.test"); code != http.StatusNotFound {
+			t.Fatalf("revoked localapp status = %d, want 404", code)
+		}
+
+		// Keep ApplyDesired failing across subsequent StatePolls where Convex returns Unchanged.
+		for range 2 {
+			g2.advance(10 * time.Second)
+		}
+		_, _, fullAfter, unchangedAfter := f.counts()
+		if fullAfter != fullBefore+1 || unchangedAfter < unchangedBefore+2 {
+			t.Fatalf("state polls = full:%d->%d unchanged:%d->%d", fullBefore, fullAfter, unchangedBefore, unchangedAfter)
+		}
+		tb = readRoutes(t, routes)
+		if !tb.Gateway || len(tb.Routes) != 0 || tb.Revision != revokingRevision(g2.loop.desiredRevision) {
+			t.Fatalf("routes during unchanged retries = %+v", tb)
+		}
+		if code, _ := serveHost(t, proxy, "localapp.example.test"); code != http.StatusNotFound {
+			t.Fatalf("localapp status during retries = %d, want 404", code)
+		}
+
+		// Once ApplyDesired succeeds, the full table promotes cleanly under <rev>.
+		g2.sidecar.SetFailLink("ingress.web2", false)
+		g2.advance(time.Second)
+
+		if !g2.loop.applied || !g2.loop.converged || g2.loop.routesRevokePending || g2.loop.routesDirty {
+			t.Fatalf("converged state = applied:%v converged:%v revokePending:%v dirty:%v",
+				g2.loop.applied, g2.loop.converged, g2.loop.routesRevokePending, g2.loop.routesDirty)
+		}
+		tb = readRoutes(t, routes)
+		if !tb.Gateway || len(tb.Routes) != 2 || upstreamOf(tb, "web1") != "127.0.0.1:61234" || upstreamOf(tb, "web2") != "127.0.0.1:61235" || upstreamOf(tb, "localapp") != "" {
+			t.Fatalf("promoted routes = %+v, want web1 and web2", tb)
+		}
+		if tb.Revision != g2.loop.desiredRevision || strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
+			t.Fatalf("promoted revision = %q, want %q", tb.Revision, g2.loop.desiredRevision)
+		}
+		if changed, err := proxy.Reload(); err != nil || !changed {
+			t.Fatalf("proxy promoted reload = (%v, %v), want (true, nil)", changed, err)
+		}
+		if code, _ := serveHost(t, proxy, "localapp.example.test"); code != http.StatusNotFound {
+			t.Fatalf("localapp status after promote = %d, want 404", code)
+		}
+	})
+
+	t.Run("gateway_demoted", func(t *testing.T) {
+		localApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("local-app-ok"))
+		}))
+		t.Cleanup(localApp.Close)
+		localPort := portOf(t, localApp.Listener.Addr().String())
+
+		f := newFakeConvex(t)
+		routes := filepath.Join(t.TempDir(), "routes.json")
+		g1 := newMeshNode(t, f, "gw")
+		g1.loop.o.RoutesFile = routes
+
+		app1, _ := provenPeer(f, "app-1")
+		f.gateway(g1.credential, true)
+		f.route("localapp", g1.credential, localPort, 0)
+		f.route("web1", app1, 62001, 61234)
+
+		g1.heartbeat()
+		g1.advance(0)
+		g1.advance(3 * time.Second)
+
+		proxy, err := gateway.New(gateway.Config{Zones: []string{"example.test"}, RoutesFile: routes, Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := proxy.Reload(); err != nil || !changed {
+			t.Fatalf("proxy initial reload = (%v, %v), want (true, nil)", changed, err)
+		}
+		if code, body := serveHost(t, proxy, "localapp.example.test"); code != http.StatusOK || body != "local-app-ok" {
+			t.Fatalf("initial localapp response = (%d, %q), want (200, local-app-ok)", code, body)
+		}
+
+		// Remove RoutesFile: proxy.Reload fails and keeps serving the stale route.
+		if err := os.Remove(routes); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := proxy.Reload(); changed || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("proxy reload after remove = (%v, %v), want (false, ErrNotExist)", changed, err)
+		}
+		if code, body := serveHost(t, proxy, "localapp.example.test"); code != http.StatusOK || body != "local-app-ok" {
+			t.Fatalf("stale localapp response = (%d, %q), want (200, local-app-ok)", code, body)
+		}
+
+		// Demote the gateway in Convex while an unrelated link bind keeps failing.
+		f.gateway(g1.credential, false)
+		f.link("cache", app1, g1.credential, 6379, 16379)
+
+		g2 := newMeshNode(t, f, "gw")
+		g2.loop.o.RoutesFile = routes
+		g2.sidecar.SetFailLink("cache", true)
+		var seenBeforeApply []gateway.Table
+		g2.loop.o.Sidecar = applySpySidecar{
+			Sidecar: g2.manager,
+			beforeApply: func() {
+				if tb, err := gateway.ReadTable(routes); err == nil {
+					seenBeforeApply = append(seenBeforeApply, tb)
+				}
+			},
+		}
+
+		_, _, fullBefore, unchangedBefore := f.counts()
+		g2.heartbeat()
+		g2.advance(0)
+		g2.advance(3 * time.Second)
+
+		if g2.loop.applied || g2.loop.converged || g2.loop.routesRevokePending || g2.loop.routesDirty {
+			t.Fatalf("post-restart demotion state = applied:%v converged:%v revokePending:%v dirty:%v",
+				g2.loop.applied, g2.loop.converged, g2.loop.routesRevokePending, g2.loop.routesDirty)
+		}
+		if len(seenBeforeApply) != 1 || seenBeforeApply[0].Gateway || len(seenBeforeApply[0].Routes) != 0 {
+			t.Fatalf("table before demotion ApplyDesired = %+v, want Gateway:false Routes:[]", seenBeforeApply)
+		}
+		tb := readRoutes(t, routes)
+		if tb.Gateway || len(tb.Routes) != 0 {
+			t.Fatalf("demoted routes = %+v, want Gateway:false Routes:[]", tb)
+		}
+		if tb.Revision != revokingRevision(g2.loop.desiredRevision) {
+			t.Fatalf("demoted revision = %q, want %q", tb.Revision, revokingRevision(g2.loop.desiredRevision))
+		}
+		if changed, err := proxy.Reload(); err != nil || !changed {
+			t.Fatalf("proxy demotion reload = (%v, %v), want (true, nil)", changed, err)
+		}
+		if code, _ := serveHost(t, proxy, "localapp.example.test"); code != http.StatusNotFound {
+			t.Fatalf("demoted localapp status = %d, want 404", code)
+		}
+
+		// Subsequent Unchanged polls while ApplyDesired still fails keep routes empty.
+		g2.advance(10 * time.Second)
+		_, _, fullAfter, unchangedAfter := f.counts()
+		if fullAfter != fullBefore+1 || unchangedAfter < unchangedBefore+1 {
+			t.Fatalf("state polls = full:%d->%d unchanged:%d->%d", fullBefore, fullAfter, unchangedBefore, unchangedAfter)
+		}
+		if code, _ := serveHost(t, proxy, "localapp.example.test"); code != http.StatusNotFound {
+			t.Fatalf("demoted localapp status after unchanged poll = %d, want 404", code)
+		}
+
+		// Once ApplyDesired succeeds, the final non-gateway table promotes under <rev>.
+		g2.sidecar.SetFailLink("cache", false)
+		g2.advance(time.Second)
+
+		if !g2.loop.applied || !g2.loop.converged || g2.loop.routesRevokePending || g2.loop.routesDirty {
+			t.Fatalf("converged demotion state = applied:%v converged:%v revokePending:%v dirty:%v",
+				g2.loop.applied, g2.loop.converged, g2.loop.routesRevokePending, g2.loop.routesDirty)
+		}
+		tb = readRoutes(t, routes)
+		if tb.Gateway || len(tb.Routes) != 0 || tb.Revision != g2.loop.desiredRevision {
+			t.Fatalf("promoted demoted routes = %+v, want Gateway:false Routes:[] rev=%q", tb, g2.loop.desiredRevision)
+		}
+		if changed, err := proxy.Reload(); err != nil || !changed {
+			t.Fatalf("proxy converged demotion reload = (%v, %v), want (true, nil)", changed, err)
+		}
+	})
 }
