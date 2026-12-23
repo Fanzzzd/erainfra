@@ -83,7 +83,7 @@ HELPERS="$TMP_ROOT/helpers.sh"
   for fn in has_sysfs_token validate_hugepages_gib validate_cpu_governor \
     write_host_modules emit_sysctl_if_present raise_sysctl_if_present write_host_forwarding_sysctls \
     write_host_tuning_sysctls apply_optional_sysctls \
-    resolve_block_disks queue_floor_rule configure_storage_queues write_host_tune_script; do
+    resolve_block_disks queue_floor_rule switch_scheduler configure_storage_queues write_host_tune_script; do
     extract_fn "$fn"
     printf '\n'
   done
@@ -329,7 +329,7 @@ assert_eq "$(cat "$SYS_DEV/nvme1n1/queue/read_ahead_kb")" '256' 'NVMe immediate 
 UDEV_MIX="$TMP_ROOT/60-mix.rules"
 bash -c ". '$HELPERS'; configure_storage_queues '$UDEV_MIX' '/dev/sdb1' '/dev/sdc' '$SYS_BLK'"
 udev_mix_txt=$(cat "$UDEV_MIX")
-assert_contains "$udev_mix_txt" 'KERNEL=="sdb", ATTR{queue/scheduler}="mq-deadline"' 'non-rotational SSD gets mq-deadline'
+assert_contains "$udev_mix_txt" 'ACTION=="add", KERNEL=="sdb", ATTR{queue/scheduler}="mq-deadline"' 'non-rotational SSD gets mq-deadline as it appears'
 assert_contains "$udev_mix_txt" 'KERNEL=="sdc", ATTR{queue/rq_affinity}="2"' 'rotational HDD skips forced SSD scheduler'
 # udev matches with shell patterns, so a case statement checks the ones in the rule.
 below_floor() { # attribute, value
@@ -402,6 +402,7 @@ assert_contains "$unit_txt" 'IOSchedulingPriority=0' 'runtime service sets IOSch
 
 # Verify uninstall removes all added tuning files and unit.
 uninstall_fn=$(extract_fn uninstall)
+assert_contains "$uninstall_fn" 'rm -rf "$RC_PREVIOUS_DIR"' 'uninstall removes the state of an unfinished update'
 assert_contains "$uninstall_fn" '$HOST_TUNE_UNIT' 'uninstall removes runner-center-host-tune.service'
 assert_contains "$uninstall_fn" '$SYSCTL_CONF' 'uninstall removes /etc/sysctl.d/99-runner-center.conf'
 assert_contains "$uninstall_fn" '$SYSCTL_TUNING_CONF' 'uninstall removes /etc/sysctl.d/99-runner-center-tuning.conf'
@@ -542,8 +543,8 @@ STUB
   cat > "$UP_BIN/pgrep" <<'STUB'
 #!/usr/bin/env bash
 [ "$PGREP_FAILS" = 0 ] || exit 3
-echo "$GUESTS"
-[ "$GUESTS" != 0 ]
+[ "$GUESTS" != 0 ] || exit 1
+seq "$GUESTS"
 STUB
   chmod +x "$UP_BIN"/*
   : > "$UP/log"

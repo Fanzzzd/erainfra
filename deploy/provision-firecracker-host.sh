@@ -494,6 +494,23 @@ queue_floor_rule() { # disk, queue directory, attribute, our value, pattern
     "$1" "$3" "$5" "$3" "$4"
 }
 
+# Switches a queue's scheduler, which resets its depth. Succeeds only when the depth is
+# no lower than before; otherwise the previous scheduler and depth come back.
+switch_scheduler() { # queue directory, scheduler
+  local dir=$1 previous depth after
+  previous=$(sed -n 's/.*\[\(.*\)\].*/\1/p' "$dir/scheduler")
+  [ "$previous" != "$2" ] || return 0
+  depth=$(cat "$dir/nr_requests" 2>/dev/null) || depth=0
+  printf '%s\n' "$2" 2>/dev/null > "$dir/scheduler" || return 1
+  after=$(cat "$dir/nr_requests" 2>/dev/null) || after=0
+  [ "$after" -lt "$depth" ] || return 0
+  ! printf '%s\n' "$depth" 2>/dev/null > "$dir/nr_requests" || return 0
+  note "kept scheduler $previous on $dir: $2 cannot hold its queue depth of $depth"
+  printf '%s\n' "$previous" > "$dir/scheduler"
+  printf '%s\n' "$depth" > "$dir/nr_requests"
+  return 1
+}
+
 configure_storage_queues() {
   local rules_path=$1 data_dev=$2 meta_dev=$3 sys_block=${4:-/sys/class/block}
   local dev real_dev dev_name disk queue_dir sched rule rotational
@@ -528,9 +545,11 @@ configure_storage_queues() {
           fi
           ;;
       esac
-      if [ -n "$sched" ] && has_sysfs_token "$queue_dir/scheduler" "$sched"; then
-        printf '%s\n' "$sched" > "$queue_dir/scheduler" 2>/dev/null || true
-        rule="$rule, ATTR{queue/scheduler}=\"$sched\""
+      # Only as the device appears: on a later event the switch would reset a queue
+      # depth the operator has raised since.
+      if [ -n "$sched" ] && has_sysfs_token "$queue_dir/scheduler" "$sched" &&
+         switch_scheduler "$queue_dir" "$sched" >&2; then
+        printf 'ACTION=="add", KERNEL=="%s", ATTR{queue/scheduler}="%s"\n' "$disk" "$sched"
       fi
       if [ -w "$queue_dir/rq_affinity" ]; then
         printf '2\n' > "$queue_dir/rq_affinity" 2>/dev/null || true
@@ -627,8 +646,9 @@ download_verified() {
 refuse_reload_under_running_guests() {
   # pgrep exits 1 when nothing matches. Any other failure is not an answer.
   local running status=0
-  running=$(pgrep -c -x firecracker) || status=$?
+  running=$(pgrep -x firecracker) || status=$?
   [ "$status" -le 1 ] || fail 'could not list the running Firecracker VMs with pgrep'
+  running=$(printf '%s' "$running" | grep -c . || true)
   [ "$running" -gt 0 ] || return 0
   if [ "$FORCE_NETWORK_RELOAD" -eq 1 ]; then
     note "--force-network-reload: provisioning with $running Firecracker VMs running."
@@ -921,6 +941,9 @@ uninstall() {
   # take a Profile's job intake down with the Worker.
   rm -f "$RC_LIB_DIR/runner-center-runtime" "$RC_LIB_DIR/thinpool-setup.sh"
   rm -f "$HOST_TUNE_SCRIPT"
+  # --update alone writes here. Left behind, its state would steer the update of a
+  # later installation.
+  rm -rf "$RC_PREVIOUS_DIR"
   rm -f /usr/local/bin/firecracker "$RC_ETC_DIR/thinpool.env" "$RC_RUNTIME_ENV" \
     "$RC_ETC_DIR/containerd.toml"
   # Take the private directory trees with them, rather than leaving a skeleton
@@ -1468,6 +1491,11 @@ fi
 step 'Verifying readiness'
 sleep 2
 if "$RC_LIB_DIR/runner-center-runtime" preflight; then
+  # This installation is the good one now; an older backup must not replace it.
+  if [ -e "$STOPPED_AGENT_MARKER" ]; then
+    note "an earlier update left $AGENT_UNIT of $(cat "$STOPPED_AGENT_MARKER") stopped; start it again"
+  fi
+  rm -rf "$RC_PREVIOUS_DIR"
   printf '\n✅ This host can run EraInfra Firecracker Profiles.\n'
 else
   printf '\n❌ Readiness failed. The report above names every broken check.\n' >&2
