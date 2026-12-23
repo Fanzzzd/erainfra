@@ -214,14 +214,15 @@ func (l *machineLease) cleanup(ctx context.Context, stop bool) error {
 			}
 			cancelKill()
 		}
-		if vmmExited {
-			if l.releaseHugePages != nil {
-				l.releaseHugePages()
-			}
-			if l.releaseCPUs != nil {
-				l.releaseCPUs()
-			}
+		if !vmmExited && (l.releaseHugePages != nil || l.releaseCPUs != nil) {
+			slog.Warn("deferring host hugepage/CPU release after teardown timeout until Firecracker VMM exits")
 		}
+		releaseOnVMMExit(
+			vmmExited,
+			func() error { return l.machine.Wait(context.Background()) },
+			l.releaseHugePages,
+			l.releaseCPUs,
+		)
 		if err := l.console.Close(); err != nil {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("close console log: %w", err))
 		}

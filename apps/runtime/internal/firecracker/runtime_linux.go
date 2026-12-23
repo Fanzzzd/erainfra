@@ -207,7 +207,7 @@ func New(config Config) (*Runtime, error) {
 		return nil, err
 	}
 	runtime.admission = gate
-	hugePages, err := newHugePagePool(config.HugePages, readHostHugePages)
+	hugePages, err := newHugePagePoolWithFaultReader(config.HugePages, readHostHugePages, readHostProcessHugePages2M)
 	if err != nil {
 		return nil, fmt.Errorf("configure hugepages: %w", err)
 	}

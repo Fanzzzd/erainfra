@@ -120,17 +120,25 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if returnedError != nil && hugePageRes != nil {
-			hugePageRes.Release()
-		}
-	}()
 
 	cpuRes := r.cpus.Reserve(int(definition.profile.VCPUs))
+	vmmExited := true
+	var waitVMMExit func() error
 	defer func() {
-		if returnedError != nil && cpuRes != nil {
-			cpuRes.Release()
+		if returnedError == nil {
+			return
 		}
+		var releaseHuge, releaseCPU func()
+		if hugePageRes != nil {
+			releaseHuge = hugePageRes.Release
+		}
+		if cpuRes != nil {
+			releaseCPU = cpuRes.Release
+		}
+		if !vmmExited && (releaseHuge != nil || releaseCPU != nil) {
+			slog.Warn("deferring host hugepage/CPU release after failed boot until Firecracker VMM exits", "vm", definition.id)
+		}
+		releaseOnVMMExit(vmmExited, waitVMMExit, releaseHuge, releaseCPU)
 	}()
 
 	vmmContext, cancelVMM := context.WithCancel(context.Background())
@@ -189,6 +197,7 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 		cancelVMM()
 		return nil, fmt.Errorf("create Firecracker VM: %w", err)
 	}
+	waitVMMExit = func() error { return machine.Wait(context.Background()) }
 	// Pin the Firecracker VMM process before InstanceStart so Linux first-touch
 	// allocation places guest RAM and hugepages on the chosen local NUMA node,
 	// and spawned fc_vcpu threads inherit the affinity mask.
@@ -218,15 +227,16 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(fc.Handler{
 			Name: "erainfra.ConfigureHugePages",
 			Fn: func(handlerContext context.Context, machine *fc.Machine) error {
-				if patchErr := patchMachineHugePages(handlerContext, machine.Cfg.SocketPath); patchErr != nil {
-					hugePageRes.Release()
-					if r.hugePages.Mode() == HugePages2M {
-						return fmt.Errorf("enable 2 MiB hugepages: %w", patchErr)
-					}
-					slog.Warn("Firecracker rejected 2 MiB hugepages; continuing with 4 KiB/THP",
-						"vm", definition.id, "error", patchErr)
+				if pid, pidErr := machine.PID(); pidErr == nil {
+					hugePageRes.SetPID(pid)
 				}
-				return nil
+				return configureMachineHugePages(
+					handlerContext,
+					machine.Cfg.SocketPath,
+					r.hugePages.Mode(),
+					hugePageRes,
+					definition.id,
+				)
 			},
 		})
 	}
@@ -280,7 +290,8 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 	if definition.metadata != nil {
 		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(fc.NewSetMetadataHandler(definition.metadata))
 	}
-	if err := startMachine(ctx, machine, vmmContext, cancelVMM); err != nil {
+	vmmExited, err = startMachine(ctx, machine, vmmContext, cancelVMM)
+	if err != nil {
 		return nil, err
 	}
 	if cpuPinned && cpuRes != nil {
@@ -379,34 +390,31 @@ func startMachine(
 	machine *fc.Machine,
 	vmmContext context.Context,
 	cancelVMM context.CancelFunc,
-) error {
+) (bool, error) {
 	started := make(chan error, 1)
 	go func() { started <- machine.Start(vmmContext) }()
 	select {
 	case err := <-started:
 		if err != nil {
 			cancelVMM()
-			waitForVMMExit(machine)
-			return fmt.Errorf("start Firecracker VM: %w", err)
+			return waitForVMMExit(machine), fmt.Errorf("start Firecracker VM: %w", err)
 		}
-		return nil
+		return false, nil
 	case <-ctx.Done():
 		cancelVMM()
 		// Wait for Start to return so no goroutine outlives the call.
 		<-started //nolint:errcheck // Start's error is the cancel just issued; the deadline is the cause
-		waitForVMMExit(machine)
-
-		return fmt.Errorf("start Firecracker VM: %w", ctx.Err())
+		return waitForVMMExit(machine), fmt.Errorf("start Firecracker VM: %w", ctx.Err())
 	}
 }
 
 // waitForVMMExit waits for a started Firecracker process to exit after a failed
-// boot before callers release hugepage reservations, CPU affinity, or workDir.
-func waitForVMMExit(machine *fc.Machine) {
+// boot and reports whether the process is confirmed gone.
+func waitForVMMExit(machine *fc.Machine) bool {
 	if _, err := machine.PID(); err != nil {
-		return
+		return true
 	}
 	exitContext, cancel := context.WithTimeout(context.Background(), vmmExitTimeout)
 	defer cancel()
-	_ = machine.Wait(exitContext)
+	return !errors.Is(machine.Wait(exitContext), context.DeadlineExceeded)
 }
