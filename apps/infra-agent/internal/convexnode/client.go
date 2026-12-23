@@ -74,12 +74,15 @@ type Client struct {
 	appLocksMu sync.Mutex
 	appLocks   map[string]chan struct{}
 
-	// Async command tracking used by Run so long builds never block spec/logs or other Apps.
-	inFlightMu sync.Mutex
-	inFlight   map[string]struct{}
-	readSlots  chan struct{}
-	workSlots  chan struct{}
-	wg         sync.WaitGroup
+	// Async command tracking used by Run so long builds never block heartbeats or distinct-App work.
+	inFlightMu    sync.Mutex
+	inFlight      map[string]struct{}
+	activeClaims  int
+	nodeLeaseBusy bool
+	wakePoll      chan struct{}
+	readSlots     chan struct{}
+	workSlots     chan struct{}
+	wg            sync.WaitGroup
 }
 
 // registration is the Node's EndpointId as the last heartbeat reported it.
@@ -148,6 +151,7 @@ func New(cfg Config, executor Executor) (*Client, error) {
 		now:           time.Now,
 		appLocks:      make(map[string]chan struct{}),
 		inFlight:      make(map[string]struct{}),
+		wakePoll:      make(chan struct{}, 1),
 		readSlots:     make(chan struct{}, 8),
 		workSlots:     make(chan struct{}, 4),
 	}
@@ -455,6 +459,12 @@ func (c *Client) logf(format string, args ...any) {
 	oplog.Printf(format, args...)
 }
 
+func (c *Client) isNodeLeaseBusy() bool {
+	c.inFlightMu.Lock()
+	defer c.inFlightMu.Unlock()
+	return c.nodeLeaseBusy && c.activeClaims > 0
+}
+
 func (c *Client) step(ctx context.Context, async bool) (bool, error) {
 	// A change in the blocked state is reported on the next poll, not up to 15 seconds later.
 	if err := c.ensureHeartbeat(ctx); err != nil {
@@ -464,6 +474,18 @@ func (c *Client) step(ctx context.Context, async bool) (bool, error) {
 	// freed, and the blocked state cleared, as soon as Convex finishes their commands.
 	if err := c.sweepJournal(ctx, c.journal.full()); err != nil {
 		c.logf("connect-convex: journal status sweep failed: %v", err)
+	}
+	if async {
+		select {
+		case <-c.wakePoll:
+		default:
+		}
+		// Convex enforces one active command lease per Node (nodeCommands.ts). Once a concurrent
+		// claim is rejected with 409 while this Node holds an active lease, skip redundant polls
+		// until the active command finishes and signals wakePoll.
+		if c.isNodeLeaseBusy() {
+			return false, nil
+		}
 	}
 	// The mesh snapshot is not fetched here: a bad link or an unavailable mesh state must not
 	// stop this Node from running its commands (see RunMesh).
@@ -482,8 +504,12 @@ func (c *Client) step(ctx context.Context, async bool) (bool, error) {
 		c.cursor = *page.Cursor
 	}
 	if async {
-		dispatched := c.dispatchAsync(ctx, page.Commands)
-		return dispatched || c.cursor != "", nil
+		claimed, err := c.dispatchAsync(ctx, page.Commands)
+		if c.isNodeLeaseBusy() {
+			c.cursor = ""
+			return false, err
+		}
+		return claimed || c.cursor != "", err
 	}
 	if len(page.Commands) <= 1 {
 		progressed := false
@@ -703,6 +729,9 @@ func (c *Client) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-c.wakePoll:
+			timer.Stop()
+			delay = 0
 		case <-timer.C:
 		}
 	}

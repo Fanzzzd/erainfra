@@ -162,10 +162,13 @@ func isReadOnlyCommand(kind string) bool {
 	return kind == "spec" || kind == "logs"
 }
 
-// dispatchAsync starts each newly seen command on a bounded background pool so a long build never
-// blocks subsequent polls from picking up spec, logs, or distinct-App commands.
-func (c *Client) dispatchAsync(ctx context.Context, cmds []pendingCommand) bool {
-	dispatched := false
+// dispatchAsync claims newly seen commands before spawning background workers so a 409 lease
+// conflict is never counted as forward progress and never spins the poll loop. When the control
+// plane rejects a concurrent claim with 409 while this Node already holds an active lease, further
+// claims wait until the active lease finishes.
+func (c *Client) dispatchAsync(ctx context.Context, cmds []pendingCommand) (bool, error) {
+	claimed := false
+	var fullErr error
 	for _, cmd := range cmds {
 		if cmd.ID == "" {
 			continue
@@ -175,6 +178,10 @@ func (c *Client) dispatchAsync(ctx context.Context, cmds []pendingCommand) bool 
 			slots = c.readSlots
 		}
 		c.inFlightMu.Lock()
+		if c.nodeLeaseBusy && c.activeClaims > 0 {
+			c.inFlightMu.Unlock()
+			break
+		}
 		if _, running := c.inFlight[cmd.ID]; running {
 			c.inFlightMu.Unlock()
 			continue
@@ -187,17 +194,59 @@ func (c *Client) dispatchAsync(ctx context.Context, cmds []pendingCommand) bool 
 			c.inFlightMu.Unlock()
 			continue
 		}
-		dispatched = true
+		claim, err := c.claimCommand(ctx, cmd)
+		if err != nil {
+			c.inFlightMu.Lock()
+			delete(c.inFlight, cmd.ID)
+			var status apiStatusError
+			conflict := errors.As(err, &status) && status.status == http.StatusConflict
+			serialized := false
+			if conflict && c.activeClaims > 0 {
+				c.nodeLeaseBusy = true
+				serialized = true
+			}
+			c.inFlightMu.Unlock()
+			<-slots
+			if conflict {
+				if serialized {
+					break
+				}
+				continue
+			}
+			if errors.Is(err, ErrJournalFull) {
+				if fullErr == nil {
+					fullErr = err
+				}
+				continue
+			}
+			return claimed, err
+		}
+		c.inFlightMu.Lock()
+		c.activeClaims++
+		c.inFlightMu.Unlock()
+		claimed = true
 		c.wg.Add(1)
-		go func(cmd pendingCommand, slots chan struct{}) {
+		go func(cmd pendingCommand, claim commandClaim, slots chan struct{}) {
 			defer c.wg.Done()
 			defer func() {
 				c.inFlightMu.Lock()
 				delete(c.inFlight, cmd.ID)
+				c.activeClaims--
+				wake := false
+				if c.activeClaims == 0 && c.nodeLeaseBusy {
+					c.nodeLeaseBusy = false
+					wake = true
+				}
 				c.inFlightMu.Unlock()
 				<-slots
+				if wake {
+					select {
+					case c.wakePoll <- struct{}{}:
+					default:
+					}
+				}
 			}()
-			err := c.execute(ctx, cmd)
+			err := c.executeClaimed(ctx, cmd, claim)
 			if ctx.Err() != nil {
 				return
 			}
@@ -209,9 +258,9 @@ func (c *Client) dispatchAsync(ctx context.Context, cmds []pendingCommand) bool 
 			c.stepLogMu.Lock()
 			c.workerLog.observe(c.now(), err, c.logf)
 			c.stepLogMu.Unlock()
-		}(cmd, slots)
+		}(cmd, claim, slots)
 	}
-	return dispatched
+	return claimed, fullErr
 }
 
 // acquireLockWithClaim acquires the per-App serialization lock while renewing the Convex command
@@ -309,7 +358,7 @@ func payloadLockKey(p Payload) string {
 	}
 }
 
-func (c *Client) execute(ctx context.Context, cmd pendingCommand) error {
+func (c *Client) claimCommand(ctx context.Context, cmd pendingCommand) (commandClaim, error) {
 	journaled := cmd.Kind != "spec" && cmd.Kind != "logs"
 	// The journal is what makes a Node-side effect happen at most once per idempotency key. Convex
 	// leases fence only Convex writes; a command can be re-delivered after a lost result or a
@@ -324,7 +373,7 @@ func (c *Client) execute(ctx context.Context, cmd pendingCommand) error {
 				c.logf("connect-convex: journal status sweep failed: %v", err)
 			}
 			if c.journal.full() {
-				return c.journal.fullError()
+				return commandClaim{}, c.journal.fullError()
 			}
 		}
 	}
@@ -333,15 +382,27 @@ func (c *Client) execute(ctx context.Context, cmd pendingCommand) error {
 		LeaseUntil int64 `json:"leaseUntil"`
 	}
 	if err := c.request(ctx, "POST", "commands/claim", map[string]string{"commandId": cmd.ID, "owner": c.owner}, &lease); err != nil {
+		return commandClaim{}, err
+	}
+	return commandClaim{CommandID: cmd.ID, Owner: c.owner, Epoch: lease.Epoch}, nil
+}
+
+func (c *Client) execute(ctx context.Context, cmd pendingCommand) error {
+	claim, err := c.claimCommand(ctx, cmd)
+	if err != nil {
 		return err
 	}
-	claim := commandClaim{CommandID: cmd.ID, Owner: c.owner, Epoch: lease.Epoch}
+	return c.executeClaimed(ctx, cmd, claim)
+}
+
+func (c *Client) executeClaimed(ctx context.Context, cmd pendingCommand, claim commandClaim) error {
 	if cmd.Kind == "spec" {
 		return c.executeSpec(ctx, cmd, claim)
 	}
 	if cmd.Kind == "logs" {
 		return c.executeLogs(ctx, cmd, claim)
 	}
+	key := c.currentNodeID() + ":" + cmd.Key
 	outcome, exists, err := c.journal.lookup(key, cmd.ID)
 	if err != nil {
 		return err

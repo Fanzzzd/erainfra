@@ -38,6 +38,8 @@ type Sidecar struct {
 	ops              map[string]int
 	signed           []string
 	disableReconcile bool
+	failLinks        map[string]bool
+	lastReconcile    meshclient.ReconcileRequest
 }
 
 // Start serves a fake sidecar on a socket in a fresh short private directory (macOS caps socket
@@ -58,7 +60,7 @@ func Start(t *testing.T) *Sidecar {
 // StartAt serves a fake sidecar on socket, whose directory must already exist and be private.
 func StartAt(t *testing.T, socket string) *Sidecar {
 	t.Helper()
-	s := &Sidecar{Socket: socket, direct: []string{"127.0.0.1:41641"}, exposures: map[string]meshclient.Exposure{}, links: map[string]meshclient.Link{}, ops: map[string]int{}}
+	s := &Sidecar{Socket: socket, direct: []string{"127.0.0.1:41641"}, exposures: map[string]meshclient.Exposure{}, links: map[string]meshclient.Link{}, ops: map[string]int{}, failLinks: map[string]bool{}}
 	s.Rekey()
 	l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", socket)
 	if err != nil {
@@ -151,6 +153,35 @@ func (s *Sidecar) Forget() {
 	defer s.mu.Unlock()
 	s.exposures = map[string]meshclient.Exposure{}
 	s.links = map[string]meshclient.Link{}
+}
+
+// ForgetAll drops fleet, relays, exposures and links, as a clean daemon restart without state.
+func (s *Sidecar) ForgetAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fleet = nil
+	s.relayCfg = meshclient.Relays{}
+	s.exposures = map[string]meshclient.Exposure{}
+	s.links = map[string]meshclient.Link{}
+}
+
+// SetFailLink makes link/reconcile fail when binding name (after fleet and exposure revocations
+// have already been applied, matching apps/mesh/src/daemon.rs).
+func (s *Sidecar) SetFailLink(name string, fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fail {
+		s.failLinks[name] = true
+	} else {
+		delete(s.failLinks, name)
+	}
+}
+
+// LastReconcile returns the most recent batch reconcile request received by the sidecar.
+func (s *Sidecar) LastReconcile() meshclient.ReconcileRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastReconcile
 }
 
 // SetDisableReconcile makes the fake sidecar reject op="reconcile" with the same error an older
@@ -267,6 +298,9 @@ func (s *Sidecar) handle(op string, line []byte) (any, string, string) {
 		if json.Unmarshal(line, &l) != nil {
 			return nil, "bad_request", ""
 		}
+		if s.failLinks[l.Name] {
+			return nil, "bind_failed", "address already in use"
+		}
 		s.links[l.Name] = l
 		return map[string]string{"listen": l.Listen}, "", ""
 	case "reconcile":
@@ -277,6 +311,7 @@ func (s *Sidecar) handle(op string, line []byte) (any, string, string) {
 		if json.Unmarshal(line, &r) != nil {
 			return nil, "bad_request", ""
 		}
+		s.lastReconcile = r
 		if r.Fleet != nil {
 			for _, p := range *r.Fleet {
 				if p.ID == id {
@@ -312,6 +347,9 @@ func (s *Sidecar) handle(op string, line []byte) (any, string, string) {
 		if r.Links != nil {
 			next := make(map[string]meshclient.Link, len(*r.Links))
 			for _, l := range *r.Links {
+				if s.failLinks[l.Name] {
+					return nil, "bind_failed", "address already in use"
+				}
 				next[l.Name] = l
 				boundLinks[l.Name] = l.Listen
 			}

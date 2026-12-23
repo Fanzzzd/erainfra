@@ -117,6 +117,90 @@ func TestReconcilerSidecarBatchAndV1Fallback(t *testing.T) {
 	}
 }
 
+func TestReconcilerInvalidatesCacheOnPartialApplyFailure(t *testing.T) {
+	peerA := "1111111111111111111111111111111111111111111111111111111111111111"
+	peerB := "2222222222222222222222222222222222222222222222222222222222222222"
+
+	relays := meshclient.Relays{
+		List: []meshclient.Relay{{URL: "https://relay.example.com", QUICPort: 443}},
+	}
+	desired1 := meshclient.Desired{
+		V: 1,
+		Fleet: []meshclient.Peer{
+			{ID: peerA, RelayURLs: []string{"https://relay.example.com/"}, DirectAddrs: []string{"203.0.113.1:41641"}},
+		},
+		Relays: relays,
+		Exposures: []meshclient.Exposure{
+			{Name: "db", Target: "127.0.0.1:5432", AllowedPeers: []string{peerA}},
+		},
+		Links: []meshclient.Link{},
+	}
+	desired2 := meshclient.Desired{
+		V: 1,
+		Fleet: []meshclient.Peer{
+			{ID: peerB, RelayURLs: []string{"https://relay.example.com/"}, DirectAddrs: []string{"203.0.113.2:41641"}},
+		},
+		Relays:    relays,
+		Exposures: []meshclient.Exposure{},
+		Links: []meshclient.Link{
+			{Name: "api-redis", Peer: peerB, Service: "redis", Listen: "127.0.0.1:16379"},
+		},
+	}
+
+	for _, legacy := range []bool{false, true} {
+		name := "batch_reconcile"
+		if legacy {
+			name = "v1_fallback"
+		}
+		t.Run(name, func(t *testing.T) {
+			sidecar := meshtest.Start(t)
+			sidecar.SetDisableReconcile(legacy)
+			client := meshclient.New(sidecar.Socket)
+			t.Cleanup(func() { _ = client.Close() })
+			r := &meshclient.Reconciler{Client: client}
+			ctx := t.Context()
+
+			if _, err := r.Apply(ctx, desired1); err != nil {
+				t.Fatalf("first Apply: %v", err)
+			}
+
+			// Simulate partial apply failure: revocations apply, then link bind fails.
+			sidecar.SetFailLink("api-redis", true)
+			if _, err := r.Apply(ctx, desired2); err == nil {
+				t.Fatal("expected partial Apply failure when link bind is blocked")
+			}
+			if exps := sidecar.Exposures(); len(exps) != 0 {
+				t.Fatalf("revoked exposure remained after partial apply: %+v", exps)
+			}
+
+			// Simulate sidecar losing relays/fleet too before the retry; invalidated cache must
+			// re-send relays and fleet even though desired2.Relays matched desired1.Relays.
+			sidecar.ForgetAll()
+			sidecar.SetFailLink("api-redis", false)
+
+			st, err := r.Apply(ctx, desired2)
+			if err != nil {
+				t.Fatalf("retry Apply: %v", err)
+			}
+			if len(st.Exposures) != 0 || len(st.Links) != 1 || st.Links[0].Name != "api-redis" {
+				t.Fatalf("retry status = %+v", st)
+			}
+			if fleet := sidecar.Fleet(); len(fleet) != 1 || fleet[0].ID != peerB {
+				t.Fatalf("retry did not re-converge fleet: %+v", fleet)
+			}
+			if gotRelays := sidecar.Relays(); len(gotRelays.List) != 1 || gotRelays.List[0].URL != "https://relay.example.com" {
+				t.Fatalf("retry did not re-converge relays: %+v", gotRelays)
+			}
+			if !legacy {
+				last := sidecar.LastReconcile()
+				if last.Relays == nil || last.Fleet == nil {
+					t.Fatalf("batch retry skipped cached sections after failure: relays=%v fleet=%v", last.Relays != nil, last.Fleet != nil)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkReconcileRealSidecar compares atomic batch reconcile against legacy v1 per-item RPCs
 // (50 exposures + 50 links + fleet + relays) against a real erainfra-mesh binary when
 // ERAINFRA_MESH_BIN is set.

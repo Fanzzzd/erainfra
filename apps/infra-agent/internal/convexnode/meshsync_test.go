@@ -449,3 +449,99 @@ func TestChallengeBytesSurviveTheAgent(t *testing.T) {
 		t.Fatalf("message changed on the way to the sidecar: %q", signed)
 	}
 }
+
+// When a newer snapshot revokes a peer grant and fails mid-way (for example a listener port is
+// already in use after the daemon already applied fleet and exposure revocations), subsequent
+// drift/retry ticks must never fall back to the previous snapshot and restore the revoked grant.
+// Once the port clears, the daemon must converge forward to the newer snapshot.
+func TestPartialReconcileFailureNeverReappliesRevokedGrant(t *testing.T) {
+	f := newFakeConvex(t)
+	a := newMeshNode(t, f, "a")
+
+	peerA := f.enroll("peer-a")
+	idA := strings.Repeat("aa", 32)
+	f.prove(peerA, meshclient.Peer{ID: idA, RelayURLs: []string{}, DirectAddrs: []string{"192.0.2.10:4433"}})
+
+	peerB := f.enroll("peer-b")
+	idB := strings.Repeat("bb", 32)
+	f.prove(peerB, meshclient.Peer{ID: idB, RelayURLs: []string{}, DirectAddrs: []string{"192.0.2.11:4433"}})
+
+	// Revision 1: peerA is granted access to db on Node a.
+	f.link("db", a.credential, peerA, 5432, 15432)
+	a.heartbeat()
+	a.advance(0)
+	a.advance(3 * time.Second)
+
+	if exps := a.sidecar.Exposures(); len(exps) != 1 || !sameSet(exps["db"].AllowedPeers, []string{idA}) {
+		t.Fatalf("rev1 exposures = %+v, want peerA granted", exps)
+	}
+	if fleet := a.sidecar.Fleet(); len(fleet) != 1 || fleet[0].ID != idA {
+		t.Fatalf("rev1 fleet = %+v, want peerA", fleet)
+	}
+
+	// Revision 2: revoke peerA's db grant and add a consumer link to peerB whose port bind fails.
+	f.unlink("db", a.credential, peerA)
+	f.link("cache", peerB, a.credential, 6379, 16379)
+	a.sidecar.SetFailLink("cache", true)
+
+	// Trigger state poll: sidecar applies revocations (removes peerA) then fails binding "cache".
+	a.advance(10 * time.Second)
+	assertPeerARevoked := func(when string) {
+		t.Helper()
+		if exps := a.sidecar.Exposures(); len(exps) != 0 {
+			t.Fatalf("%s: revoked exposure reappeared: %+v", when, exps)
+		}
+		for _, p := range a.sidecar.Fleet() {
+			if p.ID == idA {
+				t.Fatalf("%s: revoked peerA restored in fleet: %+v", when, a.sidecar.Fleet())
+			}
+		}
+	}
+	assertPeerARevoked("after partial reconcile failure")
+	if links := a.sidecar.Links(); len(links) != 0 {
+		t.Fatalf("failing link should not be bound yet: %+v", links)
+	}
+
+	// Subsequent poll ticks (drift/retry ticks between StatePolls) must NEVER reapply rev1.
+	for i := range 5 {
+		a.advance(time.Second)
+		assertPeerARevoked(fmt.Sprintf("drift/retry tick %d", i+1))
+	}
+
+	// Even if Convex is temporarily unreachable at the next StatePoll, never fall back to rev1.
+	f.mu.Lock()
+	f.stateStatus = http.StatusServiceUnavailable
+	f.mu.Unlock()
+	a.advance(10 * time.Second)
+	assertPeerARevoked("during Convex outage while unconverged")
+
+	// Clear the blocked port and restore Convex: the very next tick converges forward to rev2.
+	a.sidecar.SetFailLink("cache", false)
+	f.mu.Lock()
+	f.stateStatus = 0
+	f.mu.Unlock()
+	a.advance(time.Second)
+
+	assertPeerARevoked("after convergence")
+	links := a.sidecar.Links()
+	if len(links) != 1 || links["cache"].Peer != idB || links["cache"].Listen != "127.0.0.1:16379" {
+		t.Fatalf("rev2 link not converged: %+v", links)
+	}
+	fleet := a.sidecar.Fleet()
+	if len(fleet) != 1 || fleet[0].ID != idB {
+		t.Fatalf("rev2 fleet = %+v, want only peerB", fleet)
+	}
+	record, err := os.ReadFile(filepath.Join(a.client.cfg.StateDir, "desired.json"))
+	if err != nil || strings.Contains(string(record), idA) || !strings.Contains(string(record), idB) {
+		t.Fatalf("desired.json = %s, err = %v", record, err)
+	}
+
+	// Once converged, steady-state polls send zero mutating reconcile calls.
+	recAfter := a.sidecar.Ops("reconcile")
+	for range 20 {
+		a.advance(time.Second)
+	}
+	if a.sidecar.Ops("reconcile") != recAfter {
+		t.Fatalf("converged snapshot re-applied: before=%d after=%d", recAfter, a.sidecar.Ops("reconcile"))
+	}
+}

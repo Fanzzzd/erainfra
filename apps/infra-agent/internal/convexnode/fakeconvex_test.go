@@ -116,6 +116,19 @@ func (f *fakeConvex) link(name, provider, consumer string, providerPort, listen 
 	f.links = append(f.links, fakeLink{name: name, provider: provider, consumer: consumer, providerPort: providerPort, listen: listen})
 }
 
+func (f *fakeConvex) unlink(name, provider, consumer string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kept := f.links[:0]
+	for _, l := range f.links {
+		if l.name == name && l.provider == provider && l.consumer == consumer {
+			continue
+		}
+		kept = append(kept, l)
+	}
+	f.links = kept
+}
+
 // appLink declares an App dependency link, as the deploy pipeline records one (nodeState.ts).
 func (f *fakeConvex) appLink(name, provider, consumer string, providerPort, listen int) {
 	f.mu.Lock()

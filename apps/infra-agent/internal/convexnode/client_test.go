@@ -906,6 +906,199 @@ func TestRunWorkerErrorPersistsBlockedAcrossEmptyPolls(t *testing.T) {
 	}
 }
 
+type blockingBuildExecutor struct {
+	buildStarted chan struct{}
+	releaseBuild chan struct{}
+	mu           sync.Mutex
+	executed     []string
+}
+
+func (e *blockingBuildExecutor) Execute(ctx context.Context, p Payload) string {
+	if p.Kind == "build" {
+		close(e.buildStarted)
+		select {
+		case <-e.releaseBuild:
+			e.mu.Lock()
+			e.executed = append(e.executed, "build:"+p.App)
+			e.mu.Unlock()
+			return outcomeSuccess
+		case <-ctx.Done():
+			return outcomeUnknown
+		}
+	}
+	e.mu.Lock()
+	e.executed = append(e.executed, p.Kind+":"+p.App)
+	e.mu.Unlock()
+	return outcomeSuccess
+}
+
+// Convex enforces a single active command lease per Node (nodeCommands.ts:claim) and rejects
+// concurrent claims with HTTP 409. During a long build with more pending commands queued behind
+// it, Run must not tight-spin GET commands or POST commands/claim, must keep heartbeating, and
+// must promptly drain the remaining queue once the build completes.
+func TestRunDoesNotSpinOn409NodeLeaseConflictDuringLongBuild(t *testing.T) {
+	var mu sync.Mutex
+	heartbeats := 0
+	commandPolls := 0
+	claimAttempts := 0
+	claimConflicts := 0
+	activeCmd := ""
+	completed := map[string]string{}
+	queue := []map[string]string{
+		{"id": "cmd-build", "idempotencyKey": "k-build", "kind": "build"},
+		{"id": "cmd-dep-1", "idempotencyKey": "k-dep-1", "kind": "deploy"},
+		{"id": "cmd-dep-2", "idempotencyKey": "k-dep-2", "kind": "deploy"},
+		{"id": "cmd-dep-3", "idempotencyKey": "k-dep-3", "kind": "deploy"},
+	}
+	payloads := map[string]map[string]any{
+		"cmd-build": {"kind": "build", "app": "app-a", "service": "web", "image": "127.0.0.1:5000/a:1", "source": map[string]any{"kind": "upload", "url": "https://x.test/a"}},
+		"cmd-dep-1": {"kind": "deploy", "app": "app-b", "services": []any{map[string]any{"name": "web", "image": "127.0.0.1:5000/b:1"}}},
+		"cmd-dep-2": {"kind": "deploy", "app": "app-c", "services": []any{map[string]any{"name": "web", "image": "127.0.0.1:5000/c:1"}}},
+		"cmd-dep-3": {"kind": "deploy", "app": "app-d", "services": []any{map[string]any{"name": "web", "image": "127.0.0.1:5000/d:1"}}},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		send := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+		switch r.URL.Path {
+		case "/api/v1/nodes/heartbeat":
+			heartbeats++
+			send(map[string]string{"nodeId": "node-a"})
+		case "/api/v1/nodes/commands":
+			commandPolls++
+			var out []map[string]string
+			for _, cmd := range queue {
+				id := cmd["id"]
+				if completed[id] == "" && id != activeCmd {
+					out = append(out, cmd)
+				}
+			}
+			send(map[string]any{"cursor": nil, "commands": out})
+		case "/api/v1/nodes/commands/claim":
+			claimAttempts++
+			var req struct {
+				ID string `json:"commandId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			// Mirror packages/backend/convex/infra/nodeCommands.ts: 1 active lease per Node.
+			if activeCmd != "" && activeCmd != req.ID {
+				claimConflicts++
+				w.WriteHeader(http.StatusConflict)
+				send(map[string]string{"error": "request_refused"})
+				return
+			}
+			activeCmd = req.ID
+			send(map[string]any{"epoch": 1, "leaseUntil": time.Now().Add(time.Minute).UnixMilli()})
+		case "/api/v1/nodes/commands/payload":
+			var req struct {
+				ID string `json:"commandId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			send(payloads[req.ID])
+		case "/api/v1/nodes/commands/renew":
+			send(nil)
+		case "/api/v1/nodes/commands/result":
+			var req struct {
+				ID      string `json:"commandId"`
+				Outcome string `json:"outcome"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			completed[req.ID] = req.Outcome
+			if activeCmd == req.ID {
+				activeCmd = ""
+			}
+			send(nil)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	exec := &blockingBuildExecutor{
+		buildStarted: make(chan struct{}),
+		releaseBuild: make(chan struct{}),
+	}
+	c, err := New(Config{
+		URL:               srv.URL,
+		Credential:        "erainfra_node_" + strings.Repeat("a", 64),
+		StateDir:          privateDir(t),
+		Version:           "test",
+		AllowHTTPForTests: true,
+	}, exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	c.HeartbeatInterval = 25 * time.Millisecond
+	c.RenewInterval = 40 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+
+	select {
+	case <-exec.buildStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("build command never started")
+	}
+
+	mu.Lock()
+	hbStart := heartbeats
+	mu.Unlock()
+
+	// Hold the build open for 400ms while 3 pending commands wait behind it.
+	time.Sleep(400 * time.Millisecond)
+
+	mu.Lock()
+	hbDuring := heartbeats
+	pollsDuring := commandPolls
+	claimsDuring := claimAttempts
+	conflictsDuring := claimConflicts
+	mu.Unlock()
+
+	if hbDuring < hbStart+4 {
+		t.Fatalf("heartbeats starved during long build: before=%d after=%d", hbStart, hbDuring)
+	}
+	if pollsDuring > 3 {
+		t.Fatalf("GET commands tight-spun during 409 Node-lease hold: polls=%d (want <= 3)", pollsDuring)
+	}
+	if conflictsDuring > 2 || claimsDuring > 3 {
+		t.Fatalf("POST commands/claim tight-spun during 409 Node-lease hold: attempts=%d conflicts=%d", claimsDuring, conflictsDuring)
+	}
+
+	// Release the build and verify the queued commands drain cleanly right away.
+	close(exec.releaseBuild)
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		mu.Lock()
+		nDone := len(completed)
+		mu.Unlock()
+		if nDone == len(queue) {
+			break
+		}
+		if time.Now().After(deadline) {
+			mu.Lock()
+			t.Fatalf("queued commands did not drain after build finished: completed=%v", completed)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run: %v", err)
+	}
+
+	mu.Lock()
+	for _, cmd := range queue {
+		if completed[cmd["id"]] != outcomeSuccess {
+			t.Fatalf("command %s outcome = %q, want %q", cmd["id"], completed[cmd["id"]], outcomeSuccess)
+		}
+	}
+	mu.Unlock()
+}
+
 func BenchmarkJournalCommandCycle(b *testing.B) {
 	dir := b.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {

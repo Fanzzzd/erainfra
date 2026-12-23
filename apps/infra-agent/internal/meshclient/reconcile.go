@@ -212,6 +212,15 @@ func cloneUint32Ptr(p *uint32) *uint32 {
 	return &v
 }
 
+func (r *Reconciler) invalidateApplied() {
+	r.applied = false
+	r.appliedEndpoint = ""
+	r.appliedRelays = Relays{}
+	r.appliedFleet = nil
+	r.appliedExposures = nil
+	r.appliedLinks = nil
+}
+
 func (r *Reconciler) recordApplied(endpointID string, d Desired) {
 	r.applied = true
 	r.appliedEndpoint = endpointID
@@ -297,19 +306,31 @@ func (r *Reconciler) Apply(ctx context.Context, d Desired) (Status, error) {
 		}
 		res, err := r.Client.Reconcile(ctx, req)
 		if err == nil {
-			r.recordApplied(current.EndpointID, d)
 			if !res.Changed {
+				r.recordApplied(current.EndpointID, d)
 				return current, nil
 			}
-			return r.Client.Status(ctx)
+			st, err := r.Client.Status(ctx)
+			if err != nil {
+				r.invalidateApplied()
+				return Status{}, err
+			}
+			r.recordApplied(st.EndpointID, d)
+			return st, nil
 		}
 		if !isUnknownOp(err) {
+			r.invalidateApplied()
 			return Status{}, err
 		}
 		r.batchUnsupported = true
 	}
 
-	return r.applyV1(ctx, current, d, relaysChanged, fleetChanged)
+	st, err := r.applyV1(ctx, current, d, relaysChanged, fleetChanged)
+	if err != nil {
+		r.invalidateApplied()
+		return Status{}, err
+	}
+	return st, nil
 }
 
 func (r *Reconciler) applyV1(ctx context.Context, current Status, d Desired, updateRelays, updateFleet bool) (Status, error) {
@@ -376,9 +397,14 @@ func (r *Reconciler) applyV1(ctx context.Context, current Status, d Desired, upd
 		}
 		mutated = true
 	}
-	r.recordApplied(current.EndpointID, d)
 	if !mutated && !relaysChanged {
+		r.recordApplied(current.EndpointID, d)
 		return current, nil
 	}
-	return r.Client.Status(ctx)
+	st, err := r.Client.Status(ctx)
+	if err != nil {
+		return Status{}, err
+	}
+	r.recordApplied(st.EndpointID, d)
+	return st, nil
 }

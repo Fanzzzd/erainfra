@@ -90,9 +90,14 @@ type meshLoop struct {
 	lastAttempt   time.Time
 	refusal       *endpointRefusal
 
-	revision string
-	applied  *meshclient.Desired
-	ingress  *MeshIngress // of the applied revision; nil when this Node is not a gateway
+	revision        string
+	desired         *meshclient.Desired
+	desiredRevision string
+	desiredIngress  *MeshIngress
+	desiredClosed   []closedLink
+	converged       bool
+	applied         bool
+	ingress         *MeshIngress // of the applied revision; nil when this Node is not a gateway
 	// tableRevision is the revision ingress came from. m.revision can be cleared to refetch while a
 	// link stays closed; the route table keeps the revision it was applied under.
 	tableRevision string
@@ -202,16 +207,22 @@ func (m *meshLoop) tick(ctx context.Context) {
 	if m.published == nil || m.published.ID != key {
 		return
 	}
-	if m.applied != nil && drifted(st, *m.applied) {
-		if _, err := m.o.Sidecar.ApplyDesired(ctx, *m.applied); err != nil {
-			m.fail("apply", "re-applying the mesh snapshot after sidecar drift failed: %v", err)
-		}
-	}
+	stateApplied := false
 	if m.stateDue || now.Sub(m.lastState) >= m.o.StatePoll {
 		m.stateDue, m.lastState = false, now
-		m.syncState(ctx)
+		stateApplied = m.syncState(ctx)
 	}
-	if m.applied != nil && m.routesFor != m.tableRevision {
+	if !stateApplied && m.desired != nil {
+		if !m.converged {
+			m.applyPending(ctx)
+		} else if drifted(st, *m.desired) {
+			if _, err := m.o.Sidecar.ApplyDesired(ctx, *m.desired); err != nil {
+				m.converged = false
+				m.fail("apply", "re-applying the mesh snapshot after sidecar drift failed: %v", err)
+			}
+		}
+	}
+	if m.applied && m.routesFor != m.tableRevision {
 		m.writeRoutes()
 	}
 }
@@ -285,7 +296,7 @@ func (m *meshLoop) fail(kind, format string, args ...any) {
 	m.o.Logf("connect-convex: "+format, args...)
 }
 
-func (m *meshLoop) syncState(ctx context.Context) {
+func (m *meshLoop) syncState(ctx context.Context) bool {
 	var state struct {
 		Revision  string          `json:"revision"`
 		Unchanged bool            `json:"unchanged"`
@@ -293,10 +304,10 @@ func (m *meshLoop) syncState(ctx context.Context) {
 	}
 	if err := m.c.request(ctx, http.MethodGet, "state?revision="+url.QueryEscape(m.revision), nil, &state); err != nil {
 		m.fail("state", "fetching the mesh snapshot failed; keeping the last applied one: %v", err)
-		return
+		return false
 	}
-	if state.Unchanged && state.Revision == m.revision && m.applied != nil {
-		return
+	if state.Unchanged && state.Revision == m.revision && m.desired != nil {
+		return false
 	}
 	d, closed, err := decodeSnapshot(ctx, state.Desired, m.o.Bridge)
 	var ingress *MeshIngress
@@ -305,33 +316,52 @@ func (m *meshLoop) syncState(ctx context.Context) {
 	}
 	if err != nil {
 		m.fail("state", "refusing the mesh snapshot; keeping the last applied one: %v", err)
-		return
+		return false
 	}
 	d.Relays = m.o.Relays
-	if _, err := m.o.Sidecar.ApplyDesired(ctx, d); err != nil {
-		m.fail("apply", "applying mesh snapshot %s failed; retrying: %v", shortRevision(state.Revision), err)
-		return
-	}
-	m.revision, m.applied = state.Revision, &d
-	m.ingress, m.tableRevision = ingress, state.Revision
-	m.closed = closed
+	// Adopt the latest validated desired snapshot before applying it, so a partial sidecar
+	// failure (for example revocations applied before a listener bind fails) converges forward
+	// on subsequent retries and never rolls back to an older snapshot carrying revoked grants.
+	m.desired = &d
+	m.desiredRevision = state.Revision
+	m.desiredIngress = ingress
+	m.desiredClosed = closed
+	m.converged = false
 	if len(closed) > 0 {
-		for _, l := range closed {
-			m.fail("link "+l.name, "mesh link %s stays closed: %s", l.name, l.reason)
-		}
 		// Fetch the snapshot again at the next state poll, so a link closed for a transient reason
 		// (the Docker daemon still starting) opens without waiting for Convex to change.
 		m.revision = ""
+	} else {
+		m.revision = state.Revision
+	}
+	m.applyPending(ctx)
+	return true
+}
+
+func (m *meshLoop) applyPending(ctx context.Context) {
+	if _, err := m.o.Sidecar.ApplyDesired(ctx, *m.desired); err != nil {
+		m.fail("apply", "applying mesh snapshot %s failed; retrying: %v", shortRevision(m.desiredRevision), err)
+		return
+	}
+	alreadyApplied := m.applied && m.tableRevision == m.desiredRevision
+	m.converged = true
+	m.applied = true
+	m.ingress, m.tableRevision = m.desiredIngress, m.desiredRevision
+	m.closed = m.desiredClosed
+	if len(m.desiredClosed) > 0 {
+		for _, l := range m.desiredClosed {
+			m.fail("link "+l.name, "mesh link %s stays closed: %s", l.name, l.reason)
+		}
 	}
 	// A local record of what is applied, for an operator. Never a secret: no relay token is in it.
-	recorded := d
+	recorded := *m.desired
 	recorded.Relays.AuthToken = ""
 	if b, err := json.Marshal(recorded); err == nil {
 		_ = os.WriteFile(filepath.Join(m.c.cfg.StateDir, "desired.json"), b, 0600)
 	}
-	m.o.Logf("connect-convex: applied mesh snapshot %s (%d peers, %d exposures, %d links)", shortRevision(state.Revision), len(d.Fleet), len(d.Exposures), len(d.Links))
-	if ingress != nil && ingress.Overflow > 0 {
-		m.o.Logf("connect-convex: ERROR: %d routes do not fit this gateway's mesh link budget and answer 503 here; see the ingress limits in docs/infra-management.md", ingress.Overflow)
+	m.o.Logf("connect-convex: applied mesh snapshot %s (%d peers, %d exposures, %d links)", shortRevision(m.desiredRevision), len(m.desired.Fleet), len(m.desired.Exposures), len(m.desired.Links))
+	if !alreadyApplied && m.desiredIngress != nil && m.desiredIngress.Overflow > 0 {
+		m.o.Logf("connect-convex: ERROR: %d routes do not fit this gateway's mesh link budget and answer 503 here; see the ingress limits in docs/infra-management.md", m.desiredIngress.Overflow)
 	}
 }
 
