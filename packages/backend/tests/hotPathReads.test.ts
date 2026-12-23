@@ -11,14 +11,6 @@ type FullScanAllowance = {
 // complete dashboard joins. The occurrence count keeps a justified scan from
 // silently allowing a second scan of the same table elsewhere in the module.
 const justifiedFullScans: Record<string, FullScanAllowance> = {
-  "attempts.ts:machines": {
-    occurrences: 1,
-    reason: "The bounded 200-row Attempt dashboard joins the operator-managed Worker fleet.",
-  },
-  "experiments.ts:machines": {
-    occurrences: 1,
-    reason: "The bounded 100-row Experiment dashboard joins the operator-managed Worker fleet.",
-  },
   "infra/apps.ts:apps": {
     occurrences: 1,
     reason: "The App list is operator-deployed and shown in full, as the Hub showed it.",

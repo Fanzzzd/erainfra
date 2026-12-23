@@ -6,13 +6,15 @@ import {
   isSchedulableReadiness,
   loadSchedulerSnapshot,
   placeInOrder,
+  READINESS_STALE_AFTER_MS,
   type SchedulerSnapshot,
   unassignedQueue,
 } from "./attemptScheduler";
-import { ACTIVE_ATTEMPT_STATES } from "./attemptStates";
 import { profileEgressOf } from "./egress";
+import { carriesHostLabels } from "./hostLabels";
 import { fallbackReasonValidator } from "./routerDecisionsModel";
 import { isOverStartBudget } from "./startBudget";
+import { WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
 
 const executorValidator = v.union(
   v.literal("docker"),
@@ -95,34 +97,88 @@ export const profileRoute = internalQuery({
       return { route: "fallback" as const, reason: "no-controller" as const, executor };
     }
 
-    const snapshot = await loadSchedulerSnapshot(ctx, now);
-    const workers = schedulableWorkers(snapshot, profile, now);
+    // Check readiness and start budget for the target Profile before loading global scheduler
+    // state, so no-ready-worker and over-start-budget fallbacks never scan active work or other
+    // Profiles. When placement is needed, these preloaded rows are passed directly into
+    // loadSchedulerSnapshot so nothing is read twice.
+    const readyRows = await ctx.db
+      .query("workerReadiness")
+      .withIndex("by_profile_state", (query) =>
+        query.eq("profile", profile.name).eq("state", "ready"),
+      )
+      .collect();
+    const candidateMachineIds = [...new Set(readyRows.map((row) => row.machineId))];
+    const candidateMachines = await Promise.all(
+      candidateMachineIds.map((machineId) => ctx.db.get(machineId)),
+    );
+    const candidateMachineById = new Map(
+      candidateMachines
+        .filter((machine): machine is NonNullable<typeof machine> => machine !== null)
+        .map((machine) => [machine._id, machine]),
+    );
+    const preloadedEvidence = new Map<string, Doc<"readinessEvidence">>();
+    if (profile.executor === "firecracker") {
+      const evidenceCandidates = readyRows.filter((readiness) => {
+        const machine = candidateMachineById.get(readiness.machineId);
+        return (
+          machine !== undefined &&
+          now - machine.lastSeen < WORKER_OFFLINE_AFTER_MS &&
+          carriesHostLabels(profile.workerLabels, machine.labels) &&
+          readiness.executor === profile.executor &&
+          readiness.imageRelease === profile.imageRelease &&
+          now - readiness.checkedAt < READINESS_STALE_AFTER_MS
+        );
+      });
+      const evidenceRows = await Promise.all(
+        evidenceCandidates.map((readiness) =>
+          ctx.db
+            .query("readinessEvidence")
+            .withIndex("by_machine_profile", (query) =>
+              query.eq("machineId", readiness.machineId).eq("profile", readiness.profile),
+            )
+            .unique(),
+        ),
+      );
+      for (const evidence of evidenceRows) {
+        if (evidence !== null) {
+          preloadedEvidence.set(`${evidence.machineId}:${evidence.profile}`, evidence);
+        }
+      }
+    }
+    const profileEgress = profileEgressOf(profile);
+    const workers = readyRows.filter((readiness) =>
+      isSchedulableReadiness(
+        readiness,
+        preloadedEvidence.get(`${readiness.machineId}:${readiness.profile}`),
+        candidateMachineById.get(readiness.machineId),
+        profile,
+        profileEgress,
+        now,
+      ),
+    );
     if (workers.length === 0) {
       return { route: "fallback" as const, reason: "no-ready-worker" as const, executor };
     }
     if (
       workers.every((readiness) =>
-        isOverStartBudget(snapshot.machineById.get(readiness.machineId), now),
+        isOverStartBudget(candidateMachineById.get(readiness.machineId), now),
       )
     ) {
       return { route: "fallback" as const, reason: "over-start-budget" as const, executor };
     }
 
-    // Bounded per state: the decision only needs to know whether the total reaches maxRunners.
-    const [pending, preparing, ready, running] = await Promise.all(
-      ACTIVE_ATTEMPT_STATES.map(
-        async (state) =>
-          (
-            await ctx.db
-              .query("attempts")
-              .withIndex("by_profile_state", (query) =>
-                query.eq("profile", profile.name).eq("state", state),
-              )
-              .take(profile.maxRunners)
-          ).length,
-      ),
-    );
-    const live = (pending ?? 0) + (preparing ?? 0) + (ready ?? 0) + (running ?? 0);
+    const snapshot = await loadSchedulerSnapshot(ctx, now, undefined, {
+      extraTargetProfiles: new Set([profile.name]),
+      preloadedReady: new Map([[profile.name, readyRows]]),
+      preloadedEvidence,
+    });
+    const counts = snapshot.liveAttemptsByProfile.get(profile.name) ?? {
+      pending: 0,
+      preparing: 0,
+      ready: 0,
+      running: 0,
+    };
+    const live = counts.pending + counts.preparing + counts.ready + counts.running;
     // At the cap the controller creates nothing more, and GitHub may hold jobs this side cannot
     // see, so even a Runner that looks idle may already be promised to one of them.
     if (live >= profile.maxRunners) {
@@ -131,8 +187,8 @@ export const profileRoute = internalQuery({
     // Below the cap the scaler keeps live = minRunners + jobs GitHub assigned to the scale set, so
     // the jobs still waiting for a Runner are live - minRunners - running. A ready Runner beyond
     // those is idle and takes the next job at once.
-    const waitingJobs = Math.max(0, live - profile.minRunners - (running ?? 0));
-    if ((ready ?? 0) > waitingJobs) {
+    const waitingJobs = Math.max(0, live - profile.minRunners - counts.running);
+    if (counts.ready > waitingJobs) {
       return { route: "profile" as const, executor };
     }
 

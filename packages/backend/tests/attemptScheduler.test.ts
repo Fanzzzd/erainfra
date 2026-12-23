@@ -5,6 +5,7 @@ import { api, internal } from "../convex/_generated/api";
 import { FIRECRACKER_REQUIRED_CHECKS } from "../convex/isolation";
 import { attemptDetailJson } from "../convex/operatorHttp";
 import schema from "../convex/schema";
+import { WORKER_OFFLINE_AFTER_MS } from "../convex/workerPolicy";
 
 const modules = import.meta.glob("../convex/**/*.ts");
 type Harness = TestConvex<typeof schema>;
@@ -1067,5 +1068,72 @@ describe("readiness-gated Attempt scheduling", () => {
     await t.mutation(internal.attemptScheduler.tryAssign, {});
     [attempt] = await t.run(async (ctx) => ctx.db.query("attempts").collect());
     expect(attempt?.machineId).toBeUndefined();
+  });
+
+  it("schedules tryAssign on returning-from-offline heartbeats, not steady online heartbeats", async () => {
+    const t = convexTest(schema, modules);
+    const machineId = await addWorker(t, "alpha");
+    await t.finishAllScheduledFunctions(() => {});
+
+    const attemptId = await t.run(async (ctx) =>
+      ctx.db.insert("attempts", {
+        ...CONTRACT,
+        runnerName: "runner-hb-gate",
+        runnerId: 91,
+        state: "pending",
+        createdAt: Date.now(),
+      }),
+    );
+
+    await t.mutation(api.agentApi.heartbeat, { token: "token-alpha" });
+    await t.finishAllScheduledFunctions(() => {});
+    expect((await t.run(async (ctx) => ctx.db.get(attemptId)))?.machineId).toBeUndefined();
+
+    await t.run(async (ctx) =>
+      ctx.db.patch(machineId, { lastSeen: Date.now() - WORKER_OFFLINE_AFTER_MS - 1_000 }),
+    );
+    await t.mutation(api.agentApi.heartbeat, { token: "token-alpha" });
+    await t.finishAllScheduledFunctions(() => {});
+    expect((await t.run(async (ctx) => ctx.db.get(attemptId)))?.machineId).toBe(machineId);
+  });
+
+  it("schedules tryAssign on readiness headroom recovery, not unchanged periodic ready reports", async () => {
+    const t = convexTest(schema, modules);
+    const machineId = await addWorker(t, "alpha", 2);
+    await t.finishAllScheduledFunctions(() => {});
+
+    const attemptId = await t.run(async (ctx) =>
+      ctx.db.insert("attempts", {
+        ...CONTRACT,
+        runnerName: "runner-ready-gate",
+        runnerId: 92,
+        state: "pending",
+        createdAt: Date.now(),
+      }),
+    );
+
+    await t.mutation(api.workerApi.reportReadiness, {
+      token: "token-alpha",
+      ...CONTRACT,
+      state: "ready",
+      ...FIRECRACKER_FACTS,
+      warmPool: { target: 0, parked: 0, claimed: 0 },
+    });
+    await t.finishAllScheduledFunctions(() => {});
+    expect((await t.run(async (ctx) => ctx.db.get(attemptId)))?.machineId).toBeUndefined();
+
+    await t.mutation(api.workerApi.reportReadiness, {
+      token: "token-alpha",
+      ...CONTRACT,
+      state: "ready",
+      ...FIRECRACKER_FACTS,
+      storage: {
+        ...FIRECRACKER_FACTS.storage,
+        poolFreeMiB: FIRECRACKER_FACTS.storage.poolFreeMiB + 8_192,
+      },
+      warmPool: { target: 0, parked: 0, claimed: 0 },
+    });
+    await t.finishAllScheduledFunctions(() => {});
+    expect((await t.run(async (ctx) => ctx.db.get(attemptId)))?.machineId).toBe(machineId);
   });
 });

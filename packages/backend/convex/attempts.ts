@@ -96,11 +96,18 @@ export const list = query({
   ),
   handler: async (ctx) => {
     await requireDashboardAuth(ctx);
-    const [attempts, machines] = await Promise.all([
-      ctx.db.query("attempts").order("desc").take(ATTEMPT_LIST_LIMIT),
-      ctx.db.query("machines").collect(),
-    ]);
-    const machineNames = new Map(machines.map((machine) => [machine._id, machine.name]));
+    const attempts = await ctx.db.query("attempts").order("desc").take(ATTEMPT_LIST_LIMIT);
+    const machineIds = [
+      ...new Set(
+        attempts.flatMap((attempt) => (attempt.machineId === undefined ? [] : [attempt.machineId])),
+      ),
+    ];
+    const machines = await Promise.all(machineIds.map((machineId) => ctx.db.get(machineId)));
+    const machineNames = new Map(
+      machines
+        .filter((machine): machine is NonNullable<typeof machine> => machine !== null)
+        .map((machine) => [machine._id, machine.name]),
+    );
     return attempts.map((attempt) => ({
       _id: attempt._id,
       profile: attempt.profile,

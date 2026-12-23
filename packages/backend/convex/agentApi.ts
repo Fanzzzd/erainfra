@@ -4,6 +4,7 @@ import { internal } from "./_generated/api";
 import { mutation } from "./_generated/server";
 import { keepRunningAttemptsOfReturningWorker, workerReports } from "./attemptRetirement";
 import { startBudgetValidator } from "./startBudgetModel";
+import { WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
 
 const osValidator = v.union(v.literal("linux"), v.literal("mac"), v.literal("win"));
 
@@ -31,14 +32,20 @@ export const heartbeat = mutation({
     const now = Date.now();
     // Back from a silence the reconciler may have retired its running Attempts for: their jobs
     // ran on, so the retirements are called off at once (attemptRetirement.ts).
-    if (!workerReports(machine, now)) {
+    const wasOfflineForRetirement = !workerReports(machine, now);
+    const wasOfflineForScheduler = now - machine.lastSeen >= WORKER_OFFLINE_AFTER_MS;
+    if (wasOfflineForRetirement) {
       await keepRunningAttemptsOfReturningWorker(ctx, machine._id);
     }
     await ctx.db.patch(machine._id, {
       lastSeen: now,
       ...(args.startBudget ? { startBudget: { ...args.startBudget, reportedAt: now } } : {}),
     });
-    await ctx.scheduler.runAfter(0, internal.attemptScheduler.tryAssign, {});
+    // Only a Worker returning from offline becomes newly schedulable from a heartbeat; an online
+    // Worker's heartbeat only refreshes lastSeen and startBudget (which tryAssign does not read).
+    if (wasOfflineForRetirement || wasOfflineForScheduler) {
+      await ctx.scheduler.runAfter(0, internal.attemptScheduler.tryAssign, {});
+    }
     return { os: machine.os, maxSlots: machine.maxSlots };
   },
 });

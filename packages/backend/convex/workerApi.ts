@@ -5,7 +5,11 @@ import type { Doc } from "./_generated/dataModel";
 import { mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { recordAttemptMetrics } from "./attemptMetrics";
 import { metricsSnapshotValidator } from "./attemptMetricsModel";
-import { releaseAttemptSlot, releaseMachineSlot } from "./attemptScheduler";
+import {
+  READINESS_STALE_AFTER_MS,
+  releaseAttemptSlot,
+  releaseMachineSlot,
+} from "./attemptScheduler";
 import { deleteAttemptSecret } from "./attemptSecrets";
 import { ACTIVE_ATTEMPT_STATES, ACTIVE_EXPERIMENT_STATES } from "./attemptStates";
 import {
@@ -25,6 +29,7 @@ import { effectiveReadinessState } from "./fleetObservation";
 import { missingHostLabels, missingHostLabelsDetail } from "./hostLabels";
 import {
   assertReadinessContract,
+  LEGACY_POOL_RESERVE_MIB,
   placementStorageOf,
   readinessAdmissionError,
   readinessFactsValidator,
@@ -712,6 +717,29 @@ export const reportReadiness = mutation({
     // failure is "failed" because there is no successful baseline to regress.
     const state: Doc<"workerReadiness">["state"] =
       args.state === "failed" && preparedAt !== undefined ? "degraded" : args.state;
+    const nextStorage = placementStorageOf(args.storage);
+    const nextWarmPool = args.warmPool ?? (sameContract ? existing?.warmPool : undefined);
+    const profileEgress = profileEgressOf(profile);
+    const wasSchedulableReady =
+      existing !== null &&
+      sameContract &&
+      existing.state === "ready" &&
+      checkedAt - existing.checkedAt < READINESS_STALE_AFTER_MS &&
+      readinessAdmissionError(existing, existingEvidence ?? undefined, profileEgress) === undefined;
+    const storageMayAdmitMore = (() => {
+      const prev = existing?.storage;
+      if (prev?.poolFreeMiB === undefined) return false;
+      if (nextStorage?.poolFreeMiB === undefined) return true;
+      const prevHeadroom = prev.poolFreeMiB + (prev.poolReserveUsedMiB ?? 0);
+      const nextHeadroom = nextStorage.poolFreeMiB + (nextStorage.poolReserveUsedMiB ?? 0);
+      const prevReserve = prev.poolReserveMiB ?? LEGACY_POOL_RESERVE_MIB;
+      const nextReserve = nextStorage.poolReserveMiB ?? LEGACY_POOL_RESERVE_MIB;
+      return nextHeadroom > prevHeadroom || nextReserve < prevReserve;
+    })();
+    const warmPoolChanged =
+      existing?.warmPool?.target !== nextWarmPool?.target ||
+      existing?.warmPool?.parked !== nextWarmPool?.parked ||
+      existing?.warmPool?.claimed !== nextWarmPool?.claimed;
     const patch = {
       profile: args.profile,
       executor: args.executor,
@@ -722,8 +750,8 @@ export const reportReadiness = mutation({
       checkedAt,
       preparedAt,
       // Placement reads only these storage facts. The rest goes to readinessEvidence below.
-      storage: placementStorageOf(args.storage),
-      warmPool: args.warmPool ?? (sameContract ? existing?.warmPool : undefined),
+      storage: nextStorage,
+      warmPool: nextWarmPool,
     };
     if (existing === null) {
       await ctx.db.insert("workerReadiness", { machineId: machine._id, ...patch });
@@ -762,7 +790,10 @@ export const reportReadiness = mutation({
     } else {
       await ctx.db.patch(existingEvidence._id, evidence);
     }
-    if (args.state === "ready") {
+    if (
+      args.state === "ready" &&
+      (!wasSchedulableReady || storageMayAdmitMore || warmPoolChanged)
+    ) {
       await ctx.scheduler.runAfter(0, internal.attemptScheduler.tryAssign, {});
     }
     return { state };

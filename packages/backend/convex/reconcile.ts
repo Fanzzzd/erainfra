@@ -95,6 +95,11 @@ export const run = internalMutation({
     const machines = [...machinesById.values()];
 
     const machineSlots = new Map(machines.map((machine) => [machine._id, machine.usedSlots]));
+    const expectedByMachine = new Map<string, number>();
+    function countActiveSlot(machineId: string | undefined) {
+      if (machineId === undefined) return;
+      expectedByMachine.set(machineId, (expectedByMachine.get(machineId) ?? 0) + 1);
+    }
 
     let requeued = 0;
     let abandoned = 0;
@@ -126,7 +131,10 @@ export const run = internalMutation({
         // running one whose Worker reports again was retired only for the silence: its job runs
         // on. The heartbeat calls that off first; this catches a report that raced the retirement.
         if (machine !== undefined && workerReports(machine, now)) {
-          if (await keepForReturningWorker(ctx, attempt)) continue;
+          if (await keepForReturningWorker(ctx, attempt)) {
+            countActiveSlot(attempt.machineId);
+            continue;
+          }
         }
         // Otherwise only a retirement nothing can settle any more is ended here, so the slot
         // comes back (retirementBackstopDue).
@@ -137,7 +145,9 @@ export const run = internalMutation({
             if (current !== null) machineSlots.set(machine._id, current.usedSlots);
           }
           abandoned += 1;
+          continue;
         }
+        countActiveSlot(attempt.machineId);
         continue;
       }
       const stuckPreparing =
@@ -167,6 +177,7 @@ export const run = internalMutation({
         );
         abandoned += 1;
       }
+      countActiveSlot(attempt.machineId);
     }
 
     for (const experiment of experiments) {
@@ -214,12 +225,21 @@ export const run = internalMutation({
                 : "Worker stopped reporting while preparing the Experiment",
         });
         abandoned += 1;
+        continue;
       }
+      countActiveSlot(experiment.machineId);
     }
 
     // Retention: expired registration tokens, settled deliveries, and
-    // month-old finished work.
-    const [expiredRegistrations, usedRegistrations] = await Promise.all([
+    // month-old finished work. All retention range reads are independent.
+    const deliveryStatuses = ["pending", "processed", "rejected", "failed"] as const;
+    const [
+      expiredRegistrations,
+      usedRegistrations,
+      deliveryBatches,
+      terminalAttemptBatches,
+      terminalExperimentBatches,
+    ] = await Promise.all([
       ctx.db
         .query("registrationTokens")
         .withIndex("by_createdAt", (query) =>
@@ -230,51 +250,82 @@ export const run = internalMutation({
         .query("registrationTokens")
         .withIndex("by_usedAt", (query) => query.gt("usedAt", 0))
         .take(200),
+      // "pending" too: a workflow_job row left pending by the retired intake has nothing to retry it.
+      Promise.all(
+        deliveryStatuses.map((status) =>
+          ctx.db
+            .query("webhookDeliveries")
+            .withIndex("by_status_receivedAt", (q) =>
+              q.eq("status", status).lte("receivedAt", now - DELIVERY_RETENTION_MS),
+            )
+            .order("asc")
+            .take(200),
+        ),
+      ),
+      Promise.all(
+        TERMINAL_ATTEMPT_STATES.map((state) =>
+          Promise.all([
+            ctx.db
+              .query("attempts")
+              .withIndex("by_state_cleanupPending_finishedAt", (query) =>
+                query
+                  .eq("state", state)
+                  .eq("runnerCleanupPending", undefined)
+                  .gt("finishedAt", 0)
+                  .lte("finishedAt", now - TERMINAL_WORK_RETENTION_MS),
+              )
+              .order("asc")
+              .take(100),
+            ctx.db
+              .query("attempts")
+              .withIndex("by_state_cleanupPending_finishedAt", (query) =>
+                query
+                  .eq("state", state)
+                  .eq("runnerCleanupPending", undefined)
+                  .eq("finishedAt", undefined),
+              )
+              .order("asc")
+              .take(100),
+          ]),
+        ),
+      ),
+      Promise.all(
+        TERMINAL_EXPERIMENT_STATES.map((state) =>
+          Promise.all([
+            ctx.db
+              .query("experiments")
+              .withIndex("by_state_finishedAt", (query) =>
+                query
+                  .eq("state", state)
+                  .gt("finishedAt", 0)
+                  .lte("finishedAt", now - TERMINAL_WORK_RETENTION_MS),
+              )
+              .order("asc")
+              .take(100),
+            ctx.db
+              .query("experiments")
+              .withIndex("by_state_finishedAt", (query) =>
+                query.eq("state", state).eq("finishedAt", undefined),
+              )
+              .order("asc")
+              .take(100),
+          ]),
+        ),
+      ),
     ]);
     for (const registrationId of new Set(
       [...expiredRegistrations, ...usedRegistrations].map((registration) => registration._id),
     )) {
       await ctx.db.delete(registrationId);
     }
-    // "pending" too: a workflow_job row left pending by the retired intake has nothing to retry it.
-    for (const status of ["pending", "processed", "rejected", "failed"] as const) {
-      const settled = await ctx.db
-        .query("webhookDeliveries")
-        .withIndex("by_status_receivedAt", (q) =>
-          q.eq("status", status).lte("receivedAt", now - DELIVERY_RETENTION_MS),
-        )
-        .order("asc")
-        .take(200);
+    for (const settled of deliveryBatches) {
       for (const delivery of settled) {
         if (now - (delivery.settledAt ?? delivery.receivedAt) >= DELIVERY_RETENTION_MS) {
           await ctx.db.delete(delivery._id);
         }
       }
     }
-    for (const state of TERMINAL_ATTEMPT_STATES) {
-      const [finished, legacyWithoutFinishedAt] = await Promise.all([
-        ctx.db
-          .query("attempts")
-          .withIndex("by_state_cleanupPending_finishedAt", (query) =>
-            query
-              .eq("state", state)
-              .eq("runnerCleanupPending", undefined)
-              .gt("finishedAt", 0)
-              .lte("finishedAt", now - TERMINAL_WORK_RETENTION_MS),
-          )
-          .order("asc")
-          .take(100),
-        ctx.db
-          .query("attempts")
-          .withIndex("by_state_cleanupPending_finishedAt", (query) =>
-            query
-              .eq("state", state)
-              .eq("runnerCleanupPending", undefined)
-              .eq("finishedAt", undefined),
-          )
-          .order("asc")
-          .take(100),
-      ]);
+    for (const [finished, legacyWithoutFinishedAt] of terminalAttemptBatches) {
       const staleLegacy = legacyWithoutFinishedAt.filter(
         (attempt) => now - attempt.createdAt >= TERMINAL_WORK_RETENTION_MS,
       );
@@ -284,26 +335,7 @@ export const run = internalMutation({
         await ctx.db.delete(attempt._id);
       }
     }
-    for (const state of TERMINAL_EXPERIMENT_STATES) {
-      const [finished, legacyWithoutFinishedAt] = await Promise.all([
-        ctx.db
-          .query("experiments")
-          .withIndex("by_state_finishedAt", (query) =>
-            query
-              .eq("state", state)
-              .gt("finishedAt", 0)
-              .lte("finishedAt", now - TERMINAL_WORK_RETENTION_MS),
-          )
-          .order("asc")
-          .take(100),
-        ctx.db
-          .query("experiments")
-          .withIndex("by_state_finishedAt", (query) =>
-            query.eq("state", state).eq("finishedAt", undefined),
-          )
-          .order("asc")
-          .take(100),
-      ]);
+    for (const [finished, legacyWithoutFinishedAt] of terminalExperimentBatches) {
       for (const experiment of [
         ...finished,
         ...legacyWithoutFinishedAt.filter(
@@ -313,35 +345,6 @@ export const run = internalMutation({
         await ctx.db.delete(experiment._id);
       }
     }
-
-    // Recompute from durable active work after recovery.
-    const [currentAttemptRanges, currentExperimentRanges] = await Promise.all([
-      Promise.all(
-        ACTIVE_ATTEMPT_STATES.map((state) =>
-          ctx.db
-            .query("attempts")
-            .withIndex("by_state", (query) => query.eq("state", state))
-            .collect(),
-        ),
-      ),
-      Promise.all(
-        ACTIVE_EXPERIMENT_STATES.map((state) =>
-          ctx.db
-            .query("experiments")
-            .withIndex("by_state", (query) => query.eq("state", state))
-            .collect(),
-        ),
-      ),
-    ]);
-    const currentAttempts = currentAttemptRanges.flat();
-    const currentExperiments = currentExperimentRanges.flat();
-    const expectedByMachine = new Map<string, number>();
-    function count(machineId: string | undefined) {
-      if (machineId === undefined) return;
-      expectedByMachine.set(machineId, (expectedByMachine.get(machineId) ?? 0) + 1);
-    }
-    for (const attempt of currentAttempts) count(attempt.machineId);
-    for (const experiment of currentExperiments) count(experiment.machineId);
 
     let slotsRepaired = 0;
     for (const machine of machines) {
