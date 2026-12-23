@@ -149,3 +149,70 @@ func errString(err error) string {
 	}
 	return err.Error()
 }
+
+func TestMetadataClientCachesTokenAndRefreshesOn401(t *testing.T) {
+	var (
+		tokenReqs   int
+		metaReqs    int
+		curToken    = "tok-1"
+		claimed     bool
+		remoteAddrs = make(map[string]struct{})
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		remoteAddrs[request.RemoteAddr] = struct{}{}
+		switch request.URL.Path {
+		case "/latest/api/token":
+			tokenReqs++
+			if tokenReqs > 1 {
+				curToken = "tok-2"
+			}
+			_, _ = response.Write([]byte(curToken))
+		case "/latest/meta-data/runner-center":
+			metaReqs++
+			if request.Header.Get("X-Metadata-Token") == "" {
+				t.Error("metadata request missing X-Metadata-Token header")
+			}
+			if metaReqs == 5 && request.Header.Get("X-Metadata-Token") == "tok-1" {
+				// Simulate token expiration/rotation on the VMM.
+				http.Error(response, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if !claimed && metaReqs < 6 {
+				http.Error(response, "not claimed", http.StatusNotFound)
+				return
+			}
+			claimed = true
+			if request.Header.Get("X-Metadata-Token") != "tok-2" {
+				http.Error(response, "stale token", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(response).Encode(Metadata{
+				RunnerName:     "runner-cached",
+				JITConfig:      "secret-jit",
+				ShutdownOnExit: true,
+			})
+		default:
+			http.NotFound(response, request)
+		}
+	}))
+	defer server.Close()
+
+	client := NewMetadataClient(server.URL, server.Client())
+	client.pollInterval = 5 * time.Millisecond
+	metadata, err := client.Fetch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadata.RunnerName != "runner-cached" {
+		t.Fatalf("metadata = %#v", metadata)
+	}
+	if tokenReqs != 2 {
+		t.Fatalf("tokenReqs = %d, want 2 (1 initial cached across 404 polls + 1 refresh on 401)", tokenReqs)
+	}
+	if metaReqs != 6 {
+		t.Fatalf("metaReqs = %d, want 6", metaReqs)
+	}
+	if len(remoteAddrs) != 1 {
+		t.Fatalf("remoteAddrs = %v, want 1 reused keep-alive TCP connection across 404/401 polls", remoteAddrs)
+	}
+}

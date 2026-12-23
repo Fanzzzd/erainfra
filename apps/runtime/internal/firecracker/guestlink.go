@@ -68,23 +68,38 @@ func restoreGuestElements(
 	read func() ([]byte, error),
 	owner guestElementOwner,
 ) (restored, registered []netpolicy.GuestEgressState, live []byte, err error) {
+	restored, registered, live, _, _, err = restoreGuestElementsParsed(ctx, policy, read, owner)
+	return restored, registered, live, err
+}
+
+func restoreGuestElementsParsed(
+	ctx context.Context,
+	policy netpolicy.Policy,
+	read func() ([]byte, error),
+	owner guestElementOwner,
+) (restored, registered []netpolicy.GuestEgressState, live []byte, table *netpolicy.LiveTable, verifiedNoMissing bool, err error) {
 	registered, live, err = owner.Registered(read)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, false, err
 	}
-	if policy.VerifyNftables(live) != nil {
-		return nil, registered, live, nil
+	table, parseErr := netpolicy.ParseLiveTable(live)
+	if parseErr != nil || policy.VerifyTable(table) != nil {
+		return nil, registered, live, table, false, nil
 	}
-	missing, err := netpolicy.MissingGuestElements(live, registered)
-	if err != nil || len(missing) == 0 {
-		return nil, registered, live, err
+	missing, err := table.MissingGuestElements(registered)
+	if err != nil {
+		return nil, registered, live, table, false, err
+	}
+	if len(missing) == 0 {
+		return nil, registered, live, table, true, nil
 	}
 	restored, restoreErr := owner.Restore(ctx, missing)
 	registered, live, err = owner.Registered(read)
 	if err != nil {
-		return restored, nil, nil, err
+		return restored, nil, nil, nil, false, err
 	}
-	return restored, registered, live, restoreErr
+	table, _ = netpolicy.ParseLiveTable(live)
+	return restored, registered, live, table, false, restoreErr
 }
 
 // verifyAndRestoreNetwork is Preflight's network check. It restores what a
@@ -99,14 +114,14 @@ func verifyAndRestoreNetwork(
 	owner guestElementOwner,
 	root string,
 ) (string, []netpolicy.GuestEgressState, error) {
-	restored, registered, live, err := restoreGuestElements(ctx, policy, read, owner)
+	restored, registered, live, table, verifiedNoMissing, err := restoreGuestElementsParsed(ctx, policy, read, owner)
 	if live == nil {
 		return "", restored, err
 	}
 	// A restore that failed for a guest still missing its elements fails the
 	// check below, with the reason joined on. One that failed for a guest torn
 	// down meanwhile changes nothing the check can see.
-	detail, verifyErr := verifyNetworkState(policy, live, root, registered)
+	detail, verifyErr := verifyParsedNetworkState(policy, live, table, verifiedNoMissing, root, registered)
 	if verifyErr != nil {
 		return "", restored, errors.Join(verifyErr, err)
 	}
@@ -128,26 +143,47 @@ func verifyNetworkState(
 	root string,
 	registered []netpolicy.GuestEgressState,
 ) (string, error) {
-	if err := policy.VerifyNftables(live); err != nil {
-		return "", err
-	}
-	missing, err := netpolicy.MissingGuestElements(live, registered)
-	if err != nil {
-		return "", err
-	}
-	if len(missing) > 0 {
-		guests := make([]string, 0, len(missing))
-		for _, state := range missing {
-			guests = append(guests, fmt.Sprintf("%s on %s", state.Guest, state.Link))
+	return verifyParsedNetworkState(policy, live, nil, false, root, registered)
+}
+
+func verifyParsedNetworkState(
+	policy netpolicy.Policy,
+	live []byte,
+	table *netpolicy.LiveTable,
+	verifiedNoMissing bool,
+	root string,
+	registered []netpolicy.GuestEgressState,
+) (string, error) {
+	if table == nil {
+		var err error
+		table, err = netpolicy.ParseLiveTable(live)
+		if err != nil {
+			return "", err
 		}
-		return "", fmt.Errorf(
-			"running guest %s is missing its link binding or egress membership in table inet %s, "+
-				"so its link accepts IPv6 and borrowed source addresses; the table was reloaded or "+
-				"edited under it, and the runtime could not restore it",
-			strings.Join(guests, ", "), netpolicy.TableName,
-		)
+		verifiedNoMissing = false
 	}
-	tableLinks, err := netpolicy.GuestLinks(live)
+	if !verifiedNoMissing {
+		if err := policy.VerifyTable(table); err != nil {
+			return "", err
+		}
+		missing, err := table.MissingGuestElements(registered)
+		if err != nil {
+			return "", err
+		}
+		if len(missing) > 0 {
+			guests := make([]string, 0, len(missing))
+			for _, state := range missing {
+				guests = append(guests, fmt.Sprintf("%s on %s", state.Guest, state.Link))
+			}
+			return "", fmt.Errorf(
+				"running guest %s is missing its link binding or egress membership in table inet %s, "+
+					"so its link accepts IPv6 and borrowed source addresses; the table was reloaded or "+
+					"edited under it, and the runtime could not restore it",
+				strings.Join(guests, ", "), netpolicy.TableName,
+			)
+		}
+	}
+	tableLinks, err := table.GuestLinks()
 	if err != nil {
 		return "", err
 	}

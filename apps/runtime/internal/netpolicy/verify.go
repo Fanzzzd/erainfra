@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os/exec"
 	"reflect"
@@ -103,13 +104,45 @@ type nftDocument struct {
 			Family  string          `json:"family"`
 			Table   string          `json:"table"`
 			Name    string          `json:"name"`
-			Elem    []any           `json:"elem"`
+			Elem    json.RawMessage `json:"elem,omitempty"`
 			Type    any             `json:"type"`
 			Flags   []string        `json:"flags"`
 			Timeout int             `json:"timeout"`
 			Size    int             `json:"size"`
 		} `json:"set,omitempty"`
 	} `json:"nftables"`
+}
+
+// LiveTable is a single-pass strict parse of `nft --json list table inet runner-center`.
+// Reusing it across VerifyTable, MissingGuestElements, and GuestLinks avoids
+// repeatedly decoding the full ruleset (including large rc_flows/rc_blocked sets).
+type LiveTable struct {
+	document nftDocument
+
+	guestElementsParsed bool
+	guestElements       guestElements
+
+	guestLinksParsed bool
+	guestLinks       []string
+	guestLinksErr    error
+}
+
+// ParseLiveTable decodes `nft --json list table inet runner-center` once with
+// strict unknown-field and trailing-token rejection, keeping set elements as
+// raw JSON so large dynamic sets (rc_flows, rc_blocked) are not unmarshaled
+// during structural or per-guest membership checks.
+func ParseLiveTable(listOutput []byte) (*LiveTable, error) {
+	var document nftDocument
+	decoder := json.NewDecoder(bytes.NewReader(listOutput))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&document); err != nil {
+		return nil, fmt.Errorf("decode nftables enforcement fields: %w", err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("decode nftables state: unexpected trailing data")
+	}
+	return &LiveTable{document: document}, nil
 }
 
 // VerifyNftables reports whether the live nftables table enforces this policy.
@@ -124,19 +157,22 @@ func (p Policy) VerifyNftables(listOutput []byte) error {
 	if err := p.Validate(); err != nil {
 		return err
 	}
-	var document nftDocument
-	// Reject unknown enforcement fields instead of assuming a newer nft option
-	// is harmless. Expression maps are compared in full below; handles and live
-	// element metadata are deliberately opaque. Unmarshal also rejects trailing
-	// data, which a single Decoder.Decode would otherwise leave unread.
-	if err := json.Unmarshal(listOutput, &document); err != nil {
-		return fmt.Errorf("decode nftables state: %w", err)
+	table, err := ParseLiveTable(listOutput)
+	if err != nil {
+		return err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(listOutput))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&document); err != nil {
-		return fmt.Errorf("decode nftables enforcement fields: %w", err)
+	return p.VerifyTable(table)
+}
+
+// VerifyTable checks a previously parsed LiveTable against this policy.
+func (p Policy) VerifyTable(table *LiveTable) error {
+	if err := p.Validate(); err != nil {
+		return err
 	}
+	if table == nil {
+		return errors.New("nftables table state is nil")
+	}
+	document := &table.document
 
 	tableFound := false
 	type liveChain struct {
@@ -191,11 +227,19 @@ func (p Policy) VerifyNftables(listOutput []byte) error {
 			if err := verifySetDefinition(entry.Set.Name, entry.Set.Type, entry.Set.Flags, entry.Set.Timeout, entry.Set.Size); err != nil {
 				return err
 			}
-			prefixes := setPrefixes(entry.Set.Elem)
-			if (entry.Set.Name == GuestSetName || entry.Set.Name == AllowSetName) && len(prefixes) != len(entry.Set.Elem) {
-				return fmt.Errorf("nftables set %q contains an unrecognized static permission", entry.Set.Name)
+			if entry.Set.Name == GuestSetName || entry.Set.Name == AllowSetName {
+				elems, err := decodeRawElements(entry.Set.Elem)
+				if err != nil {
+					return fmt.Errorf("decode nftables set %q elements: %w", entry.Set.Name, err)
+				}
+				prefixes := setPrefixes(elems)
+				if len(prefixes) != len(elems) {
+					return fmt.Errorf("nftables set %q contains an unrecognized static permission", entry.Set.Name)
+				}
+				sets[entry.Set.Name] = prefixes
+			} else {
+				sets[entry.Set.Name] = nil
 			}
-			sets[entry.Set.Name] = prefixes
 		}
 	}
 	if !tableFound {
@@ -285,6 +329,19 @@ func verifySet(sets map[string][]string, name string, expected []string) error {
 		)
 	}
 	return nil
+}
+
+// decodeRawElements unmarshals a set's raw JSON elem array when non-empty.
+func decodeRawElements(raw json.RawMessage) ([]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var elems []any
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return nil, err
+	}
+	return elems, nil
 }
 
 // setPrefixes flattens the shapes nft uses for interval set members. A single

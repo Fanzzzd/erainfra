@@ -173,13 +173,43 @@ func (r *Resolver) answer(ctx context.Context, source netip.Addr, query *dns.Msg
 		// are admitted first. If they cannot be, the answer would be a lie the
 		// guest cannot use: fail the query instead.
 		_, timeout := admitTimeout(longest)
-		// Remember attempted writes too: cancellation can hide a committed nft
-		// transaction. Idempotent teardown must remove these even after SERVFAIL.
+		now := r.guard.now()
+		// Skip spawning `nft -f -` for addresses already admitted in the kernel
+		// with more than half of the requested admission TTL remaining (and
+		// covering the returned DNS TTL plus connect grace).
+		minValidUntil := now.Add(max(timeout/2, time.Duration(longest)*time.Second+15*time.Second))
+		var needAdmit []netip.Addr
+		seenInBatch := make(map[netip.Addr]struct{}, len(admitted))
 		for _, address := range admitted {
-			registered.resolved[address] = struct{}{}
+			if _, dup := seenInBatch[address]; dup {
+				continue
+			}
+			seenInBatch[address] = struct{}{}
+			if expiresAt, ok := registered.resolved[address]; ok && expiresAt.After(minValidUntil) {
+				continue
+			}
+			needAdmit = append(needAdmit, address)
 		}
-		if err := r.guard.applier.Apply(ctx, netpolicy.ResolvedBatch(source, admitted, timeout)); err != nil {
-			return failure(query, dns.RcodeServerFailure)
+		if len(needAdmit) > 0 {
+			// Remember attempted writes too: cancellation can hide a committed
+			// nft transaction. Idempotent teardown must remove these even after
+			// SERVFAIL; leave deadline zero until Apply succeeds so a retry
+			// still re-admits.
+			for _, address := range needAdmit {
+				if _, exists := registered.resolved[address]; !exists {
+					registered.resolved[address] = time.Time{}
+				}
+			}
+			if err := r.guard.applier.Apply(ctx, netpolicy.ResolvedBatch(source, needAdmit, timeout)); err != nil {
+				for _, address := range needAdmit {
+					registered.resolved[address] = time.Time{}
+				}
+				return failure(query, dns.RcodeServerFailure)
+			}
+			expiresAt := now.Add(timeout)
+			for _, address := range needAdmit {
+				registered.resolved[address] = expiresAt
+			}
 		}
 	}
 	upstream.Id = query.Id

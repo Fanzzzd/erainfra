@@ -1,6 +1,7 @@
 package netpolicy
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -217,19 +218,82 @@ func MissingGuestElements(listOutput []byte, registered []GuestEgressState) ([]G
 	if err != nil {
 		return nil, err
 	}
+	return missingFromLive(live, registered), nil
+}
+
+// MissingGuestElements checks registered guests against a previously parsed LiveTable.
+func (t *LiveTable) MissingGuestElements(registered []GuestEgressState) ([]GuestEgressState, error) {
+	if t == nil {
+		return nil, fmt.Errorf("decode nftables state: table is nil")
+	}
+	if len(registered) == 0 {
+		return nil, nil
+	}
+	if !t.guestElementsParsed {
+		live := newGuestElements()
+		for _, entry := range t.document.Nftables {
+			set := entry.Set
+			if set == nil || set.Family != "inet" || set.Table != TableName {
+				continue
+			}
+			into := live.targetSet(set.Name)
+			if into == nil {
+				continue
+			}
+			elems, err := decodeRawElements(set.Elem)
+			if err != nil {
+				continue
+			}
+			for _, element := range elems {
+				if key, ok := elementKey(set.Name, element); ok {
+					into[key] = struct{}{}
+				}
+			}
+		}
+		t.guestElements = live
+		t.guestElementsParsed = true
+	}
+	return missingFromLive(t.guestElements, registered), nil
+}
+
+func missingFromLive(live guestElements, registered []GuestEgressState) []GuestEgressState {
 	var missing []GuestEgressState
 	for _, state := range registered {
 		if !live.holds(state) {
 			missing = append(missing, state)
 		}
 	}
-	return missing, nil
+	return missing
 }
 
 // guestElements is the per-guest set membership a table listing shows, one
 // normalised key per element.
 type guestElements struct {
 	links, sources, observed, restricted, cidrs map[string]struct{}
+}
+
+func newGuestElements() guestElements {
+	return guestElements{
+		links: map[string]struct{}{}, sources: map[string]struct{}{},
+		observed: map[string]struct{}{}, restricted: map[string]struct{}{}, cidrs: map[string]struct{}{},
+	}
+}
+
+func (e guestElements) targetSet(name string) map[string]struct{} {
+	switch name {
+	case GuestLinkSetName:
+		return e.links
+	case GuestSourceSetName:
+		return e.sources
+	case ObservedSetName:
+		return e.observed
+	case RestrictedSetName:
+		return e.restricted
+	case AllowCIDRSetName:
+		return e.cidrs
+	default:
+		return nil
+	}
 }
 
 func (e guestElements) holds(state GuestEgressState) bool {
@@ -259,41 +323,31 @@ func liveGuestElements(listOutput []byte) (guestElements, error) {
 	var document struct {
 		Nftables []struct {
 			Set *struct {
-				Family string `json:"family"`
-				Table  string `json:"table"`
-				Name   string `json:"name"`
-				Elem   []any  `json:"elem"`
+				Family string          `json:"family"`
+				Table  string          `json:"table"`
+				Name   string          `json:"name"`
+				Elem   json.RawMessage `json:"elem,omitempty"`
 			} `json:"set,omitempty"`
 		} `json:"nftables"`
 	}
 	if err := json.Unmarshal(listOutput, &document); err != nil {
 		return guestElements{}, fmt.Errorf("decode nftables state: %w", err)
 	}
-	live := guestElements{
-		links: map[string]struct{}{}, sources: map[string]struct{}{},
-		observed: map[string]struct{}{}, restricted: map[string]struct{}{}, cidrs: map[string]struct{}{},
-	}
+	live := newGuestElements()
 	for _, entry := range document.Nftables {
 		set := entry.Set
 		if set == nil || set.Family != "inet" || set.Table != TableName {
 			continue
 		}
-		var into map[string]struct{}
-		switch set.Name {
-		case GuestLinkSetName:
-			into = live.links
-		case GuestSourceSetName:
-			into = live.sources
-		case ObservedSetName:
-			into = live.observed
-		case RestrictedSetName:
-			into = live.restricted
-		case AllowCIDRSetName:
-			into = live.cidrs
-		default:
+		into := live.targetSet(set.Name)
+		if into == nil {
 			continue
 		}
-		for _, element := range set.Elem {
+		elems, err := decodeRawElements(set.Elem)
+		if err != nil {
+			continue
+		}
+		for _, element := range elems {
 			// An element in a shape this build does not read counts as absent.
 			// Its guest is then restored, which adds nothing, and readiness
 			// fails rather than vouch for what it cannot see.
@@ -372,10 +426,10 @@ func GuestLinks(listOutput []byte) ([]string, error) {
 	var document struct {
 		Nftables []struct {
 			Set *struct {
-				Family string `json:"family"`
-				Table  string `json:"table"`
-				Name   string `json:"name"`
-				Elem   []any  `json:"elem"`
+				Family string          `json:"family"`
+				Table  string          `json:"table"`
+				Name   string          `json:"name"`
+				Elem   json.RawMessage `json:"elem,omitempty"`
 			} `json:"set,omitempty"`
 		} `json:"nftables"`
 	}
@@ -388,15 +442,55 @@ func GuestLinks(listOutput []byte) ([]string, error) {
 		if set == nil || set.Name != GuestLinkSetName || set.Family != "inet" || set.Table != TableName {
 			continue
 		}
-		for _, element := range set.Elem {
-			link, ok := element.(string)
-			if !ok {
-				return nil, fmt.Errorf("nftables set %s holds an element that is not an interface name", GuestLinkSetName)
-			}
-			links = append(links, link)
+		parsed, err := decodeGuestLinkElements(set.Elem)
+		if err != nil {
+			return nil, err
 		}
+		links = append(links, parsed...)
 	}
 	slices.Sort(links)
+	return links, nil
+}
+
+// GuestLinks reads rc_guest_links from a previously parsed LiveTable.
+func (t *LiveTable) GuestLinks() ([]string, error) {
+	if t == nil {
+		return nil, fmt.Errorf("decode nftables state: table is nil")
+	}
+	if !t.guestLinksParsed {
+		var links []string
+		for _, entry := range t.document.Nftables {
+			set := entry.Set
+			if set == nil || set.Name != GuestLinkSetName || set.Family != "inet" || set.Table != TableName {
+				continue
+			}
+			parsed, err := decodeGuestLinkElements(set.Elem)
+			if err != nil {
+				t.guestLinksErr = err
+				t.guestLinksParsed = true
+				return nil, err
+			}
+			links = append(links, parsed...)
+		}
+		slices.Sort(links)
+		t.guestLinks = links
+		t.guestLinksParsed = true
+	}
+	if t.guestLinksErr != nil {
+		return nil, t.guestLinksErr
+	}
+	return t.guestLinks, nil
+}
+
+func decodeGuestLinkElements(raw json.RawMessage) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var links []string
+	if err := json.Unmarshal(trimmed, &links); err != nil {
+		return nil, fmt.Errorf("nftables set %s holds an element that is not an interface name", GuestLinkSetName)
+	}
 	return links, nil
 }
 
@@ -451,26 +545,99 @@ func ParseFlowSet(listOutput []byte, guest netip.Addr) ([]Flow, error) {
 	var document struct {
 		Nftables []struct {
 			Set *struct {
-				Elem []json.RawMessage `json:"elem"`
+				Elem json.RawMessage `json:"elem,omitempty"`
 			} `json:"set,omitempty"`
 		} `json:"nftables"`
 	}
 	if err := json.Unmarshal(listOutput, &document); err != nil {
 		return nil, fmt.Errorf("decode nftables flow record: %w", err)
 	}
+	guestQuoted := []byte(`"` + guest.String() + `"`)
 	var flows []Flow
 	for _, entry := range document.Nftables {
-		if entry.Set == nil {
+		if entry.Set == nil || len(entry.Set.Elem) == 0 {
 			continue
 		}
-		for _, raw := range entry.Set.Elem {
+		if !forEachJSONArrayElement(entry.Set.Elem, func(raw []byte) {
+			// Skip elements that cannot belong to guest without decoding JSON.
+			// Keep the full parse path whenever an escape sequence is present.
+			if bytes.IndexByte(raw, '\\') < 0 && !bytes.Contains(raw, guestQuoted) {
+				return
+			}
 			flow, ok := parseFlowElement(raw)
 			if ok && flow.Guest == guest {
 				flows = append(flows, flow)
 			}
+		}) {
+			return nil, fmt.Errorf("decode nftables flow record: elem is not a JSON array")
 		}
 	}
 	return flows, nil
+}
+
+// forEachJSONArrayElement yields each top-level element slice of a valid JSON
+// array without allocating per element. Returns false if raw is neither null
+// nor a JSON array.
+func forEachJSONArrayElement(raw []byte, visit func(elem []byte)) bool {
+	s := bytes.TrimSpace(raw)
+	if len(s) == 0 || bytes.Equal(s, []byte("null")) {
+		return true
+	}
+	if s[0] != '[' || s[len(s)-1] != ']' {
+		return false
+	}
+	i := 1
+	end := len(s) - 1
+	for i < end {
+		for i < end && isJSONSpace(s[i]) {
+			i++
+		}
+		if i >= end {
+			break
+		}
+		start := i
+		depth := 0
+		inString := false
+		escaped := false
+		for i < end {
+			c := s[i]
+			if inString {
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == '"' {
+					inString = false
+				}
+				i++
+				continue
+			}
+			switch c {
+			case '"':
+				inString = true
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			case ',':
+				if depth == 0 {
+					visit(bytes.TrimSpace(s[start:i]))
+					i++
+					goto nextElem
+				}
+			}
+			i++
+		}
+		if start < end {
+			visit(bytes.TrimSpace(s[start:end]))
+		}
+	nextElem:
+	}
+	return true
+}
+
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 // parseFlowElement accepts both shapes nft prints a concatenated element in:
@@ -478,10 +645,10 @@ func ParseFlowSet(listOutput []byte, guest netip.Addr) ([]Flow, error) {
 // the element carries a timeout.
 func parseFlowElement(raw json.RawMessage) (Flow, bool) {
 	var element struct {
-		Concat []any `json:"concat"`
+		Concat []json.RawMessage `json:"concat"`
 		Elem   *struct {
 			Val struct {
-				Concat []any `json:"concat"`
+				Concat []json.RawMessage `json:"concat"`
 			} `json:"val"`
 		} `json:"elem"`
 	}
@@ -495,8 +662,8 @@ func parseFlowElement(raw json.RawMessage) (Flow, bool) {
 	if len(parts) != 4 {
 		return Flow{}, false
 	}
-	guestText, guestOK := parts[0].(string)
-	destinationText, destinationOK := parts[1].(string)
+	guestText, guestOK := parseJSONString(parts[0])
+	destinationText, destinationOK := parseJSONString(parts[1])
 	if !guestOK || !destinationOK {
 		return Flow{}, false
 	}
@@ -508,46 +675,74 @@ func parseFlowElement(raw json.RawMessage) (Flow, bool) {
 	if err != nil {
 		return Flow{}, false
 	}
-	protocol, ok := flowProtocol(parts[2])
+	protocol, ok := flowProtocolRaw(parts[2])
 	if !ok {
 		return Flow{}, false
 	}
-	port, ok := flowPort(parts[3])
+	port, ok := flowPortRaw(parts[3])
 	if !ok {
 		return Flow{}, false
 	}
 	return Flow{Guest: guest, Destination: destination, Protocol: protocol, Port: port}, true
 }
 
-func flowProtocol(value any) (string, bool) {
-	switch typed := value.(type) {
-	case string:
-		if typed == "tcp" || typed == "udp" {
-			return typed, true
+func parseJSONString(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return "", false
+	}
+	if bytes.IndexByte(trimmed[1:len(trimmed)-1], '\\') < 0 {
+		return string(trimmed[1 : len(trimmed)-1]), true
+	}
+	var out string
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return "", false
+	}
+	return out, true
+}
+
+func flowProtocolRaw(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", false
+	}
+	if trimmed[0] == '"' {
+		text, ok := parseJSONString(trimmed)
+		if ok && (text == "tcp" || text == "udp") {
+			return text, true
 		}
-	case float64:
-		switch typed {
-		case 6:
-			return "tcp", true
-		case 17:
-			return "udp", true
-		}
+		return "", false
+	}
+	switch string(trimmed) {
+	case "6":
+		return "tcp", true
+	case "17":
+		return "udp", true
 	}
 	return "", false
 }
 
-func flowPort(value any) (uint16, bool) {
-	switch typed := value.(type) {
-	case float64:
-		if typed >= 0 && typed <= 65535 && typed == float64(int(typed)) {
-			return uint16(typed), true
-		}
-	case string:
+func flowPortRaw(raw json.RawMessage) (uint16, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	if trimmed[0] == '"' {
 		// nft prints a service name only when asked to (-S); accept a number in
 		// a string, and nothing else, rather than guess at /etc/services.
-		if parsed, err := strconv.ParseUint(typed, 10, 16); err == nil {
-			return uint16(parsed), true
+		text, ok := parseJSONString(trimmed)
+		if !ok {
+			return 0, false
 		}
+		parsed, err := strconv.ParseUint(text, 10, 16)
+		if err != nil {
+			return 0, false
+		}
+		return uint16(parsed), true
 	}
-	return 0, false
+	parsed, err := strconv.ParseUint(string(trimmed), 10, 16)
+	if err != nil {
+		return 0, false
+	}
+	return uint16(parsed), true
 }

@@ -40,6 +40,30 @@ func TestWaitForConsoleMarker(t *testing.T) {
 	}
 }
 
+func TestWaitForConsoleMarkerSplitAcrossWritesAndTruncation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "console.log")
+	if err := os.WriteFile(path, []byte("initial noise longer than truncated content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		// Truncate and write the first half of the marker.
+		half := len(warmReadyMarker) / 2
+		_ = os.WriteFile(path, []byte("boot\n"+warmReadyMarker[:half]), 0o600)
+		time.Sleep(15 * time.Millisecond)
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = f.WriteString(warmReadyMarker[half:] + "\n")
+			_ = f.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := waitForConsoleMarker(ctx, path, warmReadyMarker); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestParseExperimentResultRejectsMissingOrOversizedTail(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "console.log")
 	if err := os.WriteFile(path, []byte("ordinary output\n"), 0o600); err != nil {

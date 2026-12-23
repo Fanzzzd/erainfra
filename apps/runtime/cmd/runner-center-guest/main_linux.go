@@ -535,45 +535,66 @@ func run(ctx context.Context) error {
 		groups = append(groups, uint32(parsed))
 	}
 
-	// Point GitHub's cache host at an in-guest interceptor when the host handed
-	// this VM a cache. Best-effort: a redirect that will not set up leaves the
-	// guest talking to GitHub directly, exactly as a guest without a cache does,
-	// rather than failing the job.
-	cacheTrustAnchorPath := ""
-	if metadata.CacheServiceURL != "" && metadata.CacheRunnerToken != "" {
-		caPath, stop, cacheErr := startCacheRedirect(ctx, metadata)
-		if cacheErr != nil {
-			fmt.Fprintf(os.Stderr, "job cache redirect disabled: %v\n", cacheErr)
-		} else {
-			defer stop()
-			cacheTrustAnchorPath = caPath
+	// Run independent post-claim setup concurrently so a slow mirror probe or
+	// docker reload does not stall build-cache, apt, or git-mirror init.
+	// configureGuestDocker stays serialized after startCacheRedirect because it
+	// consumes cacheTrustAnchorPath.
+	var (
+		cacheTrustAnchorPath string
+		stopCacheRedirect    func()
+		buildCacheProxy      *guestcache.BuildProxy
+		buildCacheEnv        []string
+		stopGitMirror        func()
+		initWG               sync.WaitGroup
+	)
+	initWG.Add(1)
+	go func() {
+		defer initWG.Done()
+		if metadata.CacheServiceURL != "" && metadata.CacheRunnerToken != "" {
+			caPath, stop, cacheErr := startCacheRedirect(ctx, metadata)
+			if cacheErr != nil {
+				fmt.Fprintf(os.Stderr, "job cache redirect disabled: %v\n", cacheErr)
+			} else {
+				stopCacheRedirect = stop
+				cacheTrustAnchorPath = caPath
+			}
 		}
-	}
-	// The build cache proxy needs only the cache service and the bearer, not
-	// the redirect, so it comes up even when the redirect did not. Best-effort
-	// the same way: without it, turbo and Go build exactly as they would on a
-	// guest with no cache.
-	var buildCacheEnv []string
+		configureGuestDocker(ctx, metadata.RegistryMirrorURL, cacheTrustAnchorPath, runnerUser.HomeDir, int(uid), int(gid))
+	}()
 	if metadata.CacheServiceURL != "" && metadata.CacheRunnerToken != "" {
-		proxy, proxyErr := startBuildCacheProxy(metadata)
-		if proxyErr != nil {
-			fmt.Fprintf(os.Stderr, "build cache proxy disabled: %v\n", proxyErr)
-		} else {
-			defer closeBuildCacheProxy(proxy)
-			buildCacheEnv = proxy.Env()
-		}
+		initWG.Add(1)
+		go func() {
+			defer initWG.Done()
+			proxy, proxyErr := startBuildCacheProxy(metadata)
+			if proxyErr != nil {
+				fmt.Fprintf(os.Stderr, "build cache proxy disabled: %v\n", proxyErr)
+			} else {
+				buildCacheProxy = proxy
+				buildCacheEnv = proxy.Env()
+			}
+		}()
 	}
-	configureGuestDocker(ctx, metadata.RegistryMirrorURL, cacheTrustAnchorPath, runnerUser.HomeDir, int(uid), int(gid))
-	// Point apt at the Worker's apt mirror. Best-effort: without it, apt
-	// fetches from the sources the image names, as it always did.
 	if metadata.AptMirrorURL != "" {
-		if err := aptmirror.Apply("/", metadata.AptMirrorURL); err != nil {
-			fmt.Fprintf(os.Stderr, "apt mirror not used, apt fetches from its sources: %v\n", err)
-		}
+		initWG.Add(1)
+		go func() {
+			defer initWG.Done()
+			if err := aptmirror.Apply("/", metadata.AptMirrorURL); err != nil {
+				fmt.Fprintf(os.Stderr, "apt mirror not used, apt fetches from its sources: %v\n", err)
+			}
+		}()
 	}
-	// Point the job's git at the checkout mirror when the host turned it on.
-	// Best-effort like the cache: without it, git fetches from GitHub.
-	stopGitMirror := sync.OnceFunc(startGitMirrorIfEnabled(ctx, metadata))
+	initWG.Add(1)
+	go func() {
+		defer initWG.Done()
+		stopGitMirror = sync.OnceFunc(startGitMirrorIfEnabled(ctx, metadata))
+	}()
+	initWG.Wait()
+	if stopCacheRedirect != nil {
+		defer stopCacheRedirect()
+	}
+	if buildCacheProxy != nil {
+		defer closeBuildCacheProxy(buildCacheProxy)
+	}
 	defer stopGitMirror()
 
 	var command *exec.Cmd

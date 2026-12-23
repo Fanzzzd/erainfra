@@ -218,3 +218,26 @@ func TestVerifierAcceptsNumericLayer4Protocols(t *testing.T) {
 		t.Fatal("a different protocol number must still fail readiness")
 	}
 }
+
+func TestParseLiveTableSinglePassAndRejectsTrailingData(t *testing.T) {
+	body, err := os.ReadFile("testdata/nft-1.0.9-live-table-with-guest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := ParseLiveTable(body)
+	if err != nil {
+		t.Fatalf("ParseLiveTable: %v", err)
+	}
+	policy := DefaultPolicy("runner-center")
+	if err := policy.VerifyTable(table); err != nil {
+		t.Fatalf("VerifyTable: %v", err)
+	}
+	links, err := table.GuestLinks()
+	if err != nil || len(links) != 1 || links[0] != "veth1a2b3c4d" {
+		t.Fatalf("GuestLinks = %v, %v; want [veth1a2b3c4d]", links, err)
+	}
+	trailing := append(append([]byte{}, body...), []byte(` {"extra":true}`)...)
+	if _, err := ParseLiveTable(trailing); err == nil {
+		t.Fatal("ParseLiveTable must reject trailing JSON data")
+	}
+}

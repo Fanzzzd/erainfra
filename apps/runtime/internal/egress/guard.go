@@ -41,6 +41,7 @@ type Guard struct {
 	host     netpolicy.Policy
 	applier  Applier
 	resolver *Resolver
+	now      func() time.Time
 
 	mu       sync.Mutex
 	guests   map[netip.Addr]*guest
@@ -89,7 +90,10 @@ type guest struct {
 	effective netpolicy.EffectiveEgress
 	matcher   netpolicy.DomainMatcher
 	state     netpolicy.GuestEgressState
-	resolved  map[netip.Addr]struct{}
+	// resolved maps every admitted (or attempted) IP to its known kernel expiry
+	// deadline. Zero time means the IP was attempted or its table was reloaded,
+	// so it must still be purged on teardown and re-admitted on the next query.
+	resolved  map[netip.Addr]time.Time
 	names     map[string]*executor.EgressNameSeen
 	omitted   int
 	addrNames map[netip.Addr]string
@@ -99,6 +103,7 @@ func NewGuard(host netpolicy.Policy, applier Applier) *Guard {
 	guard := &Guard{
 		host:     host,
 		applier:  applier,
+		now:      time.Now,
 		guests:   make(map[netip.Addr]*guest),
 		barriers: make(map[netip.Addr]*addressBarrier),
 		stale:    make(map[netip.Addr]netpolicy.GuestEgressState),
@@ -168,7 +173,7 @@ func (g *Guard) Register(
 		effective: effective,
 		matcher:   netpolicy.NewDomainMatcher(effective.Domains),
 		state:     state,
-		resolved:  make(map[netip.Addr]struct{}),
+		resolved:  make(map[netip.Addr]time.Time),
 		names:     make(map[string]*executor.EgressNameSeen),
 		addrNames: make(map[netip.Addr]string),
 	}
@@ -250,8 +255,15 @@ func (g *Guard) restore(ctx context.Context, state netpolicy.GuestEgressState) (
 	}
 	// Holding the address barrier keeps Register and Unregister out; closed and
 	// the link say whether this is still the guest the listing was read for.
+	// A table reload empties rc_allow_dns too, so invalidate cached admission
+	// deadlines while keeping keys for idempotent teardown.
 	registered.mu.Lock()
 	current, closed := registered.state, registered.closed
+	if !closed && current.Link == state.Link {
+		for ip := range registered.resolved {
+			registered.resolved[ip] = time.Time{}
+		}
+	}
 	registered.mu.Unlock()
 	if closed || current.Link != state.Link {
 		return false, nil
@@ -274,19 +286,36 @@ func (g *Guard) purge(ctx context.Context, state netpolicy.GuestEgressState) err
 }
 
 func (g *Guard) listFlows(ctx context.Context, address netip.Addr) (flows, blocked []netpolicy.Flow, err error) {
-	flowListing, err := g.applier.ListSet(ctx, netpolicy.FlowSetName)
-	if err != nil {
-		return nil, nil, err
+	var (
+		flowErr    error
+		blockedErr error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		listing, listErr := g.applier.ListSet(ctx, netpolicy.FlowSetName)
+		if listErr != nil {
+			flowErr = listErr
+			return
+		}
+		flows, flowErr = netpolicy.ParseFlowSet(listing, address)
+	}()
+	go func() {
+		defer wg.Done()
+		listing, listErr := g.applier.ListSet(ctx, netpolicy.BlockedSetName)
+		if listErr != nil {
+			blockedErr = listErr
+			return
+		}
+		blocked, blockedErr = netpolicy.ParseFlowSet(listing, address)
+	}()
+	wg.Wait()
+	if flowErr != nil {
+		return nil, nil, flowErr
 	}
-	if flows, err = netpolicy.ParseFlowSet(flowListing, address); err != nil {
-		return nil, nil, err
-	}
-	blockedListing, err := g.applier.ListSet(ctx, netpolicy.BlockedSetName)
-	if err != nil {
-		return nil, nil, err
-	}
-	if blocked, err = netpolicy.ParseFlowSet(blockedListing, address); err != nil {
-		return nil, nil, err
+	if blockedErr != nil {
+		return nil, nil, blockedErr
 	}
 	return flows, blocked, nil
 }

@@ -11,11 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/executor"
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/netpolicy"
-	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/coreos/go-iptables/iptables"
 )
@@ -33,6 +32,11 @@ import (
 // mode describe what that Profile's guests get on this host, and the
 // egress-policy check proves this Worker can enforce it.
 func (r *Runtime) Preflight(ctx context.Context, profileEgress netpolicy.ProfileEgress) (executor.Report, error) {
+	report, _, err := r.preflightWithRoots(ctx, profileEgress)
+	return report, err
+}
+
+func (r *Runtime) preflightWithRoots(ctx context.Context, profileEgress netpolicy.ProfileEgress) (executor.Report, []int64, error) {
 	network, egressCheck := egressReadiness(
 		r.config.Network, profileEgress,
 		[]string{r.config.CacheServiceURL, r.config.RegistryMirrorURL, r.config.AptMirrorURL}, r.egress.Health,
@@ -105,12 +109,66 @@ func (r *Runtime) Preflight(ctx context.Context, profileEgress netpolicy.Profile
 		}
 	}
 
-	detail, restored, err := verifyAndRestoreNetwork(ctx, r.config.Network, r.readLiveTable(ctx), r.egress, procSysNet)
-	logRestoredGuests(restored)
-	if err != nil {
-		report.Fail(executor.CheckNetPolicy, err)
+	// Run independent I/O-bound host probes concurrently and record their
+	// results into report in the exact canonical check order afterwards.
+	type checkOutcome struct {
+		detail string
+		err    error
+	}
+	var (
+		netDetail    string
+		netRestored  []netpolicy.GuestEgressState
+		netErr       error
+		snapOutcome  checkOutcome
+		addrOutcome  checkOutcome
+		storage      executor.Storage
+		storageErr   error
+		liveWritten  []int64
+		zeroingTable []byte
+		zeroingErr   error
+		probeWG      sync.WaitGroup
+	)
+	probeWG.Add(5)
+	go func() {
+		defer probeWG.Done()
+		netDetail, netRestored, netErr = verifyAndRestoreNetwork(ctx, r.config.Network, r.readLiveTable(ctx), r.egress, procSysNet)
+	}()
+	go func() {
+		defer probeWG.Done()
+		snapOutcome.detail, snapOutcome.err = r.probeSnapshotter(ctx)
+	}()
+	go func() {
+		defer probeWG.Done()
+		addrOutcome.detail, addrOutcome.err = r.probeAddressReservations(ctx)
+	}()
+	go func() {
+		defer probeWG.Done()
+		// Read what live guests wrote before sampling the pool, so no write
+		// made after the sample is credited back to it.
+		roots := r.roots.list()
+		written := r.rootsWrittenBytes(ctx, roots)
+		storage, storageErr = thinPoolStorage(ctx, r.config.Snapshotter, r.config.ThinPoolName)
+		storage.PoolReserveMiB = r.config.MinPoolFreeMiB
+		if storageErr == nil {
+			live := r.roots.stillLive(roots)
+			liveWritten = make([]int64, 0, len(live))
+			for _, key := range live {
+				liveWritten = append(liveWritten, written[key])
+			}
+			storage.PoolReserveUsedMiB = reserveUsedMiB(liveWritten, r.config.MinPoolFreeMiB)
+		}
+	}()
+	go func() {
+		defer probeWG.Done()
+		zeroingTable, zeroingErr = exec.CommandContext(ctx, "dmsetup", "table", r.config.ThinPoolName).Output()
+	}()
+	probeWG.Wait()
+
+	logRestoredGuests(netRestored)
+	if netErr != nil {
+		report.Fail(executor.CheckNetPolicy, netErr)
 	} else {
-		report.Pass(executor.CheckNetPolicy, detail)
+		report.Pass(executor.CheckNetPolicy, netDetail)
 	}
 	if egressCheck.Passed {
 		report.Pass(egressCheck.Name, egressCheck.Detail)
@@ -118,27 +176,21 @@ func (r *Runtime) Preflight(ctx context.Context, profileEgress netpolicy.Profile
 		report.Fail(egressCheck.Name, errors.New(egressCheck.Detail))
 	}
 
-	r.checkSnapshotter(ctx, &report)
-	r.checkAddressReservations(ctx, &report)
-
-	// Read what live guests wrote before sampling the pool, so no write made
-	// after the sample is credited back to it.
-	roots := r.roots.list()
-	written := r.rootsWrittenBytes(ctx, roots)
-	storage, err := thinPoolStorage(ctx, r.config.Snapshotter, r.config.ThinPoolName)
-	storage.PoolReserveMiB = r.config.MinPoolFreeMiB
-	if err == nil {
-		live := r.roots.stillLive(roots)
-		liveWritten := make([]int64, 0, len(live))
-		for _, key := range live {
-			liveWritten = append(liveWritten, written[key])
-		}
-		storage.PoolReserveUsedMiB = reserveUsedMiB(liveWritten, r.config.MinPoolFreeMiB)
+	if snapOutcome.err != nil {
+		report.Fail(executor.CheckSnapshotter, snapOutcome.err)
+	} else {
+		report.Pass(executor.CheckSnapshotter, snapOutcome.detail)
 	}
+	if addrOutcome.err != nil {
+		report.Fail(executor.CheckCNIReservations, addrOutcome.err)
+	} else {
+		report.Pass(executor.CheckCNIReservations, addrOutcome.detail)
+	}
+
 	report.Storage = storage
 	switch {
-	case err != nil:
-		report.Fail(executor.CheckStorage, err)
+	case storageErr != nil:
+		report.Fail(executor.CheckStorage, storageErr)
 	case storage.PoolFreeMiB < r.config.MinPoolFreeMiB:
 		report.Fail(executor.CheckStorage, fmt.Errorf(
 			"thin-pool %q has %d MiB free but this Worker requires %d MiB before accepting an Attempt",
@@ -151,9 +203,9 @@ func (r *Runtime) Preflight(ctx context.Context, profileEgress netpolicy.Profile
 		))
 	}
 
-	if table, err := exec.CommandContext(ctx, "dmsetup", "table", r.config.ThinPoolName).Output(); err != nil {
-		report.Fail(executor.CheckBlockZeroing, fmt.Errorf("read thin-pool %q table: %w", r.config.ThinPoolName, err))
-	} else if err := checkThinPoolZeroing(string(table)); err != nil {
+	if zeroingErr != nil {
+		report.Fail(executor.CheckBlockZeroing, fmt.Errorf("read thin-pool %q table: %w", r.config.ThinPoolName, zeroingErr))
+	} else if err := checkThinPoolZeroing(string(zeroingTable)); err != nil {
 		report.Fail(executor.CheckBlockZeroing, err)
 	} else {
 		report.Pass(executor.CheckBlockZeroing, fmt.Sprintf("thin-pool %q zeroes every new block", r.config.ThinPoolName))
@@ -173,9 +225,9 @@ func (r *Runtime) Preflight(ctx context.Context, profileEgress netpolicy.Profile
 	}
 
 	if !report.Ready() {
-		return report, errors.New(report.FailureSummary())
+		return report, liveWritten, errors.New(report.FailureSummary())
 	}
-	return report, nil
+	return report, liveWritten, nil
 }
 
 // rootsWrittenBytes reads, for each live guest root, the bytes it has mapped
@@ -189,55 +241,74 @@ func (r *Runtime) rootsWrittenBytes(ctx context.Context, keys []string) map[stri
 	if len(keys) == 0 {
 		return written
 	}
-	client, err := containerd.New(r.config.ContainerdAddress, containerd.WithTimeout(5*time.Second))
+	client, err := r.containerdClient()
 	if err != nil {
 		slog.Warn("could not read guest root usage", "error", err)
 		return written
 	}
-	defer client.Close() //nolint:errcheck // closes the gRPC connection; nothing is buffered
 	snapshotter := client.SnapshotService(r.config.Snapshotter)
 	namespaced := namespaces.WithNamespace(ctx, r.config.ContainerdNamespace)
-	for _, key := range keys {
-		usage, err := snapshotter.Usage(namespaced, key)
+	if len(keys) == 1 {
+		usage, err := snapshotter.Usage(namespaced, keys[0])
 		if err != nil {
-			slog.Warn("could not read guest root usage", "error", err, "snapshot", key)
-			continue
+			slog.Warn("could not read guest root usage", "error", err, "snapshot", keys[0])
+			return written
 		}
-		written[key] = usage.Size
+		written[keys[0]] = usage.Size
+		return written
 	}
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, min(len(keys), 8))
+	)
+	for _, key := range keys {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(snapshotKey string) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			usage, usageErr := snapshotter.Usage(namespaced, snapshotKey)
+			if usageErr != nil {
+				slog.Warn("could not read guest root usage", "error", usageErr, "snapshot", snapshotKey)
+				return
+			}
+			mu.Lock()
+			written[snapshotKey] = usage.Size
+			mu.Unlock()
+		}(key)
+	}
+	wg.Wait()
 	return written
 }
 
-func (r *Runtime) checkSnapshotter(ctx context.Context, report *executor.Report) {
-	client, err := containerd.New(r.config.ContainerdAddress, containerd.WithTimeout(5*time.Second))
+func (r *Runtime) probeSnapshotter(ctx context.Context) (string, error) {
+	client, err := r.containerdClient()
 	if err != nil {
-		report.Fail(executor.CheckSnapshotter, fmt.Errorf("connect to containerd: %w", err))
-		return
+		return "", fmt.Errorf("connect to containerd: %w", err)
 	}
-	defer client.Close() //nolint:errcheck // closes the gRPC connection; nothing is buffered
 	response, err := client.IntrospectionService().Plugins(ctx, snapshotterFilter(r.config.Snapshotter)...)
 	if err != nil {
-		report.Fail(executor.CheckSnapshotter, fmt.Errorf("query containerd snapshotter: %w", err))
-		return
+		return "", fmt.Errorf("query containerd snapshotter: %w", err)
 	}
 	if len(response.Plugins) != 1 {
-		report.Fail(executor.CheckSnapshotter, fmt.Errorf(
+		return "", fmt.Errorf(
 			"containerd reported %d plugins for snapshotter %q, want exactly one",
 			len(response.Plugins), r.config.Snapshotter,
-		))
-		return
+		)
 	}
 	if initErr := response.Plugins[0].InitErr; initErr != nil {
-		report.Fail(executor.CheckSnapshotter, fmt.Errorf(
+		return "", fmt.Errorf(
 			"containerd snapshotter %q failed to initialise: %s",
 			r.config.Snapshotter, initErr.GetMessage(),
-		))
-		return
+		)
 	}
-	report.Pass(executor.CheckSnapshotter, r.config.Snapshotter+" at "+r.config.ContainerdAddress)
+	return r.config.Snapshotter + " at " + r.config.ContainerdAddress, nil
 }
 
-// checkAddressReservations fails readiness when host-local holds more guest
+// probeAddressReservations fails readiness when host-local holds more guest
 // addresses than there are live Attempt leases, or when iptables still carries
 // rules for a guest that has no lease.
 //
@@ -252,38 +323,31 @@ func (r *Runtime) checkSnapshotter(ctx context.Context, report *executor.Report)
 // normal teardown releases the reservation a moment before the masquerade
 // rule and the lease after both, so only the lease is a race-free witness
 // that a guest is still being torn down rather than forgotten (#143).
-func (r *Runtime) checkAddressReservations(ctx context.Context, report *executor.Report) {
+func (r *Runtime) probeAddressReservations(ctx context.Context) (string, error) {
 	reservations, err := readReservations(
 		reservationDir(netpolicy.CNIDataDir, r.config.Network.Name),
 	)
 	if err != nil {
-		report.Fail(executor.CheckCNIReservations, fmt.Errorf("list guest address reservations: %w", err))
-		return
+		return "", fmt.Errorf("list guest address reservations: %w", err)
 	}
 	table, err := iptables.New()
 	if err != nil {
-		report.Fail(executor.CheckCNIReservations, fmt.Errorf("open iptables: %w", err))
-		return
+		return "", fmt.Errorf("open iptables: %w", err)
 	}
 	nat, forward, err := listGuestRules(table, r.config.Network.Name)
 	if err != nil {
-		report.Fail(executor.CheckCNIReservations, fmt.Errorf("list guest network rules: %w", err))
-		return
+		return "", fmt.Errorf("list guest network rules: %w", err)
 	}
 	if len(reservations) == 0 && len(nat) == 0 && len(forward) == 0 {
-		report.Pass(executor.CheckCNIReservations, "no guest addresses reserved")
-		return
+		return "no guest addresses reserved", nil
 	}
-	client, err := containerd.New(r.config.ContainerdAddress, containerd.WithTimeout(5*time.Second))
+	client, err := r.containerdClient()
 	if err != nil {
-		report.Fail(executor.CheckCNIReservations, fmt.Errorf("connect to containerd: %w", err))
-		return
+		return "", fmt.Errorf("connect to containerd: %w", err)
 	}
-	defer client.Close() //nolint:errcheck // closes the gRPC connection; nothing is buffered
 	all, err := client.LeasesService().List(namespaces.WithNamespace(ctx, r.config.ContainerdNamespace))
 	if err != nil {
-		report.Fail(executor.CheckCNIReservations, fmt.Errorf("list containerd leases: %w", err))
-		return
+		return "", fmt.Errorf("list containerd leases: %w", err)
 	}
 	leased := make(map[string]struct{})
 	for _, lease := range all {
@@ -295,11 +359,10 @@ func (r *Runtime) checkAddressReservations(ctx context.Context, report *executor
 	}
 	activeGuests := len(leased)
 	if len(reservations) > activeGuests {
-		report.Fail(executor.CheckCNIReservations, fmt.Errorf(
+		return "", fmt.Errorf(
 			"%d guest addresses reserved for %d running microVMs; teardown is leaking network state — restart the Worker or runner-center-runtime to reclaim it",
 			len(reservations), activeGuests,
-		))
-		return
+		)
 	}
 	leasedIPs := make(map[string]struct{})
 	for _, reservation := range reservations {
@@ -312,16 +375,15 @@ func (r *Runtime) checkAddressReservations(ctx context.Context, report *executor
 		return ok
 	})
 	if stray := len(strayNAT) + len(strayForward); stray > 0 {
-		report.Fail(executor.CheckCNIReservations, fmt.Errorf(
+		return "", fmt.Errorf(
 			"%d iptables rules belong to microVMs that no longer exist (%d masquerade, %d forward); every guest packet walks them — restart runner-center-runtime to reclaim them",
 			stray, len(strayNAT), len(strayForward),
-		))
-		return
+		)
 	}
-	report.Pass(executor.CheckCNIReservations, fmt.Sprintf(
+	return fmt.Sprintf(
 		"%d guest addresses reserved for %d running microVMs, no stray rules",
 		len(reservations), activeGuests,
-	))
+	), nil
 }
 
 func readableRegularFile(path string) error {

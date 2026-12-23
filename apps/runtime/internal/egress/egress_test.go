@@ -561,3 +561,49 @@ func TestResolverServesRealSockets(t *testing.T) {
 		}
 	}
 }
+
+func TestResolverSkipsRedundantAdmissionWithinTTLAndReAdmitsAfterHalfTTLOrRestore(t *testing.T) {
+	guard, kernel, _ := setup(t, githubAllowlist)
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	guard.now = func() time.Time { return now }
+	kernel.reset()
+
+	// First query admits github.com (TTL=20s -> timeout=90s).
+	if resp := ask(guard, guestAddress, "github.com."); resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("first query failed: %s", dns.RcodeToString[resp.Rcode])
+	}
+	if got := len(kernel.batches); got != 1 {
+		t.Fatalf("batches after first query = %d, want 1", got)
+	}
+
+	// Second query 10s later has 80s > 45s (50%) and > 35s (20s+15s) left: skip nft -f -.
+	now = now.Add(10 * time.Second)
+	if resp := ask(guard, guestAddress, "github.com."); resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("second query failed: %s", dns.RcodeToString[resp.Rcode])
+	}
+	if got := len(kernel.batches); got != 1 {
+		t.Fatalf("batches after cached query = %d, want 1 (no redundant nft apply)", got)
+	}
+
+	// After 50s total (>50% of 90s elapsed), query must refresh admission.
+	now = now.Add(40 * time.Second)
+	if resp := ask(guard, guestAddress, "github.com."); resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("refresh query failed: %s", dns.RcodeToString[resp.Rcode])
+	}
+	if got := len(kernel.batches); got != 2 {
+		t.Fatalf("batches after >50%% TTL elapsed = %d, want 2", got)
+	}
+
+	// Table reload restore invalidates rc_allow_dns cache so next query re-admits immediately.
+	state := guard.lookup(guestAddress).state
+	if _, err := guard.Restore(context.Background(), []netpolicy.GuestEgressState{state}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	beforeQuery := len(kernel.batches)
+	if resp := ask(guard, guestAddress, "github.com."); resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("post-restore query failed: %s", dns.RcodeToString[resp.Rcode])
+	}
+	if got := len(kernel.batches); got != beforeQuery+1 {
+		t.Fatalf("batches after restore + query = %d, want %d (must re-admit after reload)", got, beforeQuery+1)
+	}
+}
