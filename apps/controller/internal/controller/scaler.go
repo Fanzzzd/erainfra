@@ -17,6 +17,7 @@ import (
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/cachefacts"
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/fleet"
 	"github.com/actions/scaleset"
+	"golang.org/x/sync/errgroup"
 )
 
 // JITIssuer is the narrow part of the GitHub scale-set client the reconciler
@@ -178,11 +179,11 @@ func NewScaler(
 // one reconciliation pass or message batch.
 const maxDispatchConcurrency = 8
 
-// runBounded applies fn to every item in items using at most limit concurrent
-// goroutines. It returns the first non-nil error encountered, stopping dispatch
-// of remaining items while letting in-flight calls finish cleanly before
-// returning. When len(items) <= 1 or limit <= 1, it runs inline.
-func runBounded[T any](ctx context.Context, limit int, items []T, fn func(context.Context, T) error) error {
+// dispatchBounded runs fn over items using an errgroup bounded to limit
+// concurrent goroutines. It stops dispatching remaining items after the first
+// error while letting in-flight calls finish cleanly (preserving compensation
+// and best-effort semantics) and returns the first non-nil error.
+func dispatchBounded[T any](ctx context.Context, limit int, items []T, fn func(context.Context, T) error) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -195,46 +196,33 @@ func runBounded[T any](ctx context.Context, limit int, items []T, fn func(contex
 		return nil
 	}
 
-	workers := min(limit, len(items))
 	var (
-		next     atomic.Int64
-		failed   atomic.Bool
-		errOnce  sync.Once
-		firstErr error
-		wg       sync.WaitGroup
+		g      errgroup.Group
+		failed atomic.Bool
 	)
-	recordErr := func(err error) {
-		failed.Store(true)
-		errOnce.Do(func() {
-			firstErr = err
+	g.SetLimit(limit)
+	for _, item := range items {
+		if failed.Load() {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			if waitErr := g.Wait(); waitErr != nil {
+				return waitErr
+			}
+			return err
+		}
+		g.Go(func() error {
+			if failed.Load() {
+				return nil
+			}
+			if err := fn(ctx, item); err != nil {
+				failed.Store(true)
+				return err
+			}
+			return nil
 		})
 	}
-
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for {
-				if failed.Load() {
-					return
-				}
-				idx := int(next.Add(1) - 1)
-				if idx >= len(items) {
-					return
-				}
-				if err := ctx.Err(); err != nil {
-					recordErr(err)
-					return
-				}
-				if err := fn(ctx, items[idx]); err != nil {
-					recordErr(err)
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	return firstErr
+	return g.Wait()
 }
 
 func (s *Scaler) HandleDesiredRunnerCount(ctx context.Context, assignedJobs int) (int, error) {
@@ -249,7 +237,7 @@ func (s *Scaler) HandleDesiredRunnerCount(ctx context.Context, assignedJobs int)
 	if err != nil {
 		return 0, fmt.Errorf("list runner cleanups: %w", err)
 	}
-	if err := runBounded(ctx, maxDispatchConcurrency, cleanups, s.deleteRunner); err != nil {
+	if err := dispatchBounded(ctx, maxDispatchConcurrency, cleanups, s.deleteRunner); err != nil {
 		return 0, err
 	}
 	active, err := s.store.ListActiveAttempts(ctx, s.config.Profile)
@@ -259,14 +247,35 @@ func (s *Scaler) HandleDesiredRunnerCount(ctx context.Context, assignedJobs int)
 
 	if len(active) < target {
 		need := target - len(active)
-		var created atomic.Int64
-		err := runBounded(ctx, maxDispatchConcurrency, make([]struct{}, need), func(ctx context.Context, _ struct{}) error {
-			if err := s.createAttempt(ctx); err != nil {
-				return err
+		var (
+			g       errgroup.Group
+			created atomic.Int64
+			failed  atomic.Bool
+		)
+		g.SetLimit(maxDispatchConcurrency)
+		for range need {
+			if failed.Load() {
+				break
 			}
-			created.Add(1)
-			return nil
-		})
+			if err := ctx.Err(); err != nil {
+				if waitErr := g.Wait(); waitErr != nil {
+					return len(active) + int(created.Load()), waitErr
+				}
+				return len(active) + int(created.Load()), err
+			}
+			g.Go(func() error {
+				if failed.Load() {
+					return nil
+				}
+				if err := s.createAttempt(ctx); err != nil {
+					failed.Store(true)
+					return err
+				}
+				created.Add(1)
+				return nil
+			})
+		}
+		err := g.Wait()
 		return len(active) + int(created.Load()), err
 	}
 
@@ -279,7 +288,7 @@ func (s *Scaler) HandleDesiredRunnerCount(ctx context.Context, assignedJobs int)
 		})
 		toCancel := min(len(active)-target, len(cancelable))
 		var cancelled atomic.Int64
-		err := runBounded(ctx, maxDispatchConcurrency, cancelable[:toCancel], func(ctx context.Context, attempt fleet.Attempt) error {
+		err := dispatchBounded(ctx, maxDispatchConcurrency, cancelable[:toCancel], func(ctx context.Context, attempt fleet.Attempt) error {
 			// The control plane records the intent and leaves the executor
 			// running; the Attempt ends once GitHub confirms the Runner is
 			// deleted (deleteRunner), so a job GitHub just handed it survives.

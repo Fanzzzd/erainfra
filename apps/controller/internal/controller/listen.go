@@ -92,10 +92,10 @@ func (s *sessionScaler) Scale(ctx context.Context, message *scaleset.RunnerScale
 	if recordDone != nil {
 		defer func() { <-recordDone }()
 	}
-	if err := runBounded(ctx, maxDispatchConcurrency, message.JobStartedMessages, s.scaler.HandleJobStarted); err != nil {
+	if err := dispatchBounded(ctx, maxDispatchConcurrency, message.JobStartedMessages, s.scaler.HandleJobStarted); err != nil {
 		return fmt.Errorf("handle job started: %w", err)
 	}
-	if err := runBounded(ctx, maxDispatchConcurrency, message.JobCompletedMessages, s.scaler.HandleJobCompleted); err != nil {
+	if err := dispatchBounded(ctx, maxDispatchConcurrency, message.JobCompletedMessages, s.scaler.HandleJobCompleted); err != nil {
 		return fmt.Errorf("handle job completed: %w", err)
 	}
 	return s.converge(ctx)

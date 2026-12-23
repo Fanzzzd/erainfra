@@ -3,11 +3,12 @@ package controller
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/actions/scaleset"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/cachefacts"
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/githubapi"
@@ -68,7 +69,7 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 		poll = defaultHintPoll
 	}
 	tried := map[string]time.Time{}
-	flight := newRunRunnersFlight()
+	var flight singleflight.Group
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	for {
@@ -97,7 +98,7 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 			s.publishing.Add(1)
 			go func(key runRunnersKey, grouped []cachefacts.Hint) {
 				defer s.publishing.Done()
-				s.resolveHintGroup(ctx, lister, flight, key, grouped)
+				s.resolveHintGroup(ctx, lister, &flight, key, grouped)
 			}(key, grouped)
 		}
 		for runner, last := range tried {
@@ -118,68 +119,41 @@ type runRunnersKey struct {
 	runID int64
 }
 
-// runRunnersFlight coalesces concurrent RunRunners lookups for the same
-// (repository, runID) across overlapping poll ticks without caching completed
-// results, so a runner GitHub assigns later is still picked up on retry.
-type runRunnersFlight struct {
-	mu       sync.Mutex
-	inFlight map[runRunnersKey]*runRunnersCall
-}
-
-type runRunnersCall struct {
-	done    chan struct{}
-	runners []string
-	err     error
-}
-
-func newRunRunnersFlight() *runRunnersFlight {
-	return &runRunnersFlight{inFlight: make(map[runRunnersKey]*runRunnersCall)}
-}
-
-func (f *runRunnersFlight) do(
-	ctx context.Context,
-	key runRunnersKey,
-	fetch func() ([]string, error),
-) ([]string, error) {
-	f.mu.Lock()
-	if call, ok := f.inFlight[key]; ok {
-		f.mu.Unlock()
-		select {
-		case <-call.done:
-			return call.runners, call.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	call := &runRunnersCall{done: make(chan struct{})}
-	f.inFlight[key] = call
-	f.mu.Unlock()
-
-	runners, err := fetch()
-
-	f.mu.Lock()
-	call.runners, call.err = runners, err
-	delete(f.inFlight, key)
-	f.mu.Unlock()
-	close(call.done)
-	return runners, err
+func (k runRunnersKey) flightKey() string {
+	return k.repo + "\x00" + strconv.FormatInt(k.runID, 10)
 }
 
 func (s *Scaler) resolveHintGroup(
 	ctx context.Context,
 	lister RunRunners,
-	flight *runRunnersFlight,
+	flight *singleflight.Group,
 	key runRunnersKey,
 	hints []cachefacts.Hint,
 ) {
 	if len(hints) == 0 {
 		return
 	}
-	runners, err := flight.do(ctx, key, func() ([]string, error) {
+	// Coalesce concurrent RunRunners lookups for the same (repository, runID)
+	// across overlapping poll ticks without caching completed results, so a
+	// runner GitHub assigns later is still picked up on retry.
+	ch := flight.DoChan(key.flightKey(), func() (any, error) {
 		lookup, cancel := context.WithTimeout(ctx, s.cacheScopeBudget)
 		defer cancel()
 		return lister.RunRunners(lookup, hints[0].Repository, key.runID)
 	})
+	var (
+		runners []string
+		err     error
+	)
+	select {
+	case res := <-ch:
+		err = res.Err
+		if err == nil {
+			runners, _ = res.Val.([]string)
+		}
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	if err != nil {
 		for _, hint := range hints {
 			s.logger.Debug("could not check a job hint with GitHub; JobStarted will publish the facts",
