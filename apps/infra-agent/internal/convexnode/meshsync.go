@@ -47,9 +47,11 @@ type MeshOptions struct {
 	// such link.
 	Bridge BridgeResolver
 	// RoutesFile, when set, receives the gateway route table from each applied snapshot
-	// (gateway.Table), for the `infra-agent gateway` proxy to serve. It is written only after the
-	// sidecar holds the links the routes use, and left alone while Convex is unreachable, so the
-	// proxy keeps serving the last copy. A Node that is not a gateway gets an empty table.
+	// (gateway.Table), for the `infra-agent gateway` proxy to serve. Route removals, route
+	// modifications, and gateway demotions are written before the sidecar applies a new snapshot;
+	// new or changed routes are written only after the sidecar holds the links they use. While
+	// Convex is unreachable the file is left alone, so the proxy keeps serving the last copy. A
+	// Node that is not a gateway gets an empty table.
 	RoutesFile string
 	// Logf receives operator-facing messages. Default oplog.Printf, which logs through log/slog.
 	// Messages never carry a credential, a relay token or a response body.
@@ -102,6 +104,7 @@ type meshLoop struct {
 	// link stays closed; the route table keeps the revision it was applied under.
 	tableRevision string
 	routesFor     string // the revision whose route table is on disk (or reported missing)
+	routesDirty   bool   // true when ingress/tableRevision has changes not yet flushed to RoutesFile
 	lastState     time.Time
 	stateDue      bool
 	lastFailure   map[string]time.Time
@@ -222,19 +225,95 @@ func (m *meshLoop) tick(ctx context.Context) {
 			}
 		}
 	}
-	if m.applied && m.routesFor != m.tableRevision {
+	if m.routesDirty || (m.applied && m.routesFor != m.tableRevision) {
 		m.writeRoutes()
 	}
 }
 
-// writeRoutes hands the applied revision's route table to the gateway proxy. A failed write is
-// retried on the next tick; the proxy keeps the previous table until one succeeds.
+const revokingRevisionSuffix = "-revoking"
+
+func revokingRevision(revision string) string {
+	return revision + revokingRevisionSuffix
+}
+
+// revokePendingRoutes flushes route removals, route modifications, and gateway demotions to
+// RoutesFile before Sidecar.ApplyDesired runs. A removed local App route bypasses the sidecar,
+// so holding the old table until an unrelated listener bind succeeds would keep revoked routes
+// reachable indefinitely. Brand-new routes wait until ApplyDesired succeeds.
+func (m *meshLoop) revokePendingRoutes() {
+	current := m.ingress
+	if !m.applied && m.tableRevision == "" {
+		if m.o.RoutesFile == "" {
+			return
+		}
+		tb, err := gw.ReadTable(m.o.RoutesFile)
+		if err != nil || !tb.Gateway {
+			return
+		}
+		routes := make([]IngressRoute, len(tb.Routes))
+		for i, r := range tb.Routes {
+			routes[i] = IngressRoute(r)
+		}
+		current = &MeshIngress{Routes: routes}
+	}
+	if m.desiredIngress == nil {
+		if current != nil {
+			m.ingress = nil
+			m.tableRevision = revokingRevision(m.desiredRevision)
+			m.routesDirty = true
+			m.writeRoutes()
+		}
+		return
+	}
+	if current == nil {
+		return
+	}
+	retained, changed := filterRetainedRoutes(current.Routes, m.desiredIngress.Routes)
+	if !changed {
+		return
+	}
+	m.ingress = &MeshIngress{Routes: retained}
+	m.tableRevision = revokingRevision(m.desiredRevision)
+	m.routesDirty = true
+	m.writeRoutes()
+}
+
+func filterRetainedRoutes(current, desired []IngressRoute) ([]IngressRoute, bool) {
+	desiredByHost := make(map[string]IngressRoute, len(desired))
+	for _, r := range desired {
+		desiredByHost[r.Host] = r
+	}
+	retained := make([]IngressRoute, 0, len(current))
+	changed := false
+	for _, r := range current {
+		if want, ok := desiredByHost[r.Host]; ok && sameIngressRoute(r, want) {
+			retained = append(retained, r)
+		} else {
+			changed = true
+		}
+	}
+	return retained, changed
+}
+
+func sameIngressRoute(a, b IngressRoute) bool {
+	if a.Host != b.Host {
+		return false
+	}
+	if a.Upstream == nil || b.Upstream == nil {
+		return a.Upstream == b.Upstream
+	}
+	return *a.Upstream == *b.Upstream
+}
+
+// writeRoutes hands the current route table to the gateway proxy. A failed write stays dirty and
+// is retried on the next tick; the proxy keeps the previous table until one succeeds.
 func (m *meshLoop) writeRoutes() {
 	if m.o.RoutesFile == "" {
-		if m.ingress != nil {
+		if m.ingress != nil && !strings.HasSuffix(m.tableRevision, revokingRevisionSuffix) {
 			m.o.Logf("connect-convex: WARNING: Convex marks this Node a gateway, but ERAINFRA_GATEWAY_ROUTES_FILE is not set, so no gateway proxy receives its %d routes", len(m.ingress.Routes))
 		}
 		m.routesFor = m.tableRevision
+		m.routesDirty = false
 		return
 	}
 	t := gw.Table{V: 1, Revision: m.tableRevision, Gateway: m.ingress != nil, Routes: []gw.Route{}}
@@ -248,8 +327,11 @@ func (m *meshLoop) writeRoutes() {
 		return
 	}
 	m.routesFor = m.tableRevision
+	m.routesDirty = false
 	if t.Gateway {
 		m.o.Logf("connect-convex: gateway route table %s written (%d routes)", shortRevision(m.tableRevision), len(t.Routes))
+	} else if strings.HasSuffix(m.tableRevision, revokingRevisionSuffix) {
+		m.o.Logf("connect-convex: gateway route table %s cleared", shortRevision(m.tableRevision))
 	}
 }
 
@@ -334,6 +416,7 @@ func (m *meshLoop) syncState(ctx context.Context) bool {
 	} else {
 		m.revision = state.Revision
 	}
+	m.revokePendingRoutes()
 	m.applyPending(ctx)
 	return true
 }
@@ -347,6 +430,9 @@ func (m *meshLoop) applyPending(ctx context.Context) {
 	m.converged = true
 	m.applied = true
 	m.ingress, m.tableRevision = m.desiredIngress, m.desiredRevision
+	if !alreadyApplied || m.routesFor != m.tableRevision {
+		m.routesDirty = true
+	}
 	m.closed = m.desiredClosed
 	if len(m.desiredClosed) > 0 {
 		for _, l := range m.desiredClosed {
@@ -366,10 +452,14 @@ func (m *meshLoop) applyPending(ctx context.Context) {
 }
 
 func shortRevision(r string) string {
-	if len(r) > 12 {
-		return r[:12]
+	base, revoking := strings.CutSuffix(r, revokingRevisionSuffix)
+	if len(base) > 12 {
+		base = base[:12]
 	}
-	return r
+	if revoking {
+		return base + revokingRevisionSuffix
+	}
+	return base
 }
 
 // closedLink is a link of the snapshot this Node did not open, and why.

@@ -149,6 +149,20 @@ func (f *fakeConvex) route(host, provider string, port, listen int) {
 	f.routes = append(f.routes, fakeRoute{host: host, provider: provider, port: port, listen: listen})
 }
 
+// unroute removes an appRoutes row by host.
+func (f *fakeConvex) unroute(host string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kept := f.routes[:0]
+	for _, r := range f.routes {
+		if r.host == host {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	f.routes = kept
+}
+
 // gateway is infra/nodes:setPlacementRoles with or without "gateway".
 func (f *fakeConvex) gateway(credential string, on bool) {
 	f.mu.Lock()

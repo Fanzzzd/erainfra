@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/agent"
+	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/gateway"
 	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/meshclient"
 	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/meshclient/meshtest"
 )
@@ -543,5 +544,228 @@ func TestPartialReconcileFailureNeverReappliesRevokedGrant(t *testing.T) {
 	}
 	if a.sidecar.Ops("reconcile") != recAfter {
 		t.Fatalf("converged snapshot re-applied: before=%d after=%d", recAfter, a.sidecar.Ops("reconcile"))
+	}
+}
+
+type applySpySidecar struct {
+	Sidecar
+	beforeApply func()
+}
+
+func (s applySpySidecar) ApplyDesired(ctx context.Context, d meshclient.Desired) (meshclient.Status, error) {
+	if s.beforeApply != nil {
+		s.beforeApply()
+	}
+	return s.Sidecar.ApplyDesired(ctx, d)
+}
+
+// Gateway route removals and gateway demotions must be written to RoutesFile before
+// Sidecar.ApplyDesired runs, so an unrelated listener bind failure cannot keep a removed local
+// App route reachable indefinitely. Brand-new routes wait until ApplyDesired succeeds.
+func TestGatewayRevocationsApplyBeforeSidecarFailureAndConverge(t *testing.T) {
+	f := newFakeConvex(t)
+	g := newMeshNode(t, f, "gw")
+	routes := filepath.Join(t.TempDir(), "routes.json")
+	g.loop.o.RoutesFile = routes
+
+	// Record the RoutesFile contents seen immediately before each Sidecar.ApplyDesired call.
+	var seenBeforeApply []gateway.Table
+	g.loop.o.Sidecar = applySpySidecar{
+		Sidecar: g.manager,
+		beforeApply: func() {
+			if tb, err := gateway.ReadTable(routes); err == nil {
+				seenBeforeApply = append(seenBeforeApply, tb)
+			}
+		},
+	}
+
+	proxy, err := gateway.New(gateway.Config{Zones: []string{"example.test"}, RoutesFile: routes, Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app1, _ := provenPeer(f, "app-1")
+	app2, _ := provenPeer(f, "app-2")
+	app3, _ := provenPeer(f, "app-3")
+
+	// Rev 1: gateway has a local App route (127.0.0.1:8080) and a mesh route (web1).
+	f.gateway(g.credential, true)
+	f.route("localapp", g.credential, 8080, 0)
+	f.route("web1", app1, 62001, 61234)
+
+	g.heartbeat()
+	g.advance(0)
+	g.advance(3 * time.Second)
+
+	tb := readRoutes(t, routes)
+	if !tb.Gateway || len(tb.Routes) != 2 || upstreamOf(tb, "localapp") != "127.0.0.1:8080" || upstreamOf(tb, "web1") != "127.0.0.1:61234" {
+		t.Fatalf("rev1 routes = %+v", tb)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy rev1 reload = (%v, %v), want (true, nil)", changed, err)
+	}
+	rev1 := tb.Revision
+
+	// Rev 2: remove the local App route, keep web1, and add web2 whose listener bind fails.
+	f.unroute("localapp")
+	f.route("web2", app2, 62002, 61235)
+	g.sidecar.SetFailLink("ingress.web2", true)
+	seenBeforeApply = nil
+
+	g.advance(10 * time.Second)
+
+	// Verify RoutesFile was updated BEFORE Sidecar.ApplyDesired ran.
+	if len(seenBeforeApply) != 1 {
+		t.Fatalf("ApplyDesired saw %d pre-apply tables, want 1", len(seenBeforeApply))
+	}
+	if !seenBeforeApply[0].Gateway || len(seenBeforeApply[0].Routes) != 1 || upstreamOf(seenBeforeApply[0], "web1") != "127.0.0.1:61234" || upstreamOf(seenBeforeApply[0], "localapp") != "" || upstreamOf(seenBeforeApply[0], "web2") != "" {
+		t.Fatalf("table before ApplyDesired = %+v, want only web1", seenBeforeApply[0])
+	}
+
+	// Verify RoutesFile immediately dropped localapp, kept web1, and did NOT add unready web2.
+	tb = readRoutes(t, routes)
+	if !tb.Gateway || len(tb.Routes) != 1 || upstreamOf(tb, "web1") != "127.0.0.1:61234" || upstreamOf(tb, "localapp") != "" || upstreamOf(tb, "web2") != "" {
+		t.Fatalf("rev2 partial routes = %+v, want only web1", tb)
+	}
+	if tb.Revision == rev1 {
+		t.Fatalf("rev2 revocation reused rev1 revision %q; proxy would skip reload", tb.Revision)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy rev2 revocation reload = (%v, %v), want (true, nil)", changed, err)
+	}
+	rev2Revoking := tb.Revision
+
+	// Retry ticks while web2 still fails must keep localapp removed and web2 unpublished.
+	for range 3 {
+		g.advance(time.Second)
+		tb = readRoutes(t, routes)
+		if !tb.Gateway || len(tb.Routes) != 1 || upstreamOf(tb, "web1") != "127.0.0.1:61234" || upstreamOf(tb, "localapp") != "" || upstreamOf(tb, "web2") != "" {
+			t.Fatalf("retry tick routes = %+v, want only web1", tb)
+		}
+	}
+
+	// Rev 3: demote the Node from gateway while an unrelated link bind still fails in ApplyDesired.
+	f.gateway(g.credential, false)
+	f.link("cache", app3, g.credential, 6379, 16379)
+	g.sidecar.SetFailLink("cache", true)
+	seenBeforeApply = nil
+
+	g.advance(10 * time.Second)
+
+	if len(seenBeforeApply) != 1 || seenBeforeApply[0].Gateway || len(seenBeforeApply[0].Routes) != 0 {
+		t.Fatalf("table before demotion ApplyDesired = %+v, want Gateway:false Routes:[]", seenBeforeApply)
+	}
+	tb = readRoutes(t, routes)
+	if tb.Gateway || len(tb.Routes) != 0 {
+		t.Fatalf("demoted routes = %+v, want Gateway:false Routes:[]", tb)
+	}
+	if tb.Revision == rev2Revoking {
+		t.Fatalf("demotion reused revision %q; proxy would skip reload", tb.Revision)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy demotion reload = (%v, %v), want (true, nil)", changed, err)
+	}
+
+	// Clear the failing links and re-promote the gateway with web1 and web2 -> full convergence.
+	g.sidecar.SetFailLink("cache", false)
+	g.sidecar.SetFailLink("ingress.web2", false)
+	f.gateway(g.credential, true)
+	g.advance(10 * time.Second)
+
+	tb = readRoutes(t, routes)
+	if !tb.Gateway || len(tb.Routes) != 2 || upstreamOf(tb, "web1") != "127.0.0.1:61234" || upstreamOf(tb, "web2") != "127.0.0.1:61235" {
+		t.Fatalf("converged routes = %+v, want web1 and web2", tb)
+	}
+	if strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
+		t.Fatalf("converged revision %q must not carry revoking suffix", tb.Revision)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy converged reload = (%v, %v), want (true, nil)", changed, err)
+	}
+	if links := g.sidecar.Links(); len(links) != 3 || links["ingress.web1"].Listen != "127.0.0.1:61234" || links["ingress.web2"].Listen != "127.0.0.1:61235" || links["cache"].Listen != "127.0.0.1:16379" {
+		t.Fatalf("converged links = %+v", links)
+	}
+}
+
+// When a gateway route is modified (for example a local App port changes) or a transient
+// WriteTable failure blocks the immediate revocation write, the revoked state retries on
+// subsequent ticks while ApplyDesired still fails, and promotes to the full revision once
+// ApplyDesired succeeds.
+func TestGatewayRevocationRetriesTransientWriteFailureAndPromotesOnConvergence(t *testing.T) {
+	f := newFakeConvex(t)
+	g := newMeshNode(t, f, "gw")
+	routes := filepath.Join(t.TempDir(), "routes.json")
+	g.loop.o.RoutesFile = routes
+
+	proxy, err := gateway.New(gateway.Config{Zones: []string{"example.test"}, RoutesFile: routes, Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app1, _ := provenPeer(f, "app-1")
+	app2, _ := provenPeer(f, "app-2")
+
+	// Rev 1: local App on 8080 and mesh route web1.
+	f.gateway(g.credential, true)
+	f.route("localapp", g.credential, 8080, 0)
+	f.route("web1", app1, 62001, 61234)
+
+	g.heartbeat()
+	g.advance(0)
+	g.advance(3 * time.Second)
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy rev1 reload = (%v, %v)", changed, err)
+	}
+
+	// Simulate a transient WriteTable failure (rename over a directory fails with EISDIR).
+	if err := os.Remove(routes); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(routes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rev 2: modify localapp's port (8080 -> 8081), keep web1, add failing web2.
+	f.route("localapp", g.credential, 8081, 0)
+	f.route("web2", app2, 62002, 61235)
+	g.sidecar.SetFailLink("ingress.web2", true)
+
+	g.advance(10 * time.Second)
+	if !g.loop.routesDirty {
+		t.Fatal("routesDirty must stay true after a failed revocation write")
+	}
+
+	// Clear the transient filesystem error while ApplyDesired is still failing: the very next
+	// retry tick must flush the revoked table (dropping modified localapp, keeping web1).
+	if err := os.Remove(routes); err != nil {
+		t.Fatal(err)
+	}
+	g.advance(time.Second)
+
+	if g.loop.routesDirty {
+		t.Fatal("routesDirty should clear after retry write succeeds")
+	}
+	tb := readRoutes(t, routes)
+	if !tb.Gateway || len(tb.Routes) != 1 || upstreamOf(tb, "web1") != "127.0.0.1:61234" || upstreamOf(tb, "localapp") != "" || upstreamOf(tb, "web2") != "" {
+		t.Fatalf("after write retry routes = %+v, want only web1", tb)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy rev2 revocation reload = (%v, %v), want (true, nil)", changed, err)
+	}
+
+	// Now clear the listener bind failure on the SAME rev2 snapshot: ApplyDesired succeeds and
+	// promotes the full table (including modified localapp:8081 and web2) under rev2's revision.
+	g.sidecar.SetFailLink("ingress.web2", false)
+	g.advance(time.Second)
+
+	tb = readRoutes(t, routes)
+	if !tb.Gateway || len(tb.Routes) != 3 || upstreamOf(tb, "localapp") != "127.0.0.1:8081" || upstreamOf(tb, "web1") != "127.0.0.1:61234" || upstreamOf(tb, "web2") != "127.0.0.1:61235" {
+		t.Fatalf("after rev2 convergence routes = %+v, want localapp:8081, web1, web2", tb)
+	}
+	if strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
+		t.Fatalf("converged revision %q must not carry revoking suffix", tb.Revision)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy rev2 converged reload = (%v, %v), want (true, nil)", changed, err)
 	}
 }
