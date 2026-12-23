@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -6,11 +9,13 @@ import {
   CoreExhaustedError,
   CPUSET_EXHAUSTED_EXIT,
   formatCpuset,
+  hostCores,
   parseCpuset,
   reconcileDockerReservations,
   withCores,
   type DockerRunner,
 } from "../cpuset.ts";
+import { readHostCpuTopology, type CpuTopology } from "../cpuTopology.ts";
 
 /** Every core any live reservation holds, and a proof none of them overlap. */
 function heldCores(allocator: CoreAllocator) {
@@ -328,5 +333,226 @@ describe("reconcileDockerReservations", () => {
     assert.deepEqual(result, { adopted: [], released: [], unpinned: [] });
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0]?.slice(0, 3), ["ps", "--filter", "label=runner-center.profile"]);
+  });
+});
+
+/** Dual-NUMA, 2-way SMT EPYC-style layout: 16 logical CPUs across 2 nodes. */
+const EPYC_16_TOPOLOGY: CpuTopology = {
+  cpus: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  nodes: [
+    {
+      id: 0,
+      cpus: [0, 1, 2, 3, 8, 9, 10, 11],
+      siblingGroups: [
+        [0, 8],
+        [1, 9],
+        [2, 10],
+        [3, 11],
+      ],
+    },
+    {
+      id: 1,
+      cpus: [4, 5, 6, 7, 12, 13, 14, 15],
+      siblingGroups: [
+        [4, 12],
+        [5, 13],
+        [6, 14],
+        [7, 15],
+      ],
+    },
+  ],
+};
+
+describe("CoreAllocator topology-aware allocation", () => {
+  it("keeps 4-vCPU jobs on one NUMA node and allocates full SMT sibling pairs", () => {
+    const allocator = new CoreAllocator(16, EPYC_16_TOPOLOGY);
+
+    const first = allocator.reserve("attempt:1", 4);
+    assert.ok(first);
+    assert.deepEqual(first.cores, [0, 1, 8, 9]);
+    assert.equal(first.spec, "0-1,8-9");
+
+    // Tightest fit packs the second 4-vCPU job onto node0 (4 free vs node1's 8 free).
+    const second = allocator.reserve("attempt:2", 4);
+    assert.ok(second);
+    assert.deepEqual(second.cores, [2, 3, 10, 11]);
+    assert.equal(second.spec, "2-3,10-11");
+
+    const third = allocator.reserve("attempt:3", 4);
+    assert.ok(third);
+    assert.deepEqual(third.cores, [4, 5, 12, 13]);
+    assert.equal(third.spec, "4-5,12-13");
+
+    const fourth = allocator.reserve("attempt:4", 4);
+    assert.ok(fourth);
+    assert.deepEqual(fourth.cores, [6, 7, 14, 15]);
+    assert.equal(fourth.spec, "6-7,14-15");
+
+    assert.equal(allocator.freeCores, 0);
+    heldCores(allocator);
+  });
+
+  it("packs small jobs onto a partially used node so a fresh node stays intact for large jobs", () => {
+    const allocator = new CoreAllocator(16, EPYC_16_TOPOLOGY);
+
+    const a = allocator.reserve("attempt:a", 2);
+    assert.deepEqual(a?.cores, [0, 8]);
+    assert.equal(a?.spec, "0,8");
+
+    // node0 has 6 free cores, node1 has 8; tightest fit puts attempt:b on node0.
+    const b = allocator.reserve("attempt:b", 2);
+    assert.deepEqual(b?.cores, [1, 9]);
+    assert.equal(b?.spec, "1,9");
+
+    // node1 still has all 8 cores free, so an 8-vCPU job fits on one NUMA node.
+    const big = allocator.reserve("attempt:big", 8);
+    assert.deepEqual(big?.cores, [4, 5, 6, 7, 12, 13, 14, 15]);
+    assert.equal(big?.spec, "4-7,12-15");
+
+    heldCores(allocator);
+  });
+
+  it("falls back cleanly across NUMA nodes when no single node fits", () => {
+    const allocator = new CoreAllocator(16, EPYC_16_TOPOLOGY);
+
+    // Leave 4 free on node0 and 6 free on node1.
+    assert.deepEqual(allocator.reserve("attempt:n0", 4)?.cores, [0, 1, 8, 9]);
+    assert.ok(allocator.hold("container:n1", [4, 12], "rc-runner-n1"));
+
+    // Neither node can satisfy 8 vCPUs alone, yet 10 cores are free across the Worker.
+    // Must take from the node with the most free cores first (node1: 6), then node0 (2).
+    const span = allocator.reserve("attempt:span", 8);
+    assert.ok(span);
+    assert.deepEqual(span.cores, [2, 5, 6, 7, 10, 13, 14, 15]);
+    assert.equal(span.spec, "2,5-7,10,13-15");
+
+    // The remaining intact sibling pair on node0 stays cleanly allocatable.
+    const tail = allocator.reserve("attempt:tail", 2);
+    assert.deepEqual(tail?.cores, [3, 11]);
+    assert.equal(allocator.freeCores, 0);
+    heldCores(allocator);
+  });
+
+  it("handles odd vCPU counts by reusing already-split sibling groups before splitting fresh cores", () => {
+    const allocator = new CoreAllocator(16, EPYC_16_TOPOLOGY);
+
+    // 3 vCPUs: whole core [0,8] plus one thread from [1,9], leaving [9] split.
+    const odd1 = allocator.reserve("attempt:odd1", 3);
+    assert.deepEqual(odd1?.cores, [0, 1, 8]);
+    assert.equal(odd1?.spec, "0-1,8");
+
+    // 1 vCPU: must take the already-split thread 9 instead of breaking [2,10].
+    const single = allocator.reserve("attempt:single", 1);
+    assert.deepEqual(single?.cores, [9]);
+    assert.equal(single?.spec, "9");
+
+    // 4 vCPUs: [2,10] and [3,11] stayed completely intact on node0.
+    const even = allocator.reserve("attempt:even", 4);
+    assert.deepEqual(even?.cores, [2, 3, 10, 11]);
+    assert.equal(even?.spec, "2-3,10-11");
+
+    // Release and re-reserve without leaking or double-booking.
+    assert.equal(allocator.release("attempt:odd1"), true);
+    assert.equal(allocator.release("attempt:single"), true);
+    assert.equal(allocator.freeCores, 12);
+
+    // node0 now has 4 free ([0,8], [1,9]), node1 has 8 free; tightest fit picks node0.
+    const reallocated = allocator.reserve("attempt:reallocated", 4);
+    assert.deepEqual(reallocated?.cores, [0, 1, 8, 9]);
+    assert.equal(reallocated?.spec, "0-1,8-9");
+
+    // Verify 3 vCPUs when a partial sibling already exists uses whole + partial, leaving other cores whole.
+    allocator.release("attempt:reallocated");
+    assert.deepEqual(allocator.reserve("attempt:split", 1)?.cores, [0]);
+    const odd2 = allocator.reserve("attempt:odd2", 3);
+    assert.deepEqual(odd2?.cores, [1, 8, 9]);
+    assert.equal(odd2?.spec, "1,8-9");
+    heldCores(allocator);
+  });
+
+  it("integrates synthetic sysfs topology with Docker orphan reconciliation", async () => {
+    const sysfsRoot = mkdtempSync(join(tmpdir(), "erainfra-cpuset-sysfs-"));
+    try {
+      const files: Record<string, string> = {
+        "devices/system/cpu/online": "0-15\n",
+        "devices/system/node/node0/cpulist": "0-3,8-11\n",
+        "devices/system/node/node1/cpulist": "4-7,12-15\n",
+      };
+      for (let core = 0; core < 8; core += 1) {
+        const list = `${core},${core + 8}\n`;
+        files[`devices/system/cpu/cpu${core}/topology/thread_siblings_list`] = list;
+        files[`devices/system/cpu/cpu${core + 8}/topology/thread_siblings_list`] = list;
+      }
+      for (const [relativePath, content] of Object.entries(files)) {
+        const fullPath = join(sysfsRoot, relativePath);
+        mkdirSync(dirname(fullPath), { recursive: true });
+        writeFileSync(fullPath, content, "utf8");
+      }
+
+      const topology = readHostCpuTopology({ sysfsRoot, fallbackCores: 16 });
+      const allocator = new CoreAllocator(undefined, topology);
+      assert.equal(allocator.totalCores, 16);
+
+      await reconcileDockerReservations(allocator, {
+        runDocker: fakeDocker([{ name: "rc-runner-orphan", cpuset: "0,8" }]),
+      });
+      assert.equal(allocator.freeCores, 14);
+
+      // Next 2-vCPU job packs into node0's next whole physical core, keeping node1 whole.
+      assert.equal(allocator.reserve("attempt:small", 2)?.spec, "1,9");
+      assert.equal(allocator.reserve("attempt:large", 8)?.spec, "4-7,12-15");
+      heldCores(allocator);
+    } finally {
+      rmSync(sysfsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves disjointness and leaks zero cores under interleaved topology-aware work", async () => {
+    const allocator = new CoreAllocator(16, EPYC_16_TOPOLOGY);
+    let seed = 19;
+    const nextDelay = () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % 4;
+    };
+    const widths = [1, 3, 2, 4, 8, 3, 2, 1, 4, 6, 2, 4];
+    const refused: number[] = [];
+
+    await Promise.all(
+      widths.map(async (vcpus, index) => {
+        for (let round = 0; round < 6; round += 1) {
+          await new Promise((resolve) => setTimeout(resolve, nextDelay()));
+          try {
+            await withCores(allocator, { key: `attempt:${index}`, vcpus }, async (reservation) => {
+              assert.ok(reservation);
+              assert.equal(reservation.cores.length, vcpus);
+              assert.equal(reservation.spec, formatCpuset(reservation.cores));
+              for (let idx = 1; idx < reservation.cores.length; idx += 1) {
+                assert.ok(reservation.cores[idx - 1] < reservation.cores[idx]);
+              }
+              heldCores(allocator);
+              await new Promise((resolve) => setTimeout(resolve, nextDelay()));
+              heldCores(allocator);
+            });
+          } catch (error) {
+            assert.ok(error instanceof CoreExhaustedError);
+            refused.push(vcpus);
+          }
+        }
+      }),
+    );
+
+    assert.equal(allocator.freeCores, 16);
+    assert.deepEqual(allocator.reservations(), []);
+    assert.ok(refused.length > 0);
+  });
+
+  it("validates topology size mismatch and supports default host construction", () => {
+    assert.throws(
+      () => new CoreAllocator(8, EPYC_16_TOPOLOGY),
+      /Topology defines 16 CPUs, which does not match totalCores=8/,
+    );
+    const defaultAllocator = new CoreAllocator();
+    assert.equal(defaultAllocator.totalCores, hostCores());
+    assert.equal(defaultAllocator.freeCores, hostCores());
   });
 });

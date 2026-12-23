@@ -2,6 +2,19 @@ import { availableParallelism } from "node:os";
 
 import { execa } from "execa";
 
+import {
+  flatCpuTopology,
+  hasStructuredTopology,
+  normalizeTopology,
+  parseCpuset,
+  readHostCpuTopology,
+  sortNumbers,
+  type CpuTopology,
+  type NumaNodeTopology,
+} from "./cpuTopology.ts";
+
+export { parseCpuset, type CpuTopology, type NumaNodeTopology };
+
 /**
  * Per-Attempt CPU affinity for the Docker executor.
  *
@@ -68,10 +81,7 @@ export type CoreReservation = {
 
 /** Renders sorted CPU ids the way Docker, cgroups and `taskset -c` write them. */
 export function formatCpuset(cores: Iterable<number>): string {
-  // False positive: the spread has already produced a fresh array, so sort() mutates
-  // nothing. toSorted() is ES2023 and this package's tsconfig targets ES2022.
-  // oxlint-disable-next-line unicorn/no-array-sort
-  const sorted = [...new Set(cores)].sort((left, right) => left - right);
+  const sorted = sortNumbers(cores);
   const parts: string[] = [];
   let index = 0;
   while (index < sorted.length) {
@@ -88,50 +98,54 @@ export function formatCpuset(cores: Iterable<number>): string {
 }
 
 /**
- * The CPU ids a cpuset covers, or undefined when the string is not one. Used
- * both to check the Agent's own output and to read what a surviving container
- * actually holds, which is why it refuses anything it does not fully
- * understand rather than guessing a width.
- */
-export function parseCpuset(spec: string): number[] | undefined {
-  const trimmed = spec.trim();
-  if (trimmed === "") return undefined;
-  const cores = new Set<number>();
-  for (const part of trimmed.split(",")) {
-    const range = /^(\d+)(?:-(\d+))?$/.exec(part);
-    if (range === null) return undefined;
-    const first = Number(range[1]);
-    const last = range[2] === undefined ? first : Number(range[2]);
-    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || last < first) {
-      return undefined;
-    }
-    for (let core = first; core <= last; core += 1) cores.add(core);
-  }
-  // False positive: the spread has already produced a fresh array, so sort() mutates
-  // nothing. toSorted() is ES2023 and this package's tsconfig targets ES2022.
-  // oxlint-disable-next-line unicorn/no-array-sort
-  return [...cores].sort((left, right) => left - right);
-}
-
-/**
  * Hands out disjoint CPU ranges to the work running on one Worker.
  *
  * Every mutation is synchronous, so two Attempts admitted in the same tick
  * cannot observe the same free core: there is no await between reading the
  * free set and claiming from it, which is what makes disjointness a property
  * of the type rather than of its callers' ordering.
+ *
+ * When constructed with a structured NUMA/SMT topology (or with default host
+ * cores on Linux where sysfs matches `hostCores()`), reservations pack onto a
+ * single NUMA node using tightest-fit selection and allocate complete physical
+ * core sibling groups first so concurrent CI jobs avoid cross-NUMA memory
+ * traffic and shared L1/L2 cache contention.
  */
 export class CoreAllocator {
   readonly totalCores: number;
+  readonly topology: CpuTopology;
   readonly #free: Set<number>;
   readonly #held = new Map<string, CoreReservation>();
+  readonly #useTopology: boolean;
 
-  constructor(totalCores: number = hostCores()) {
-    if (!Number.isSafeInteger(totalCores) || totalCores < 1) {
-      throw new Error(`A Worker must have at least one core, not ${totalCores}`);
+  constructor(totalCores?: number, topology?: CpuTopology) {
+    let resolved: CpuTopology;
+    if (topology !== undefined) {
+      resolved = normalizeTopology(topology);
+      if (totalCores !== undefined) {
+        if (!Number.isSafeInteger(totalCores) || totalCores < 1) {
+          throw new Error(`A Worker must have at least one core, not ${totalCores}`);
+        }
+        if (resolved.cpus.length !== totalCores) {
+          throw new Error(
+            `Topology defines ${resolved.cpus.length} CPUs, which does not match totalCores=${totalCores}`,
+          );
+        }
+      }
+    } else if (totalCores !== undefined) {
+      if (!Number.isSafeInteger(totalCores) || totalCores < 1) {
+        throw new Error(`A Worker must have at least one core, not ${totalCores}`);
+      }
+      resolved = flatCpuTopology(totalCores);
+    } else {
+      const detected = hostCores();
+      const probed = readHostCpuTopology({ fallbackCores: detected });
+      resolved = probed.cpus.length === detected ? probed : flatCpuTopology(detected);
     }
-    this.totalCores = totalCores;
-    this.#free = new Set(Array.from({ length: totalCores }, (_, core) => core));
+    this.totalCores = resolved.cpus.length;
+    this.topology = resolved;
+    this.#useTopology = hasStructuredTopology(resolved);
+    this.#free = new Set(resolved.cpus);
   }
 
   get freeCores() {
@@ -147,20 +161,103 @@ export class CoreAllocator {
   }
 
   /**
-   * Claims the `vcpus` lowest free cores, or undefined when this Worker cannot
-   * cover them. Lowest-first keeps a range contiguous on an unfragmented
-   * Worker and never fails for fragmentation when the cores exist at all.
+   * Claims `vcpus` free cores, or undefined when this Worker cannot cover
+   * them. On flat topologies, claims the lowest free cores first. On
+   * structured topologies, prefers a single tightest-fit NUMA node and whole
+   * physical core sibling groups, falling back cleanly across nodes when no
+   * single node has enough free cores.
    */
   reserve(key: string, vcpus: number, containerName?: string): CoreReservation | undefined {
     if (!Number.isSafeInteger(vcpus) || vcpus < 1) {
       throw new Error(`${key} asked for ${vcpus} vCPUs, which is not a core count`);
     }
     if (vcpus > this.#free.size) return undefined;
-    // False positive: the spread has already produced a fresh array, so sort() mutates
-    // nothing. toSorted() is ES2023 and this package's tsconfig targets ES2022.
-    // oxlint-disable-next-line unicorn/no-array-sort
-    const cores = [...this.#free].sort((left, right) => left - right).slice(0, vcpus);
+    const cores = this.#useTopology
+      ? this.#selectTopologyCores(vcpus)
+      : sortNumbers(this.#free).slice(0, vcpus);
     return this.#record(key, cores, containerName, false);
+  }
+
+  #selectTopologyCores(vcpus: number): number[] {
+    const nodeStats = this.topology.nodes.map((node) => {
+      let freeCount = 0;
+      for (const cpu of node.cpus) {
+        if (this.#free.has(cpu)) freeCount += 1;
+      }
+      return { node, freeCount };
+    });
+
+    const qualifying = nodeStats.filter((entry) => entry.freeCount >= vcpus);
+    if (qualifying.length > 0) {
+      qualifying.sort(
+        (left, right) => left.freeCount - right.freeCount || left.node.id - right.node.id,
+      );
+      return sortNumbers(this.#pickFromNode(qualifying[0].node, vcpus));
+    }
+
+    const available = nodeStats.filter((entry) => entry.freeCount > 0);
+    available.sort(
+      (left, right) => right.freeCount - left.freeCount || left.node.id - right.node.id,
+    );
+    const chosen: number[] = [];
+    let remaining = vcpus;
+    for (const entry of available) {
+      if (remaining === 0) break;
+      const take = Math.min(remaining, entry.freeCount);
+      chosen.push(...this.#pickFromNode(entry.node, take));
+      remaining -= take;
+    }
+    return sortNumbers(chosen);
+  }
+
+  #pickFromNode(node: NumaNodeTopology, needed: number): number[] {
+    const whole: (readonly number[])[] = [];
+    const partial: number[][] = [];
+    for (const group of node.siblingGroups) {
+      const freeInGroup: number[] = [];
+      for (const cpu of group) {
+        if (this.#free.has(cpu)) freeInGroup.push(cpu);
+      }
+      if (freeInGroup.length === 0) continue;
+      if (freeInGroup.length === group.length) whole.push(group);
+      else partial.push(freeInGroup);
+    }
+
+    const chosen: number[] = [];
+    let remaining = needed;
+
+    // 1. Prefer complete physical core sibling groups whose threads are all free.
+    const unusedWhole: (readonly number[])[] = [];
+    for (const group of whole) {
+      if (group.length <= remaining) {
+        chosen.push(...group);
+        remaining -= group.length;
+      } else {
+        unusedWhole.push(group);
+      }
+    }
+
+    // 2. Use already-split sibling groups before breaking a fresh physical core.
+    if (remaining > 0) {
+      for (const group of partial) {
+        if (remaining === 0) break;
+        const take = Math.min(remaining, group.length);
+        chosen.push(...group.slice(0, take));
+        remaining -= take;
+      }
+    }
+
+    // 3. Split a fresh physical core only when remaining threads need it.
+    if (remaining > 0) {
+      for (const group of unusedWhole) {
+        if (remaining === 0) break;
+        const take = Math.min(remaining, group.length);
+        chosen.push(...group.slice(0, take));
+        remaining -= take;
+      }
+    }
+
+    return chosen;
   }
 
   /**
