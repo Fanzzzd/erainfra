@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -23,7 +23,7 @@ use crate::api::{
     self, ApiError, PeerSpec, ReconcileExpose, ReconcileLink, ReconcileRelays, Request,
 };
 use crate::fleet::{Fleet, FleetHooks};
-use crate::proxy::{self, ActiveGuard, Counters, StatusGate};
+use crate::proxy::{self, ActiveGuard, Counters};
 use crate::state::{Desired, ExposeSpec, LinkSpec, RelaysSpec, Store};
 use crate::{ALPN_TCP, key};
 
@@ -1362,13 +1362,15 @@ async fn serve_authorized_stream(
             return;
         }
     };
-    let _ = tcp.set_nodelay(true);
+    if let Err(e) = tcp.set_nodelay(true) {
+        debug!(%service, target = %exposure.target, error = %e, "could not set TCP_NODELAY");
+    }
     if send.write_all(&[proxy::STATUS_OK]).await.is_err() {
         return;
     }
     let _active = ActiveGuard::new(exposure.counters.clone());
     let (tr, tw) = tcp.into_split();
-    if let Err(e) = proxy::splice(tr, tw, recv, send, &exposure.counters, idle).await {
+    if let Err(e) = proxy::splice(tr, tw, recv, send, &exposure.counters, idle, None).await {
         debug!(peer = %peer.fmt_short(), %service, error = %e, "stream ended");
     }
 }
@@ -1430,7 +1432,9 @@ async fn link_loop(ctx: LinkCtx) {
 }
 
 async fn forward(ctx: &LinkCtx, tcp: TcpStream) {
-    let _ = tcp.set_nodelay(true);
+    if let Err(e) = tcp.set_nodelay(true) {
+        debug!(link = %ctx.name, error = %e, "could not set TCP_NODELAY");
+    }
     let _active = ActiveGuard::new(ctx.counters.clone());
     let endpoint = ctx.endpoint.borrow().clone();
     let conn = match ctx.pool.get(&endpoint, &ctx.fleet, ctx.peer).await {
@@ -1461,9 +1465,8 @@ async fn forward(ctx: &LinkCtx, tcp: TcpStream) {
         return;
     }
     let (tr, tw) = tcp.into_split();
-    let gate = StatusGate::new(recv);
-    let answer = gate.answer();
-    let result = proxy::splice(tr, tw, gate, send, &ctx.counters, ctx.idle).await;
+    let answer = OnceLock::new();
+    let result = proxy::splice(tr, tw, recv, send, &ctx.counters, ctx.idle, Some(&answer)).await;
     match (answer.get().copied(), result) {
         (Some(proxy::STATUS_OK), Ok(())) => {}
         (Some(proxy::STATUS_OK), Err(e)) => {

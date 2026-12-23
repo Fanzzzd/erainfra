@@ -1097,3 +1097,82 @@ async fn reconcile_in_place_grant_revocation_fleet_add_and_duplicate_listen_vali
     c.stop().await;
     target_node.stop().await;
 }
+
+#[tokio::test]
+async fn small_frame_ping_pong_rpc_avoids_nagle_stalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Node::start(dir.path(), "a").await;
+    let mut b = Node::start(dir.path(), "b").await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let _ = s.set_nodelay(true);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    b.ok(json!({
+        "v": 1,
+        "op": "expose",
+        "name": "rpc",
+        "target": echo_addr.to_string(),
+        "allowed_peers": [a.id()]
+    }))
+    .await;
+    a.set_fleet(&[&b]).await;
+    b.set_fleet(&[&a]).await;
+    let listen = a.link("rpc", &b, "rpc").await;
+
+    let mut client = TcpStream::connect(listen).await.unwrap();
+    client.set_nodelay(true).unwrap();
+
+    let mut frame = [0u8; 64];
+    let mut reply = [0u8; 64];
+    // Warm up the QUIC connection and stream header/status exchange.
+    client.write_all(&frame).await.unwrap();
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, frame);
+
+    let rounds = 100usize;
+    let started = std::time::Instant::now();
+    for i in 0..rounds {
+        frame.fill((i as u8).wrapping_mul(31).wrapping_add(7));
+        client.write_all(&frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+            .await
+            .expect("small-frame RPC reply timed out")
+            .unwrap();
+        assert_eq!(reply, frame, "mismatch on round {i}");
+    }
+    let elapsed = started.elapsed();
+    // Without TCP_NODELAY on proxied sockets, 100 back-to-back 64-byte round trips stall on
+    // Nagle + Delayed ACK (~40ms each -> ~4s). With TCP_NODELAY they complete in well under 2s.
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "100 small-frame ping-pong round trips took {elapsed:?} (expected < 2s)"
+    );
+
+    drop(client);
+    let expected_bytes = ((rounds + 1) * frame.len()) as u64;
+    let st = a
+        .wait_status("rpc link counters", |s| {
+            s["links"][0]["bytes_received"] == expected_bytes
+        })
+        .await;
+    assert_eq!(st["links"][0]["bytes_sent"], expected_bytes);
+    a.stop().await;
+    b.stop().await;
+}
