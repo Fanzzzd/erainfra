@@ -83,7 +83,7 @@ HELPERS="$TMP_ROOT/helpers.sh"
   for fn in has_sysfs_token validate_hugepages_gib validate_cpu_governor \
     write_host_modules emit_sysctl_if_present raise_sysctl_if_present write_host_forwarding_sysctls \
     write_host_tuning_sysctls apply_optional_sysctls \
-    resolve_block_disks queue_floor configure_storage_queues write_host_tune_script; do
+    resolve_block_disks queue_floor_rule configure_storage_queues write_host_tune_script; do
     extract_fn "$fn"
     printf '\n'
   done
@@ -315,7 +315,7 @@ ln -s "$SYS_DEV/sdc" "$SYS_BLK/sdc"
 UDEV_NVME="$TMP_ROOT/60-nvme.rules"
 bash -c ". '$HELPERS'; configure_storage_queues '$UDEV_NVME' '/dev/nvme1n1p1' '/dev/nvme1n1p2' '$SYS_BLK'"
 udev_nvme_txt=$(cat "$UDEV_NVME")
-nvme_lines=$(grep -c '^ACTION==' "$UDEV_NVME")
+nvme_lines=$(grep -c 'ATTR{queue/scheduler}=' "$UDEV_NVME")
 assert_eq "$nvme_lines" '1' 'NVMe partitions on same disk deduplicate to 1 udev rule'
 assert_contains "$udev_nvme_txt" 'KERNEL=="nvme1n1"' 'NVMe rule targets parent disk nvme1n1'
 assert_contains "$udev_nvme_txt" 'ATTR{queue/scheduler}="none"' 'NVMe rule sets scheduler=none'
@@ -331,8 +331,21 @@ bash -c ". '$HELPERS'; configure_storage_queues '$UDEV_MIX' '/dev/sdb1' '/dev/sd
 udev_mix_txt=$(cat "$UDEV_MIX")
 assert_contains "$udev_mix_txt" 'KERNEL=="sdb", ATTR{queue/scheduler}="mq-deadline"' 'non-rotational SSD gets mq-deadline'
 assert_contains "$udev_mix_txt" 'KERNEL=="sdc", ATTR{queue/rq_affinity}="2"' 'rotational HDD skips forced SSD scheduler'
-assert_contains "$udev_mix_txt" 'ATTR{queue/read_ahead_kb}="4096", ATTR{queue/nr_requests}="2048"' \
-  'the udev rule keeps queue limits the host set higher'
+# udev matches with shell patterns, so a case statement checks the ones in the rule.
+below_floor() { # attribute, value
+  local pattern
+  pattern=$(sed -n "s/.*KERNEL==\"sdc\", ATTR{queue\/$1}==\"\([^\"]*\)\".*/\1/p" "$UDEV_MIX")
+  eval "case $2 in $pattern) echo raise ;; *) echo keep ;; esac"
+}
+wrong=''
+for attribute_floor in read_ahead_kb:256 nr_requests:1024; do
+  for value in $(seq 0 1100) 2048 4096 10240; do
+    expected=keep
+    [ "$value" -ge "${attribute_floor#*:}" ] || expected=raise
+    [ "$(below_floor "${attribute_floor%:*}" "$value")" = "$expected" ] || wrong="$wrong $attribute_floor=$value"
+  done
+done
+assert_eq "$wrong" '' 'the udev rule raises every queue limit below ours and no other'
 assert_eq "$(cat "$SYS_DEV/sdc/queue/read_ahead_kb") $(cat "$SYS_DEV/sdc/queue/nr_requests")" '4096 2048' \
   'queue limits the host set higher are not lowered'
 assert_eq "$(cat "$SYS_DEV/sdb/queue/scheduler")" 'mq-deadline' 'SSD immediate apply wrote mq-deadline'
@@ -479,7 +492,7 @@ case "$*" in
     echo active > "$UP_ROOT/runtime-state" ;;
   '--user show -p LoadState'*) [ "$BUS_FAILS" = 0 ] || exit 1; echo loaded ;;
   '--user show -p ActiveState'*) cat "$UP_ROOT/agent-state" ;;
-  '--user stop'*) echo inactive > "$UP_ROOT/agent-state" ;;
+  '--user stop'*) rm -f "$UP_ROOT/new.service"; echo inactive > "$UP_ROOT/agent-state" ;;
   '--user start'*) [ "$AGENT_START_FAILS" = 1 ] || echo active > "$UP_ROOT/agent-state" ;;
 esac
 STUB
@@ -526,7 +539,12 @@ STUB
 echo "nft-pinned $*" >> "$UP_LOG"
 [ "$NFT_REFUSES" = 0 ]
 STUB
-  printf '#!/usr/bin/env bash\n[ "$GUESTS" = 0 ] || echo 4242\n' > "$UP_BIN/pgrep"
+  cat > "$UP_BIN/pgrep" <<'STUB'
+#!/usr/bin/env bash
+[ "$PGREP_FAILS" = 0 ] || exit 3
+echo "$GUESTS"
+[ "$GUESTS" != 0 ]
+STUB
   chmod +x "$UP_BIN"/*
   : > "$UP/log"
 }
@@ -546,12 +564,14 @@ run_update() { # new runtime, then extra flags; reads the stubs' switches
   local binary=$1
   shift
   UP_STATUS=0
+  # The stub takes the caller's unit away during the drain.
+  echo 'unit 2.0.0' > "$UP/new.service"
   [ "${AGENT_ACTIVE:-0}" = 0 ] || echo active > "$UP/agent-state"
   rm -f "$UP/ended"
   {
     UP_LOG="$UP/log" UP_ROOT="$UP" SHOW_FAILS=${SHOW_FAILS:-0} STATE_FAILS=${STATE_FAILS:-0} STOP_FAILS_AFTER=${STOP_FAILS_AFTER:-never} \
       BUS_FAILS=${BUS_FAILS:-0} AGENT_START_FAILS=${AGENT_START_FAILS:-0} LOCKED=${LOCKED:-0} \
-      RESTORE_FAILS=${RESTORE_FAILS:-0} GUESTS=${GUESTS:-0} NFT_REFUSES=${NFT_REFUSES:-0} \
+      RESTORE_FAILS=${RESTORE_FAILS:-0} GUESTS=${GUESTS:-0} PGREP_FAILS=${PGREP_FAILS:-0} NFT_REFUSES=${NFT_REFUSES:-0} \
       PATH="$UP_BIN:/usr/bin:/bin" bash "$UP/provision.sh" --update --runtime-binary "$binary" \
       --runtime-unit "$UP/new.service" "$@" 2>&1 || UP_STATUS=$?
     : > "$UP/ended"
@@ -648,6 +668,8 @@ refuses_untouched 'an account whose Agent it cannot read' 'has no runner-center-
 echo inactive > "$UP/agent-state"
 GUESTS=1 run_update "$UP/new" --worker-user worker
 refuses_untouched 'guests its Agent did not drain' 'Firecracker VMs are running'
+PGREP_FAILS=1 run_update "$UP/new" --worker-user worker
+refuses_untouched 'a host whose guests it cannot list' 'could not list the running Firecracker VMs'
 SHOW_FAILS=1 AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
 refuses_untouched 'an environment systemd cannot report' 'could not read the environment'
 LOCKED=1 AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
@@ -682,9 +704,17 @@ fake_runtime "$UP/new" 2.0.0 BROKEN
 AGENT_ACTIVE=1 STOP_FAILS_AFTER=1 run_update "$UP/new" --worker-user worker
 assert_eq "$(installed_release)" "$NEW_RELEASE" '--update replaces no file under a runtime that will not stop'
 assert_eq "$(cat "$UP/agent-state")" 'inactive' '--update keeps the Agent stopped when the rollback cannot stop the runtime'
+run_update "$UP/new"
+assert_eq "$UP_STATUS" 1 'the next --update refuses to forget the Agent the last one stopped'
+assert_contains "$(cat "$UP/out")" 'pass --worker-user worker' 'the next --update names the account to pass'
 fake_runtime "$UP/broken" 3.0.0 BROKEN
-AGENT_ACTIVE=1 run_update "$UP/broken" --worker-user worker
+run_update "$UP/broken" --worker-user worker
 assert_eq "$(installed_release)" "$OLD_RELEASE" 'the next --update still rolls back to the last good release'
+assert_eq "$(cat "$UP/agent-state")" 'active' 'the next --update starts the Agent the last one left stopped'
+echo inactive > "$UP/agent-state"
+fake_runtime "$UP/new" 2.0.0
+run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS $(cat "$UP/agent-state")" '0 inactive' '--update leaves an Agent the operator stopped alone'
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

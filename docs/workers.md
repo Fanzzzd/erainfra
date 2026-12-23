@@ -255,7 +255,8 @@ and keeps every setting the host already has, drop-ins included. In order, it:
    restarts the runtime.
 4. Runs `preflight`. If the runtime is not ready, it puts the previous files back.
 5. Starts the Agent again, after a rollback too, and fails if the Agent does not come up. Only when
-   the previous files cannot be put back do the runtime and the Agent stay stopped.
+   the previous files cannot be put back do the runtime and the Agent stay stopped. The next
+   `--update` for the account starts the Agent again.
 
 From step 2 on, everything it prints also goes to `/run/runner-center-update.log`. A lost terminal
 does not lose the report.

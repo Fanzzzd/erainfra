@@ -119,6 +119,9 @@ RC_PREVIOUS_DIR="$RC_LIB_DIR/previous"
 # Present while an update is between its backup and its last readiness check. An
 # update that finds it was cut short, so the backup, not the install, is good.
 UPDATE_MARKER="$RC_PREVIOUS_DIR/update-in-progress"
+# Names the account whose Agent an update stopped and has not started again, so the
+# next update still owes it a start.
+STOPPED_AGENT_MARKER="$RC_PREVIOUS_DIR/stopped-agent"
 HOST_LOCK='/run/runner-center-provision.lock'
 UPDATE_LOG='/run/runner-center-update.log'
 OUTPUT_DETACHED=0
@@ -160,7 +163,9 @@ cleanup() {
   fi
   if [ "$AGENT_STOPPED" -eq 1 ]; then
     AGENT_STOPPED=0
-    if ! start_worker_agent; then
+    if start_worker_agent; then
+      rm -f "$STOPPED_AGENT_MARKER"
+    else
       tell 'error: %s of %s did not start; this Worker takes no jobs until it does\n' "$AGENT_UNIT" "$WORKER_USER" >&2
       status=1
     fi
@@ -474,17 +479,24 @@ resolve_block_disks() {
   fi
 }
 
-# Prints the larger of a queue attribute's own value and ours: a host tuned higher keeps its value.
-queue_floor() { # attribute file, our value
-  local current
-  current=$(tr -d '[:space:]' < "$1" 2>/dev/null) || current=''
-  case "$current" in ''|*[!0-9]*) current=0 ;; esac
-  if [ "$current" -gt "$2" ]; then printf '%s' "$current"; else printf '%s' "$2"; fi
+# Raises a queue attribute to our value now, and prints a udev rule that does so on
+# every later event. Both leave a higher value alone. Prints nothing when the device
+# refuses the value. The pattern matches each number below ours: udev has no "less than".
+queue_floor_rule() { # disk, queue directory, attribute, our value, pattern
+  local file="$2/$3" current
+  [ -w "$file" ] || return 0
+  current=$(tr -d '[:space:]' < "$file" 2>/dev/null) || return 0
+  case "$current" in ''|*[!0-9]*) return 0 ;; esac
+  if [ "$current" -lt "$4" ]; then
+    printf '%s\n' "$4" 2>/dev/null > "$file" || return 0
+  fi
+  printf 'ACTION=="add|change", KERNEL=="%s", ATTR{queue/%s}=="%s", ATTR{queue/%s}="%s"\n' \
+    "$1" "$3" "$5" "$3" "$4"
 }
 
 configure_storage_queues() {
   local rules_path=$1 data_dev=$2 meta_dev=$3 sys_block=${4:-/sys/class/block}
-  local dev real_dev dev_name disk queue_dir sched rule rotational value
+  local dev real_dev dev_name disk queue_dir sched rule rotational
   local disks=''
   for dev in "$data_dev" "$meta_dev"; do
     [ -n "$dev" ] || continue
@@ -528,20 +540,11 @@ configure_storage_queues() {
         printf '0\n' > "$queue_dir/add_random" 2>/dev/null || true
         rule="$rule, ATTR{queue/add_random}=\"0\""
       fi
-      if [ -w "$queue_dir/read_ahead_kb" ]; then
-        value=$(queue_floor "$queue_dir/read_ahead_kb" 256)
-        printf '%s\n' "$value" > "$queue_dir/read_ahead_kb" 2>/dev/null || true
-        rule="$rule, ATTR{queue/read_ahead_kb}=\"$value\""
-      fi
-      if [ -w "$queue_dir/nr_requests" ]; then
-        value=$(queue_floor "$queue_dir/nr_requests" 1024)
-        if printf '%s\n' "$value" > "$queue_dir/nr_requests" 2>/dev/null; then
-          rule="$rule, ATTR{queue/nr_requests}=\"$value\""
-        fi
-      fi
       if [ -n "$rule" ]; then
         printf 'ACTION=="add|change", KERNEL=="%s"%s\n' "$disk" "$rule"
       fi
+      queue_floor_rule "$disk" "$queue_dir" read_ahead_kb 256 '?|??|1??|2[0-4]?|25[0-5]'
+      queue_floor_rule "$disk" "$queue_dir" nr_requests 1024 '?|??|???|10[01]?|102[0-3]'
     done <<< "$disks"
   } > "$rules_path"
   chmod 0644 "$rules_path"
@@ -622,8 +625,10 @@ download_verified() {
 # ends every guest anyway. So it refuses while any Firecracker VM runs, before
 # it changes anything, and says how to drain the Worker first.
 refuse_reload_under_running_guests() {
-  # pgrep exits 1 when nothing matches, which pipefail would turn into an exit.
-  running=$({ pgrep -x firecracker 2>/dev/null || true; } | wc -l | tr -d ' ')
+  # pgrep exits 1 when nothing matches. Any other failure is not an answer.
+  local running status=0
+  running=$(pgrep -c -x firecracker) || status=$?
+  [ "$status" -le 1 ] || fail 'could not list the running Firecracker VMs with pgrep'
   [ "$running" -gt 0 ] || return 0
   if [ "$FORCE_NETWORK_RELOAD" -eq 1 ]; then
     note "--force-network-reload: provisioning with $running Firecracker VMs running."
@@ -678,7 +683,12 @@ runtime_is_stopped() {
 # fails. An empty process list alone proves nothing: an Agent still claiming can
 # start an Attempt a second later.
 drain_worker() {
-  local state
+  local state owed=''
+  if [ -e "$STOPPED_AGENT_MARKER" ]; then
+    owed=$(cat "$STOPPED_AGENT_MARKER")
+    [ "$owed" = "$WORKER_USER" ] ||
+      fail "an earlier update stopped the $AGENT_UNIT of $owed and did not start it again; pass --worker-user $owed"
+  fi
   if [ -z "$WORKER_USER" ]; then
     runtime_is_stopped ||
       fail "$RUNTIME_UNIT is not confirmed stopped and no --worker-user names the Agent to drain.
@@ -691,9 +701,16 @@ Pass --worker-user, or stop the Agent and then $RUNTIME_UNIT first."
   state=$(worker_agent_state) || fail "could not read the state of $AGENT_UNIT for $WORKER_USER"
   case "$state" in
     inactive|failed)
-      refuse_reload_under_running_guests ;;
+      refuse_reload_under_running_guests
+      if [ -n "$owed" ]; then
+        note "an earlier update stopped $AGENT_UNIT for $WORKER_USER; this one starts it again"
+        AGENT_STOPPED=1
+      fi
+      ;;
     *)
       note "stopping $AGENT_UNIT for $WORKER_USER; this waits for running jobs"
+      install -d -m 0755 "$RC_PREVIOUS_DIR"
+      printf '%s\n' "$WORKER_USER" > "$STOPPED_AGENT_MARKER"
       AGENT_STOPPED=1
       worker_agent stop || fail "could not stop $AGENT_UNIT for $WORKER_USER"
       state=$(worker_agent_state) || fail "could not read the state of $AGENT_UNIT for $WORKER_USER"
@@ -741,7 +758,9 @@ load_runtime_environment() {
 # terminal, a stalled pipe or a lost connection then holds up only the relay, not
 # a Worker whose Agent is stopped. The relay must not keep the host lock.
 detach_output() {
-  : > "$UPDATE_LOG"
+  # A new file, so a relay left over from an earlier run keeps reading the old one.
+  rm -f "$UPDATE_LOG"
+  (umask 077 && : > "$UPDATE_LOG")
   tail -n +1 -f -s 0.2 --pid=$$ "$UPDATE_LOG" 9>&- &
   OUTPUT_DETACHED=1
   exec >> "$UPDATE_LOG" 2>&1
@@ -805,6 +824,8 @@ update_runtime() {
   TMP_DIR=$(mktemp -d /tmp/rc-provision.XXXXXX)
   load_runtime_environment
   [ -f "$CNI_CONFLIST" ] || fail "$CNI_CONFLIST is missing; --update needs a host this script provisioned"
+  # Nothing the caller supplied is read after the drain, which can last hours.
+  cp "$unit_source" "$TMP_DIR/unit"
   # Staged beside the installed binary, so the swap is a rename and /tmp may be noexec.
   new="$RC_LIB_DIR/runner-center-runtime.new"
   STAGED_RUNTIME=$new
@@ -840,7 +861,7 @@ update_runtime() {
   systemctl stop "$RUNTIME_UNIT"
   runtime_is_stopped || fail "$RUNTIME_UNIT is not confirmed stopped"
   mv -f "$new" "$RC_LIB_DIR/runner-center-runtime"
-  install -o root -g root -m 0644 "$unit_source" "/etc/systemd/system/$RUNTIME_UNIT"
+  install -o root -g root -m 0644 "$TMP_DIR/unit" "/etc/systemd/system/$RUNTIME_UNIT"
   install -o root -g root -m 0644 "$TMP_DIR/conflist" "$CNI_CONFLIST"
   install -o root -g root -m 0644 "$TMP_DIR/nftables" "$RC_ETC_DIR/nftables.rc.conf"
   systemctl daemon-reload
