@@ -112,18 +112,50 @@ that returned it, so the hint for the next page names that time.`,
 			return err
 		}
 
-		var all []json.RawMessage
+		if in.format == formatJSON {
+			var all []json.RawMessage
+			var next *string
+			for pages := 0; ; pages++ {
+				body, err := c.do(ctx, http.MethodGet, "/attempts", query)
+				if err != nil {
+					return err
+				}
+				var page attemptPage
+				if err := decode(body, &page); err != nil {
+					return err
+				}
+				all = append(all, page.Attempts...)
+				next = page.NextCursor
+				if !in.bools["all"] || next == nil {
+					break
+				}
+				if pages+1 >= maxPages {
+					return fmt.Errorf("stopped after %d pages; narrow the list with --since", maxPages)
+				}
+				query.Set("cursor", *next)
+			}
+			if all == nil {
+				all = []json.RawMessage{}
+			}
+			return writeJSON(a.Stdout, attemptPage{Attempts: all, NextCursor: next})
+		}
+
+		// Table mode decodes each page directly into attemptRow in a single pass.
+		var rows []attemptRow
 		var next *string
 		for pages := 0; ; pages++ {
 			body, err := c.do(ctx, http.MethodGet, "/attempts", query)
 			if err != nil {
 				return err
 			}
-			var page attemptPage
+			var page struct {
+				Attempts   []attemptRow `json:"attempts"`
+				NextCursor *string      `json:"nextCursor"`
+			}
 			if err := decode(body, &page); err != nil {
 				return err
 			}
-			all = append(all, page.Attempts...)
+			rows = append(rows, page.Attempts...)
 			next = page.NextCursor
 			if !in.bools["all"] || next == nil {
 				break
@@ -133,28 +165,14 @@ that returned it, so the hint for the next page names that time.`,
 			}
 			query.Set("cursor", *next)
 		}
-
-		if in.format == formatJSON {
-			if all == nil {
-				all = []json.RawMessage{}
-			}
-			return writeJSON(a.Stdout, attemptPage{Attempts: all, NextCursor: next})
-		}
-		rows := make([]attemptRow, 0, len(all))
-		for _, raw := range all {
-			var r attemptRow
-			if err := decode(raw, &r); err != nil {
-				return err
-			}
-			rows = append(rows, r)
-		}
 		if len(rows) == 0 {
 			_, _ = fmt.Fprintln(a.Stderr, "No Attempts match.")
 		} else {
 			now := a.Now()
 			tw := newTable(a.Stdout)
 			row(tw, "ID", "STATE", "RESULT", "PROFILE", "REPO", "JOB", "WORKER", "WAIT", "DURATION", "CREATED")
-			for _, r := range rows {
+			for i := range rows {
+				r := &rows[i]
 				row(tw, r.ID, r.State, orDash(r.Result), r.Profile, orDash(r.Repo), orDash(r.Job),
 					orDash(r.Worker), millis(r.QueueWaitMs), millis(r.DurationMs), ago(r.CreatedAt, now))
 			}

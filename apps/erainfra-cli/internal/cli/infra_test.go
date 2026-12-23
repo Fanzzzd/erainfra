@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // capture records the method, path, query and JSON body of every request a route receives.
@@ -465,5 +468,153 @@ func TestDeployPacksAGitRepositoryWithGitArchive(t *testing.T) {
 	}
 	if got := gitCalls[len(gitCalls)-1]; strings.Join(got, " ") != "archive --format=tar.gz HEAD" {
 		t.Errorf("git = %v", got)
+	}
+}
+
+func TestDeployAndLogsUseAdaptivePolling(t *testing.T) {
+	h := newHarness(t).loggedIn()
+	var deploySleeps []time.Duration
+	h.sleep = func(_ context.Context, d time.Duration) error {
+		deploySleeps = append(deploySleeps, d)
+		return nil
+	}
+	var start, status capture
+	h.api.routes["POST /api/v1/deployments"] = start.route(202, `{"deployment":{"id":"dep1","app":"my-site","stage":"queued","detail":"queued"}}`)
+	h.api.routes["GET /api/v1/deployments/dep1"] = status.sequence([]int{200}, []string{
+		`{"deployment":{"id":"dep1","app":"my-site","stage":"building","detail":"building web"}}`,
+		`{"deployment":{"id":"dep1","app":"my-site","stage":"building","detail":"building web"}}`,
+		`{"deployment":{"id":"dep1","app":"my-site","stage":"deploying","detail":"starting web"}}`,
+		`{"deployment":{"id":"dep1","app":"my-site","stage":"done","detail":"deployed"}}`,
+	})
+	h.expect(ExitOK, "deploy", "--repo", "acme/my-site")
+	wantDeploy := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, 250 * time.Millisecond}
+	if len(deploySleeps) != len(wantDeploy) {
+		t.Fatalf("deploy sleeps = %v, want %v", deploySleeps, wantDeploy)
+	}
+	for i := range wantDeploy {
+		if deploySleeps[i] != wantDeploy[i] {
+			t.Errorf("deploy sleep[%d] = %v, want %v", i, deploySleeps[i], wantDeploy[i])
+		}
+	}
+
+	var logSleeps []time.Duration
+	h.sleep = func(_ context.Context, d time.Duration) error {
+		logSleeps = append(logSleeps, d)
+		return nil
+	}
+	var ask, read capture
+	h.api.routes["POST /api/v1/logs"] = ask.route(202, `{"logs":{"id":"lt1","state":"pending","node":"node-a"}}`)
+	h.api.routes["GET /api/v1/logs/lt1"] = read.sequence([]int{202, 202, 202, 202, 200}, []string{
+		`{"logs":{"id":"lt1","state":"pending"}}`,
+		`{"logs":{"id":"lt1","state":"pending"}}`,
+		`{"logs":{"id":"lt1","state":"pending"}}`,
+		`{"logs":{"id":"lt1","state":"pending"}}`,
+		`{"logs":{"id":"lt1","state":"ready","text":"ok\n"}}`,
+	})
+	h.expect(ExitOK, "logs", "shop")
+	wantLogs := []time.Duration{150 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond, time.Second}
+	if len(logSleeps) != len(wantLogs) {
+		t.Fatalf("log sleeps = %v, want %v", logSleeps, wantLogs)
+	}
+	for i := range wantLogs {
+		if logSleeps[i] != wantLogs[i] {
+			t.Errorf("log sleep[%d] = %v, want %v", i, logSleeps[i], wantLogs[i])
+		}
+	}
+}
+
+func TestLimitedBufferEnforcesMaxSize(t *testing.T) {
+	lb := limitedBuffer{max: 1024}
+	if _, err := lb.Write(make([]byte, 1024)); err != nil {
+		t.Fatalf("write at limit failed: %v", err)
+	}
+	if _, err := lb.Write([]byte("x")); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("write past limit = %v, want size error", err)
+	}
+}
+
+func BenchmarkJobsListTable10k(b *testing.B) {
+	pages := make([][]byte, 100)
+	for p := range 100 {
+		var sb strings.Builder
+		sb.WriteString(`{"attempts":[`)
+		for i := range 100 {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb,
+				`{"id":"att_%02d_%02d","profile":"linux-4c","state":"completed","result":"succeeded","worker":"w-1","repo":"acme/app","job":"test","createdAt":"2026-11-05T11:55:00Z","queueWaitMs":1200,"durationMs":45000}`,
+				p, i)
+		}
+		if p < 99 {
+			fmt.Fprintf(&sb, `],"nextCursor":"c%d"}`, p+1)
+		} else {
+			sb.WriteString(`],"nextCursor":null}`)
+		}
+		pages[p] = []byte(sb.String())
+	}
+
+	api := newFakeAPI()
+	api.routes["GET /api/v1/attempts"] = func(w http.ResponseWriter, r *http.Request) {
+		idx := 0
+		if cur := r.URL.Query().Get("cursor"); strings.HasPrefix(cur, "c") {
+			_, _ = fmt.Sscanf(cur, "c%d", &idx)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pages[idx])
+	}
+
+	cfgDir := b.TempDir()
+	env := map[string]string{"XDG_CONFIG_HOME": cfgDir, "HOME": cfgDir}
+	path, err := configPath(func(k string) string { return env[k] })
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := writeConfig(path, Config{URL: deployment, Token: goodToken}); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		app := &App{
+			Version: "bench",
+			Stdin:   strings.NewReader(""),
+			Stdout:  io.Discard,
+			Stderr:  io.Discard,
+			Getenv:  func(k string) string { return env[k] },
+			HTTP:    &http.Client{Transport: handlerTransport{api}},
+			Now:     func() time.Time { return fixedNow },
+		}
+		if code := app.Run(context.Background(), []string{"jobs", "list", "--all"}); code != ExitOK {
+			b.Fatalf("exit code = %d", code)
+		}
+	}
+}
+
+func BenchmarkPackSource(b *testing.B) {
+	dir := b.TempDir()
+	content := bytes.Repeat([]byte("export const x = 'hello world';\n"), 200)
+	for i := range 200 {
+		p := filepath.Join(dir, fmt.Sprintf("pkg-%02d", i%10), fmt.Sprintf("file-%03d.ts", i))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(p, content, 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	app := &App{
+		Stderr:   io.Discard,
+		LookPath: func(string) (string, error) { return "", errors.New("no git") },
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		out, err := packSource(context.Background(), app, dir)
+		if err != nil || len(out) == 0 {
+			b.Fatalf("packSource = %d, %v", len(out), err)
+		}
 	}
 }
