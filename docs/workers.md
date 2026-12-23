@@ -205,8 +205,9 @@ that `--uninstall` removes:
   key is written only when its `/proc/sys` entry exists and is dropped if the kernel rejects it.
   When `tcp_bbr` loads and appears in `tcp_available_congestion_control`, it enables `bbr` (and
   `fq` when `sch_fq` is available) and persists the loaded module names in
-  `/etc/modules-load.d/runner-center.conf`. When conntrack is loaded with a limit below 262144, it
-  raises `net.netfilter.nf_conntrack_max` to 262144.
+  `/etc/modules-load.d/runner-center.conf`. When conntrack is loaded, it raises
+  `net.netfilter.nf_conntrack_max` to 262144. The buffers, backlogs and limits above are floors: a
+  host that already allows more keeps its own value.
 - **Huge pages and CPU governor (`runner-center-host-tune.service`)**: applies
   `--transparent-hugepages`, `--hugepages-gib` (`GIB * 512` pages in
   `/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages`, independent of `default_hugepagesz`)

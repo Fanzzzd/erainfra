@@ -81,7 +81,7 @@ HELPERS="$TMP_ROOT/helpers.sh"
   printf 'fail() { printf "error: %%s\\n" "$1" >&2; exit 1; }\n'
   printf 'note() { printf "    %%s\\n" "$1"; }\n'
   for fn in has_sysfs_token validate_hugepages_gib validate_cpu_governor \
-    write_host_modules emit_sysctl_if_present write_host_forwarding_sysctls \
+    write_host_modules emit_sysctl_if_present raise_sysctl_if_present write_host_forwarding_sysctls \
     write_host_tuning_sysctls apply_optional_sysctls \
     resolve_block_disks configure_storage_queues write_host_tune_script; do
     extract_fn "$fn"
@@ -260,7 +260,16 @@ modules_min_txt=$(cat "$MODULES_MIN")
 assert_contains "$sysctl_min_txt" 'vm.max_map_count = 262144' 'minimal tuning sysctl emits present optional key'
 assert_not_contains "$sysctl_min_txt" 'net.core.rmem_max' 'minimal tuning sysctl omits absent optional key'
 assert_not_contains "$sysctl_min_txt" 'tcp_congestion_control' 'minimal tuning sysctl omits bbr when unavailable'
-assert_not_contains "$sysctl_min_txt" 'nf_conntrack_max' 'minimal tuning sysctl does not lower higher nf_conntrack_max'
+assert_contains "$sysctl_min_txt" 'net.netfilter.nf_conntrack_max = 524288' 'a higher nf_conntrack_max is kept, and written so a reboot keeps it'
+
+# A host that already allows more keeps its own limits, triples included.
+PROC_HIGH="$TMP_ROOT/proc-high"
+mkdir -p "$PROC_HIGH/net/ipv4" "$PROC_HIGH/vm"
+printf '1048576\n' > "$PROC_HIGH/vm/max_map_count"
+printf '8192\t262144\t67108864\n' > "$PROC_HIGH/net/ipv4/tcp_rmem"
+bash -c ". '$HELPERS'; write_host_tuning_sysctls '$TMP_ROOT/sysctl-high.conf' 0 0 '$PROC_HIGH'"
+assert_contains "$(cat "$TMP_ROOT/sysctl-high.conf")" 'vm.max_map_count = 1048576' 'tuning never lowers a limit'
+assert_contains "$(cat "$TMP_ROOT/sysctl-high.conf")" 'net.ipv4.tcp_rmem = 8192 262144 67108864' 'tuning never lowers a buffer triple'
 assert_not_contains "$modules_min_txt" 'tcp_bbr' 'modules conf omits tcp_bbr when unavailable'
 
 # 7. Dedicated block storage queue tuning (NVMe partitions deduplicated + SATA SSD + HDD).
