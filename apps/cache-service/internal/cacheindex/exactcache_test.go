@@ -551,6 +551,78 @@ func TestExactCacheGenerationGuardsAgainstStaleRepopulationOnCommit(t *testing.T
 	}
 }
 
+func TestExactCacheDanglingOwnBranchBlobFallsBackToDefaultBranch(t *testing.T) {
+	idx, _, fake, advance := newCountingTestIndex(t)
+	ctx := context.Background()
+	pr := cachetoken.Claims{
+		Repository:    "acme/app",
+		RepositoryID:  1001,
+		Ref:           "refs/pull/42/merge",
+		DefaultBranch: "refs/heads/main",
+	}
+
+	fake.Overwrite("blobs/acme/app/main-exact", []byte("main-exact"))
+	fake.Overwrite("blobs/acme/app/pr-exact", []byte("pr-exact"))
+	fake.Overwrite("blobs/acme/app/pr-prefix", []byte("pr-prefix"))
+
+	if err := idx.Commit(ctx, Entry{
+		Key: "deps", Version: "v1", Repository: "acme/app", RepositoryID: 1001,
+		Ref: "refs/heads/main", Blob: "blobs/acme/app/main-exact", Size: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	advance(time.Second)
+	if err := idx.Commit(ctx, Entry{
+		Key: "deps", Version: "v1", Repository: "acme/app", RepositoryID: 1001,
+		Ref: "refs/pull/42/merge", Blob: "blobs/acme/app/pr-exact", Size: 8,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Commit(ctx, Entry{
+		Key: "deps-prefix", Version: "v1", Repository: "acme/app", RepositoryID: 1001,
+		Ref: "refs/pull/42/merge", Blob: "blobs/acme/app/pr-prefix", Size: 9,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm exact cache with the PR branch's own exact entry.
+	got, err := idx.LookupExact(ctx, pr, "deps", "v1")
+	if err != nil || got == nil || got.Blob != "blobs/acme/app/pr-exact" {
+		t.Fatalf("warm LookupExact = %+v, %v; want blobs/acme/app/pr-exact", got, err)
+	}
+
+	// Remove the PR exact blob in S3 while keeping the main exact blob and
+	// PR prefix blob healthy.
+	fake.Remove("blobs/acme/app/pr-exact")
+
+	// LookupExact must fall through to refs/heads/main's healthy exact match.
+	got, err = idx.LookupExact(ctx, pr, "deps", "v1")
+	if err != nil || got == nil || got.Blob != "blobs/acme/app/main-exact" {
+		t.Fatalf("LookupExact after dangling own-branch blob = %+v, %v; want blobs/acme/app/main-exact", got, err)
+	}
+
+	// Re-warm PR exact entry with another dangling blob to verify Lookup
+	// preserves exact-before-prefix precedence (main exact beats PR prefix).
+	fake.Overwrite("blobs/acme/app/pr-exact-2", []byte("pr-exact-2"))
+	advance(time.Second)
+	if err := idx.Commit(ctx, Entry{
+		Key: "deps", Version: "v1", Repository: "acme/app", RepositoryID: 1001,
+		Ref: "refs/pull/42/merge", Blob: "blobs/acme/app/pr-exact-2", Size: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = idx.Lookup(ctx, pr, []string{"deps"}, "v1")
+	if err != nil || got == nil || got.Blob != "blobs/acme/app/pr-exact-2" {
+		t.Fatalf("warm Lookup = %+v, %v; want blobs/acme/app/pr-exact-2", got, err)
+	}
+	fake.Remove("blobs/acme/app/pr-exact-2")
+
+	got, err = idx.Lookup(ctx, pr, []string{"deps"}, "v1")
+	if err != nil || got == nil || got.Blob != "blobs/acme/app/main-exact" {
+		t.Fatalf("Lookup after dangling own-branch blob = %+v, %v; want blobs/acme/app/main-exact (not pr-prefix)", got, err)
+	}
+}
+
 func BenchmarkLookupExactWarmHit(b *testing.B) {
 	fake := fakes3.New()
 	defer fake.Close()
