@@ -1600,6 +1600,23 @@ describe("--role worker-host", () => {
     expect(result.stderr).toContain("error: --pool-dir must be an absolute path");
   });
 
+  // --update names no storage, so the provisioner's own refusal of an unprovisioned host proves the
+  // flag arrived: a dropped flag would start a full provisioning run on a live Worker.
+  it("hands --update to the provisioner without a storage choice", () => {
+    const sandbox = createSandbox(CURRENT);
+    const published = publishRelease(sandbox, CURRENT, "worker-host update");
+    repin(sandbox, { ...CURRENT, sha256: published.sha256 });
+    grantWorkerHostRoot(sandbox);
+
+    const result = run(sandbox, ["--role", "worker-host", "--update"]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("--update needs a host this script provisioned");
+
+    const mixed = run(sandbox, ["--role", "worker-host", "--update", "--pool-gib", "64"]);
+    expect(mixed.status).toBe(1);
+    expect(mixed.stderr).toContain("--update keeps the storage this host was provisioned with");
+  });
+
   it("refuses an archive that does not match the pin, before any provisioning", () => {
     const sandbox = createSandbox(CURRENT);
     publishRelease(sandbox, CURRENT, "worker-host tamper");

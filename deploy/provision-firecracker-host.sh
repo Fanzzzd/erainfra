@@ -18,6 +18,11 @@
 #     --data-device /dev/nvme1n1 --meta-device /dev/nvme2n1 \
 #     --worker-user "$USER"
 #
+# Later releases replace the runtime alone and keep the host's configuration:
+#
+#   sudo ./provision-firecracker-host.sh --update \
+#     --runtime-binary ./runner-center-runtime --worker-user "$USER"
+#
 # Rollback:
 #
 #   sudo ./provision-firecracker-host.sh --uninstall
@@ -104,6 +109,11 @@ CPU_GOVERNOR=''
 RUNTIME_UNIT_FILE=''
 FORCE_NETWORK_RELOAD=0
 UNINSTALL=0
+UPDATE=0
+UPDATE_ARMED=0
+AGENT_STOPPED=0
+AGENT_UNIT='runner-center-agent.service'
+RC_PREVIOUS_DIR="$RC_LIB_DIR/previous"
 TMP_DIR=''
 
 fail() {
@@ -119,7 +129,18 @@ note() {
   printf '    %s\n' "$1"
 }
 
+# Every way out of an update passes here, a signal and set -e included: an armed
+# update is undone, and an Action Runner Agent this script stopped starts again.
 cleanup() {
+  if [ "$UPDATE_ARMED" -eq 1 ]; then
+    UPDATE_ARMED=0
+    restore_previous_runtime || true
+  fi
+  if [ "$AGENT_STOPPED" -eq 1 ]; then
+    AGENT_STOPPED=0
+    worker_agent start || printf 'error: start %s for %s by hand\n' "$AGENT_UNIT" "$WORKER_USER" >&2
+  fi
+  [ "$UPDATE" -eq 0 ] || rm -f "$RC_LIB_DIR/runner-center-runtime.new"
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
@@ -143,8 +164,15 @@ Usage:
                                 [--cpu-governor performance|schedutil|powersave]
                                 [--runtime-unit PATH]
                                 [--force-network-reload]
+  provision-firecracker-host.sh --update --runtime-binary PATH
+                                [--worker-user NAME] [--runtime-unit PATH]
   provision-firecracker-host.sh --uninstall
 
+  --update             Replace the runtime, its unit and its network policy on a
+                       provisioned host, and keep every other setting. With
+                       --worker-user it stops that account's Action Runner Agent
+                       first, which waits for running jobs, and starts it again
+                       at the end. A runtime that fails readiness is rolled back.
   --runtime-binary     runner-center-runtime for this host's architecture,
                        already verified against its published .sha256 sidecar.
   --data-device        Dedicated block device for thin-pool data.
@@ -196,6 +224,7 @@ while [ "$#" -gt 0 ]; do
     --runtime-unit) [ "$#" -ge 2 ] || fail "$1 requires a value"; RUNTIME_UNIT_FILE=$2; shift 2 ;;
     --force-network-reload) FORCE_NETWORK_RELOAD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
+    --update) UPDATE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; fail "unknown option: $1" ;;
   esac
@@ -563,6 +592,115 @@ Then rerun this script. --force-network-reload provisions anyway and ends every
 running job."
 }
 
+worker_agent() { # systemctl verb
+  runuser -u "$WORKER_USER" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$WORKER_USER")" \
+    systemctl --user "$1" "$AGENT_UNIT"
+}
+
+# The unit's drop-ins and runtime.env both configure the runtime. Load them the
+# way systemd does, runtime.env last, so what is rendered here is what runs.
+load_runtime_environment() {
+  local pair
+  while IFS= read -r pair; do
+    [ -z "$pair" ] || export "${pair?}"
+  done < <(systemctl show -p Environment --value "$RUNTIME_UNIT" | xargs -n 1 printf '%s\n')
+  set -a
+  # shellcheck disable=SC1090
+  . "$RC_RUNTIME_ENV"
+  set +a
+  dual_env_resolve RC_CNI_NAME
+  dual_env_resolve RC_NFT_BINARY
+  CNI_CONFLIST="$RC_CNI_CONFIG_DIR/10-${RC_CNI_NAME:-runner-center}.conflist"
+}
+
+runtime_is_ready() { # attempts
+  for _ in $(seq "$1"); do
+    sleep 2
+    if systemctl is-active --quiet "$RUNTIME_UNIT" &&
+       "$RC_LIB_DIR/runner-center-runtime" preflight > "$TMP_DIR/preflight" 2>&1; then
+      return 0
+    fi
+  done
+  cat "$TMP_DIR/preflight" >&2 2>/dev/null || true
+  return 1
+}
+
+restore_previous_runtime() {
+  step 'Rolling back to the previous runtime'
+  systemctl stop "$RUNTIME_UNIT" || true
+  install -o root -g root -m 0755 "$RC_PREVIOUS_DIR/runner-center-runtime" "$RC_LIB_DIR/runner-center-runtime"
+  install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/$RUNTIME_UNIT" "/etc/systemd/system/$RUNTIME_UNIT"
+  install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/conflist" "$CNI_CONFLIST"
+  install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/nftables.rc.conf" "$RC_ETC_DIR/nftables.rc.conf"
+  systemctl daemon-reload
+  systemctl restart "$RUNTIME_UNIT" || true
+  if runtime_is_ready 10; then
+    printf '\nThe previous runtime is back and ready.\n' >&2
+  else
+    printf '\nerror: the previous runtime is not ready either; see journalctl -u %s\n' "$RUNTIME_UNIT" >&2
+    return 1
+  fi
+}
+
+update_runtime() {
+  local new unit_source nft_binary
+  step 'Checking the new runtime against this host'
+  for path in "$RC_LIB_DIR/runner-center-runtime" "$RC_RUNTIME_ENV" "$RC_ETC_DIR/nftables.rc.conf" \
+    "/etc/systemd/system/$RUNTIME_UNIT"; do
+    [ -f "$path" ] || fail "$path is missing; --update needs a host this script provisioned"
+  done
+  if [ -n "$WORKER_USER" ]; then
+    id "$WORKER_USER" >/dev/null 2>&1 || fail "user $WORKER_USER does not exist"
+  fi
+  unit_source=${RUNTIME_UNIT_FILE:-$(dirname "$0")/systemd/$RUNTIME_UNIT}
+  [ -f "$unit_source" ] || fail "could not find the runtime unit at $unit_source; pass --runtime-unit"
+  TMP_DIR=$(mktemp -d /tmp/rc-provision.XXXXXX)
+  load_runtime_environment
+  [ -f "$CNI_CONFLIST" ] || fail "$CNI_CONFLIST is missing; --update needs a host this script provisioned"
+  # Staged beside the installed binary, so the swap is a rename and /tmp may be noexec.
+  new="$RC_LIB_DIR/runner-center-runtime.new"
+  install -o root -g root -m 0755 "$RUNTIME_BINARY" "$new"
+  note "installed: $("$RC_LIB_DIR/runner-center-runtime" version)"
+  note "new:       $("$new" version)"
+  "$new" render-cni > "$TMP_DIR/conflist" || fail 'the new runtime could not render the CNI configuration'
+  "$new" render-nftables > "$TMP_DIR/nftables" || fail 'the new runtime could not render the nftables ruleset'
+  nft_binary=${RC_NFT_BINARY:-nft}
+  "$nft_binary" -c -f "$TMP_DIR/nftables" ||
+    fail "this host's kernel or $nft_binary cannot load the new network policy; nothing changed"
+
+  step 'Draining the Worker'
+  if [ -n "$WORKER_USER" ] && worker_agent is-active >/dev/null 2>&1; then
+    note "stopping $AGENT_UNIT for $WORKER_USER; this waits for running jobs"
+    AGENT_STOPPED=1
+    worker_agent stop || fail "could not stop $AGENT_UNIT for $WORKER_USER"
+    # The drained Agent has no jobs left. Any VM still up is an idle warm one.
+  else
+    refuse_reload_under_running_guests
+  fi
+
+  step 'Replacing the runtime'
+  install -d -m 0755 "$RC_PREVIOUS_DIR"
+  cp -p "$RC_LIB_DIR/runner-center-runtime" "$RC_PREVIOUS_DIR/runner-center-runtime"
+  cp -p "/etc/systemd/system/$RUNTIME_UNIT" "$RC_PREVIOUS_DIR/$RUNTIME_UNIT"
+  cp -p "$CNI_CONFLIST" "$RC_PREVIOUS_DIR/conflist"
+  cp -p "$RC_ETC_DIR/nftables.rc.conf" "$RC_PREVIOUS_DIR/nftables.rc.conf"
+  UPDATE_ARMED=1
+  systemctl stop "$RUNTIME_UNIT"
+  mv -f "$new" "$RC_LIB_DIR/runner-center-runtime"
+  install -o root -g root -m 0644 "$unit_source" "/etc/systemd/system/$RUNTIME_UNIT"
+  install -o root -g root -m 0644 "$TMP_DIR/conflist" "$CNI_CONFLIST"
+  install -o root -g root -m 0644 "$TMP_DIR/nftables" "$RC_ETC_DIR/nftables.rc.conf"
+  systemctl daemon-reload
+  # The unit's ExecStartPre loads the policy just written.
+  systemctl start "$RUNTIME_UNIT"
+
+  step 'Verifying readiness'
+  runtime_is_ready 10 || fail 'the new runtime is not ready; its report is above'
+  UPDATE_ARMED=0
+  note "kept the previous runtime in $RC_PREVIOUS_DIR"
+  printf '\n✅ %s is running and ready.\n' "$("$RC_LIB_DIR/runner-center-runtime" version)"
+}
+
 uninstall() {
   step 'Stopping and removing EraInfra services'
   for unit in "$RUNTIME_UNIT" "$CONTAINERD_UNIT" "$THINPOOL_UNIT" "$HOST_TUNE_UNIT"; do
@@ -633,6 +771,12 @@ fi
 
 [ -n "$RUNTIME_BINARY" ] || { usage >&2; fail '--runtime-binary is required'; }
 [ -x "$RUNTIME_BINARY" ] || fail "$RUNTIME_BINARY is not an executable file"
+if [ "$UPDATE" -eq 1 ]; then
+  [ -z "$DATA_DEVICE$META_DEVICE$FILE_POOL_GIB$POOL_DIR$NETWORK_SUBNET$EGRESS_MODE$EGRESS_ALLOW$NAMESERVERS$MIN_POOL_FREE_MIB$HUGEPAGES_GIB$CPU_GOVERNOR" ] ||
+    fail '--update keeps the settings this host was provisioned with; rerun without --update to change them'
+  update_runtime
+  exit 0
+fi
 validate_hugepages_gib "$HUGEPAGES_GIB"
 validate_cpu_governor "$CPU_GOVERNOR"
 # df needs a path that exists. The pool directory is created later, so measure
@@ -759,17 +903,23 @@ case "$CNI_ARCH" in
   amd64) expected=$CNI_SHA256_amd64 ;;
   *) expected=$CNI_SHA256_arm64 ;;
 esac
-archive="$TMP_DIR/cni.tgz"
-download_verified \
-  "https://github.com/containernetworking/plugins/releases/download/$CNI_VERSION/cni-plugins-linux-$CNI_ARCH-$CNI_VERSION.tgz" \
-  "$archive" "$expected"
-mkdir -p "$TMP_DIR/cni"
-tar -xzf "$archive" -C "$TMP_DIR/cni"
-for plugin in ptp firewall host-local; do
-  [ -f "$TMP_DIR/cni/$plugin" ] || fail "the CNI archive does not contain $plugin"
-  install -o root -g root -m 0755 "$TMP_DIR/cni/$plugin" "$RC_CNI_BIN_DIR/$plugin"
-done
-note "installed ptp, firewall and host-local"
+if "$RC_CNI_BIN_DIR/ptp" --version 2>&1 | grep -Fq "$CNI_VERSION" &&
+   "$RC_CNI_BIN_DIR/firewall" --version 2>&1 | grep -Fq "$CNI_VERSION" &&
+   "$RC_CNI_BIN_DIR/host-local" --version 2>&1 | grep -Fq "$CNI_VERSION"; then
+  note 'already at the pinned version'
+else
+  archive="$TMP_DIR/cni.tgz"
+  download_verified \
+    "https://github.com/containernetworking/plugins/releases/download/$CNI_VERSION/cni-plugins-linux-$CNI_ARCH-$CNI_VERSION.tgz" \
+    "$archive" "$expected"
+  mkdir -p "$TMP_DIR/cni"
+  tar -xzf "$archive" -C "$TMP_DIR/cni"
+  for plugin in ptp firewall host-local; do
+    [ -f "$TMP_DIR/cni/$plugin" ] || fail "the CNI archive does not contain $plugin"
+    install -o root -g root -m 0755 "$TMP_DIR/cni/$plugin" "$RC_CNI_BIN_DIR/$plugin"
+  done
+  note "installed ptp, firewall and host-local"
+fi
 
 step 'Installing tc-redirect-tap'
 if [ -x "$RC_CNI_BIN_DIR/tc-redirect-tap" ]; then

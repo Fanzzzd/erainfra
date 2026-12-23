@@ -387,5 +387,131 @@ assert_contains "$uninstall_fn" '$HOST_TUNE_SCRIPT' 'uninstall removes host-tune
 pool_table_line=$(grep -E "printf '0 %s thin-pool" "$PROVISIONER")
 assert_not_contains "$pool_table_line" 'skip_block_zeroing' 'ADR 0002: pool_table never sets skip_block_zeroing'
 
+# 10. --update, run end to end against a sandboxed host.
+#
+# The script's absolute paths move under a sandbox and every host tool is a stub that logs its
+# call. A fake runtime reports its version, renders a policy naming it, and fails preflight when
+# BROKEN is in its body, so the test reads which release ended up installed.
+UP="$TMP_ROOT/update"
+UP_LIB="$UP/usr/local/lib/runner-center"
+UP_UNIT="$UP/etc/systemd/system/runner-center-runtime.service"
+UP_CNI="$UP/etc/runner-center/cni/net.d/10-runner-center.conflist"
+UP_POLICY="$UP/etc/runner-center/nftables.rc.conf"
+UP_BIN="$UP/bin"
+
+fake_runtime() { # path version [BROKEN]
+  cat > "$1" <<RUNTIME
+#!/usr/bin/env bash
+# ${3:-healthy}
+case "\$1" in
+  version) echo "runner-center-runtime $2" ;;
+  render-cni) echo "cni $2 cache=\${RC_CACHE_SERVICE_URL-} egress=\${RC_EGRESS_ALLOW-}" ;;
+  render-nftables) echo "policy $2" ;;
+  preflight) ! grep -q '^# BROKEN' "\$0" ;;
+esac
+RUNTIME
+  chmod +x "$1"
+}
+
+reset_update_host() {
+  rm -rf "$UP"
+  mkdir -p "$UP_LIB" "$(dirname "$UP_UNIT")" "$(dirname "$UP_CNI")" "$UP_BIN"
+  fake_runtime "$UP_LIB/runner-center-runtime" 1.0.0
+  echo 'unit 1.0.0' > "$UP_UNIT"
+  echo 'cni 1.0.0' > "$UP_CNI"
+  echo 'policy 1.0.0' > "$UP_POLICY"
+  echo 'RC_EGRESS_ALLOW=10.0.250.2/32' > "$UP/etc/runner-center/runtime.env"
+  echo 'unit 2.0.0' > "$UP/new.service"
+  sed -e "s#'/usr/local/lib/runner-center'#'$UP_LIB'#" \
+    -e "s#'/etc/runner-center'#'$UP/etc/runner-center'#" \
+    -e "s#/etc/systemd/system/#$UP/etc/systemd/system/#g" \
+    -e 's#^  *sleep [0-9]*$#:#' "$PROVISIONER" > "$UP/provision.sh"
+  cp "$STUB_BIN/uname" "$UP_BIN/uname"
+  printf '#!/usr/bin/env bash\n[ "${1:-}" = -u ] && [ "$#" -eq 1 ] && echo 0 || echo 1000\n' > "$UP_BIN/id"
+  # install -o root needs root; drop the ownership and keep the rest.
+  cat > "$UP_BIN/install" <<'STUB'
+#!/usr/bin/env bash
+args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac
+done
+exec /usr/bin/install "${args[@]}"
+STUB
+  cat > "$UP_BIN/systemctl" <<'STUB'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$UP_LOG"
+case "$*" in
+  'show -p Environment'*) echo 'RC_NFT_BINARY=nft-pinned RC_CACHE_SERVICE_URL=http://10.0.250.2:8721' ;;
+  '--user is-active'*) [ "$AGENT_ACTIVE" = 1 ] ;;
+esac
+STUB
+  cat > "$UP_BIN/runuser" <<'STUB'
+#!/usr/bin/env bash
+while [ "$1" != systemctl ]; do shift; done
+exec "$@"
+STUB
+  cat > "$UP_BIN/nft-pinned" <<'STUB'
+#!/usr/bin/env bash
+echo "nft-pinned $*" >> "$UP_LOG"
+[ "$NFT_REFUSES" = 0 ]
+STUB
+  printf '#!/usr/bin/env bash\n[ "$GUESTS" = 0 ] || echo 4242\n' > "$UP_BIN/pgrep"
+  chmod +x "$UP_BIN"/*
+  : > "$UP/log"
+}
+
+run_update() { # new runtime, then extra flags; reads AGENT_ACTIVE, GUESTS, NFT_REFUSES
+  local binary=$1
+  shift
+  UP_STATUS=0
+  UP_LOG="$UP/log" AGENT_ACTIVE=${AGENT_ACTIVE:-0} GUESTS=${GUESTS:-0} NFT_REFUSES=${NFT_REFUSES:-0} \
+    PATH="$UP_BIN:/usr/bin:/bin" bash "$UP/provision.sh" --update --runtime-binary "$binary" \
+    --runtime-unit "$UP/new.service" "$@" > "$UP/out" 2>&1 || UP_STATUS=$?
+}
+
+installed_release() {
+  printf '%s|%s|%s|%s' "$("$UP_LIB/runner-center-runtime" version)" "$(cat "$UP_UNIT")" \
+    "$(cut -d ' ' -f 1,2 "$UP_CNI")" "$(cat "$UP_POLICY")"
+}
+OLD_RELEASE='runner-center-runtime 1.0.0|unit 1.0.0|cni 1.0.0|policy 1.0.0'
+NEW_RELEASE='runner-center-runtime 2.0.0|unit 2.0.0|cni 2.0.0|policy 2.0.0'
+
+reset_update_host
+fake_runtime "$UP/new" 2.0.0
+AGENT_ACTIVE=1 GUESTS=1 run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS" 0 '--update succeeds with a drained Agent and idle warm VMs'
+assert_eq "$(installed_release)" "$NEW_RELEASE" '--update installs the binary, unit, CNI config and policy together'
+assert_eq "$(cat "$UP_CNI")" 'cni 2.0.0 cache=http://10.0.250.2:8721 egress=10.0.250.2/32' \
+  '--update renders with the drop-ins and runtime.env the host already has'
+assert_contains "$(cat "$UP/log")" 'nft-pinned -c -f' '--update checks the policy with the nft the unit names'
+assert_eq "$(grep -E -- '--user (stop|start)|^systemctl (stop|start) ' "$UP/log" | cut -d ' ' -f 2,3 | paste -sd , -)" \
+  '--user stop,stop runner-center-runtime.service,start runner-center-runtime.service,--user start' \
+  '--update drains the Agent, swaps the runtime, then starts the Agent'
+assert_eq "$("$UP_LIB/previous/runner-center-runtime" version)" 'runner-center-runtime 1.0.0' '--update keeps the previous runtime'
+
+reset_update_host
+fake_runtime "$UP/new" 2.0.0 BROKEN
+AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS" 1 '--update fails when the new runtime is not ready'
+assert_eq "$(installed_release)" "$OLD_RELEASE" '--update rolls every file back after a failed readiness check'
+assert_eq "$(tail -n 1 "$UP/log" | cut -d ' ' -f 2,3)" '--user start' '--update starts the Agent after a rollback'
+
+reset_update_host
+fake_runtime "$UP/new" 2.0.0
+NFT_REFUSES=1 AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS" 1 '--update refuses a policy this host cannot load'
+assert_eq "$(installed_release)" "$OLD_RELEASE" '--update changes nothing when the policy check fails'
+assert_not_contains "$(cat "$UP/log")" 'stop' '--update checks the policy before it drains the Worker'
+assert_eq "$(ls "$UP_LIB")" 'runner-center-runtime' '--update leaves no staged binary behind'
+
+reset_update_host
+fake_runtime "$UP/new" 2.0.0
+GUESTS=1 run_update "$UP/new"
+assert_eq "$UP_STATUS" 1 '--update refuses running guests when it did not drain the Agent'
+assert_eq "$(installed_release)" "$OLD_RELEASE" '--update leaves a busy Worker alone'
+
+run_update "$UP/new" --hugepages-gib 8
+assert_contains "$(cat "$UP/out")" '--update keeps the settings' '--update refuses provisioning options'
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

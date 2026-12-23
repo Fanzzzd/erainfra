@@ -233,10 +233,30 @@ sudo /usr/local/lib/runner-center/runner-center-runtime verify-network
 /usr/local/lib/runner-center/runner-center-runtime preflight
 ```
 
+### Update the runtime
+
+```bash
+curl -fsSL https://<deployment>.convex.site/install | sudo bash -s -- --role worker-host --update --worker-user <account>
+```
+
+It replaces the runtime binary, its systemd unit, the CNI configuration and the job network policy,
+and keeps every setting the host already has, drop-ins included. In order, it:
+
+1. Renders the new policy and checks that this host's kernel and nftables can load it. A policy
+   they refuse stops the update before anything changes.
+2. Stops the account's Action Runner Agent, which waits for its running jobs. Without
+   `--worker-user`, or when that Agent is not running, it refuses while any Firecracker VM runs.
+3. Copies the installed files to `/usr/local/lib/runner-center/previous`, swaps in the new ones and
+   restarts the runtime.
+4. Runs `preflight`. If the runtime is not ready, it puts the previous files back.
+5. Starts the Agent again, after a rollback too.
+
+It does not change the thin-pool, containerd, Firecracker, the guest kernel or the host tuning.
+Re-provision for those.
+
 ### Re-provision a live Worker
 
-Re-running the `worker-host` role or the provisioner on a live Worker, to move the runtime to a
-newer release or to apply a `runtime.env` change, refuses while any Firecracker VM runs on the
+Re-running the `worker-host` role without `--update`, or the provisioner, on a live Worker refuses while any Firecracker VM runs on the
 host. That includes the idle warm VMs the runtime keeps parked for the next job, so a Worker with no
 jobs still refuses. Provisioning reloads the job network policy and restarts the runtime, which
 would end those VMs. Drain first, as the refusal lists:

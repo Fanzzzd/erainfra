@@ -338,10 +338,9 @@ Installed Workers and Infra Agents do not update themselves. After the deploy, `
 serves the new pins:
 
 - Workers: `rc update` on each Worker fetches the release this deployment pins, verifies it and
-  swaps atomically. Re-running `/install --role worker-host` to update the Firecracker runtime
-  refuses while any Firecracker VM runs, including the idle warm VMs the runtime keeps parked:
-  drain the Worker first, as the refusal and
-  [Re-provision a live Worker](../workers.md#re-provision-a-live-worker) say.
+  swaps atomically. For the Firecracker runtime, run `/install --role worker-host --update`
+  ([Update the runtime](../workers.md#update-the-runtime)). It waits for running jobs and rolls back
+  a runtime that fails readiness.
 - Nodes: re-run the `/install --role node …` command the Node was installed with. A `--convex`
   Node can pass `--credential-file /etc/erainfra-node.credential`, the copy the installer keeps.
 

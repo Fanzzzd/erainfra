@@ -360,11 +360,14 @@ worker_host_install() {
     printf '%s\n' 'Usage: curl -fsSL <site>/install | sudo bash -s -- --role worker-host'
     printf '%s\n' '         [--pool-gib N] [--pool-dir PATH] [--worker-user NAME]'
     printf '%s\n' '         [--data-device DEV --meta-device DEV] [--uninstall]'
+    printf '%s\n' '       curl -fsSL <site>/install | sudo bash -s -- --role worker-host --update [--worker-user NAME]'
     printf '%s\n' ''
     printf '%s\n' 'Provisions this Linux host to run one ephemeral Firecracker microVM per CI job.'
     printf '%s\n' 'Storage defaults to a file-backed thin-pool (--pool-gib 200) under --pool-dir;'
     printf '%s\n' '--data-device/--meta-device use dedicated block devices instead and DESTROY'
     printf '%s\n' 'their contents. --uninstall reverses exactly what provisioning added.'
+    printf '%s\n' '--update replaces only the runtime on a provisioned host and keeps its settings. It waits'
+    printf '%s\n' "for the Worker's running jobs, and rolls back a runtime that fails readiness."
   }
 
   WH_POOL_GIB='200'
@@ -374,6 +377,7 @@ worker_host_install() {
   WH_DATA_DEVICE=''
   WH_META_DEVICE=''
   WH_UNINSTALL=0
+  WH_UPDATE=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --pool-gib) [ "$#" -ge 2 ] || wh_fail '--pool-gib requires a value'; WH_POOL_GIB=$2; WH_POOL_SET=1; shift 2 ;;
@@ -382,6 +386,7 @@ worker_host_install() {
       --data-device) [ "$#" -ge 2 ] || wh_fail '--data-device requires a value'; WH_DATA_DEVICE=$2; shift 2 ;;
       --meta-device) [ "$#" -ge 2 ] || wh_fail '--meta-device requires a value'; WH_META_DEVICE=$2; shift 2 ;;
       --uninstall) WH_UNINSTALL=1; shift ;;
+      --update) WH_UPDATE=1; shift ;;
       -h|--help) wh_usage; exit 0 ;;
       *) wh_usage >&2; wh_fail "Unknown worker-host option: $1" ;;
     esac
@@ -395,6 +400,9 @@ worker_host_install() {
   fi
   if [ -n "$WH_META_DEVICE" ] && [ -z "$WH_DATA_DEVICE" ]; then
     wh_fail '--meta-device needs --data-device: the thin-pool takes one device for data and one for metadata'
+  fi
+  if [ "$WH_UPDATE" -eq 1 ] && { [ "$WH_POOL_SET" -eq 1 ] || [ -n "$WH_DATA_DEVICE" ] || [ "$WH_UNINSTALL" -eq 1 ]; }; then
+    wh_fail '--update keeps the storage this host was provisioned with; it takes only --worker-user'
   fi
   if [ -n "$WH_DATA_DEVICE" ] && [ "$WH_POOL_SET" -eq 1 ]; then
     wh_fail 'Choose one storage form: --data-device/--meta-device or --pool-gib/--pool-dir, not both'
@@ -475,7 +483,9 @@ WH_RUNTIME_UNIT_B64
   fi
 
   set -- --runtime-binary "$WH_RUNTIME"
-  if [ -n "$WH_DATA_DEVICE" ]; then
+  if [ "$WH_UPDATE" -eq 1 ]; then
+    set -- "$@" --update
+  elif [ -n "$WH_DATA_DEVICE" ]; then
     set -- "$@" --data-device "$WH_DATA_DEVICE" --meta-device "$WH_META_DEVICE"
   else
     set -- "$@" --file-backed-pool "$WH_POOL_GIB"
@@ -489,6 +499,7 @@ WH_RUNTIME_UNIT_B64
     printf '⚠️  %s\n' 'No --worker-user and no sudo user to default to: no unprivileged account was added to the runner-center group.' >&2
   fi
   bash "$WH_PROVISIONER" "$@"
+  [ "$WH_UPDATE" -eq 0 ] || exit 0
 
   printf '✅ %s\n' 'This host can now run one ephemeral Firecracker microVM per job.'
   if [ -n "$WH_WORKER_USER" ]; then

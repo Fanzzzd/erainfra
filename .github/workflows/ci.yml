@@ -207,6 +207,10 @@ jobs:
       # The step still fails when any suite fails.
       - run: pnpm exec turbo run test --continue
       - run: pnpm build
+      # The provisioner runs as root on Workers with live jobs. The suite drives --update end to end
+      # against a sandboxed host, the rollback of a runtime that fails readiness included.
+      - name: The Worker host provisioner updates and rolls back
+        run: bash deploy/provision-firecracker-host.test.sh
       # gateway.sh is run by hand on gateway Nodes, so nothing else exercises it before an operator
       # does: it must read an agent only root can enter and pin every DNS command to its tunnel.
       - name: The gateway setup script runs as the runbooks run it
