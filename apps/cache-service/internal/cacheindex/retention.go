@@ -217,12 +217,18 @@ func (m *metadataMemo) put(object string, entry Entry) {
 	}
 	m.entries[object] = entry
 	m.order = append(m.order, object)
+	if len(m.order) > maxMetadataMemoEntries && len(m.order) >= len(m.entries)*2 {
+		m.compactLocked()
+	}
 }
 
 func (m *metadataMemo) forget(object string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.entries, object)
+	if len(m.order) > maxMetadataMemoEntries && len(m.order) >= len(m.entries)*2 {
+		m.compactLocked()
+	}
 }
 
 // keepOnly drops every memoised entry under prefix that is not in keep.
@@ -234,16 +240,37 @@ func (m *metadataMemo) keepOnly(prefix string, keep map[string]bool) {
 			delete(m.entries, object)
 		}
 	}
-	if len(m.order) > 0 {
-		kept := m.order[:0]
-		for _, object := range m.order {
-			if _, ok := m.entries[object]; ok {
-				kept = append(kept, object)
-			}
-		}
-		clear(m.order[len(kept):])
-		m.order = kept
+	m.compactLocked()
+}
+
+// compactLocked drops forgotten entries and earlier duplicates from m.order
+// while preserving FIFO eviction order for live entries.
+func (m *metadataMemo) compactLocked() {
+	if len(m.order) == 0 {
+		return
 	}
+	if len(m.entries) == 0 {
+		clear(m.order)
+		m.order = m.order[:0]
+		return
+	}
+	seen := make(map[string]struct{}, len(m.entries))
+	write := len(m.order)
+	for i := len(m.order) - 1; i >= 0; i-- {
+		object := m.order[i]
+		if _, alive := m.entries[object]; !alive {
+			continue
+		}
+		if _, dup := seen[object]; dup {
+			continue
+		}
+		seen[object] = struct{}{}
+		write--
+		m.order[write] = object
+	}
+	kept := copy(m.order, m.order[write:])
+	clear(m.order[kept:])
+	m.order = m.order[:kept]
 }
 
 // snapshot is one repository's objects, as listed.

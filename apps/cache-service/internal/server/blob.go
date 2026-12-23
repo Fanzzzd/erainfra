@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/objectstore"
@@ -220,7 +221,7 @@ func (s *Server) commitBlockList(ctx context.Context, w http.ResponseWriter, r *
 	readers := make([]*blockReader, 0, len(blocks))
 	defer func() {
 		for _, reader := range readers {
-			reader.close()
+			_ = reader.Close()
 		}
 	}()
 	for _, block := range blocks {
@@ -267,23 +268,34 @@ func (s *Server) streamParts(ctx context.Context, upload objectstore.Upload, spo
 // objectstore.S3 upload multiple multipart parts concurrently straight from
 // staged block files without copying them into memory.
 type blockReader struct {
+	mu        sync.Mutex
 	path      string
 	file      *os.File
 	offset    int64
 	remaining int64
+	closed    bool
 }
 
 func (b *blockReader) Slice(offset, length int64) io.Reader {
+	b.mu.Lock()
+	path := b.path
+	baseOffset := b.offset
+	b.mu.Unlock()
 	return &blockReader{
-		path:      b.path,
-		offset:    b.offset + offset,
+		path:      path,
+		offset:    baseOffset + offset,
 		remaining: length,
 	}
 }
 
 func (b *blockReader) Read(buffer []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return 0, os.ErrClosed
+	}
 	if b.remaining <= 0 {
-		b.close()
+		b.closeLocked()
 		return 0, io.EOF
 	}
 	if b.file == nil {
@@ -305,17 +317,20 @@ func (b *blockReader) Read(buffer []byte) (int, error) {
 	read, err := b.file.Read(buffer)
 	b.remaining -= int64(read)
 	if err != nil || b.remaining <= 0 {
-		b.close()
+		b.closeLocked()
 	}
 	return read, err
 }
 
 func (b *blockReader) Close() error {
-	b.close()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	b.closeLocked()
 	return nil
 }
 
-func (b *blockReader) close() {
+func (b *blockReader) closeLocked() {
 	if b.file != nil {
 		_ = b.file.Close()
 		b.file = nil

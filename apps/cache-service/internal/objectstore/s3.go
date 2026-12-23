@@ -360,20 +360,26 @@ type completedPart struct {
 
 // multiReadCloser pairs an io.MultiReader with any closers owned by its slices,
 // so closing a multipart part body releases its file descriptors immediately.
+// Close is synchronized with sync.Once because net/http's writeLoop and the
+// part worker's deferred cleanup can close the body concurrently on early error
+// or cancellation.
 type multiReadCloser struct {
 	io.Reader
-	closers []io.Closer
+	closeOnce sync.Once
+	closeErr  error
+	closers   []io.Closer
 }
 
 func (m *multiReadCloser) Close() error {
-	var firstErr error
-	for _, closer := range m.closers {
-		if err := closer.Close(); err != nil && firstErr == nil {
-			firstErr = err
+	m.closeOnce.Do(func() {
+		for _, closer := range m.closers {
+			if err := closer.Close(); err != nil && m.closeErr == nil {
+				m.closeErr = err
+			}
 		}
-	}
-	m.closers = nil
-	return firstErr
+		m.closers = nil
+	})
+	return m.closeErr
 }
 
 // s3Upload maps a stream of arbitrary-sized appends onto S3 multipart parts.
@@ -476,7 +482,10 @@ func (u *s3Upload) flush(ctx context.Context, n int64) error {
 		if err := u.firstErr(); err != nil {
 			return err
 		}
-		return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return u.uploadCtx.Err()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -648,11 +657,16 @@ func (u *s3Upload) Complete(ctx context.Context) error {
 		u.waitAndCancel()
 		return err
 	}
+	stop := context.AfterFunc(ctx, u.uploadCancel)
+	defer stop()
 	u.wg.Wait()
 	if u.uploadCancel != nil {
 		u.uploadCancel()
 	}
 	if err := u.firstErr(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	sort.Slice(u.parts, func(i, j int) bool {
