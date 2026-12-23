@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"sync"
 )
 
 // expectedExpressions describes enforcement independently of the text renderer.
@@ -89,11 +90,11 @@ func normalizeExpression(value any) any {
 			}
 		}
 		if match, ok := result["match"].(map[string]any); ok {
-			if reflect.DeepEqual(match["left"], map[string]any{"meta": map[string]any{"key": "l4proto"}}) {
+			if isMetaL4Proto(match["left"]) {
 				match["right"] = protocolNames(match["right"])
 			}
 			// nft encodes a conntrack state mask as an array rather than a set.
-			if reflect.DeepEqual(match["left"], map[string]any{"ct": map[string]any{"key": "state"}}) {
+			if isCTState(match["left"]) {
 				if members, ok := match["right"].([]any); ok {
 					sortJSONValues(members)
 				}
@@ -103,6 +104,24 @@ func normalizeExpression(value any) any {
 	default:
 		return value
 	}
+}
+
+func isMetaL4Proto(value any) bool {
+	outer, ok := value.(map[string]any)
+	if !ok || len(outer) != 1 {
+		return false
+	}
+	inner, ok := outer["meta"].(map[string]any)
+	return ok && len(inner) == 1 && inner["key"] == "l4proto"
+}
+
+func isCTState(value any) bool {
+	outer, ok := value.(map[string]any)
+	if !ok || len(outer) != 1 {
+		return false
+	}
+	inner, ok := outer["ct"].(map[string]any)
+	return ok && len(inner) == 1 && inner["key"] == "state"
 }
 
 // protocolNames rewrites IANA protocol numbers to the names nft prints when
@@ -209,6 +228,22 @@ func sortJSONValues(values []any) {
 	})
 }
 
+var (
+	normalizedExpectedOnce sync.Once
+	normalizedExpectedMap  map[string]any
+)
+
+func normalizedExpectedExpressions() map[string]any {
+	normalizedExpectedOnce.Do(func() {
+		raw := expectedExpressions()
+		normalizedExpectedMap = make(map[string]any, len(raw))
+		for comment, expr := range raw {
+			normalizedExpectedMap[comment] = normalizeExpression(expr)
+		}
+	})
+	return normalizedExpectedMap
+}
+
 func verifyExpressions(comment string, actual []any) error {
 	filtered := make([]any, 0, len(actual))
 	for _, statement := range actual {
@@ -219,48 +254,54 @@ func verifyExpressions(comment string, actual []any) error {
 		}
 		filtered = append(filtered, statement)
 	}
-	expected, ok := expectedExpressions()[comment]
-	if !ok || !reflect.DeepEqual(normalizeExpression(filtered), normalizeExpression(expected)) {
+	expected, ok := normalizedExpectedExpressions()[comment]
+	if !ok || !reflect.DeepEqual(normalizeExpression(filtered), expected) {
 		return fmt.Errorf("nftables rule %q does not enforce the required matches and verdict", comment)
 	}
 	return nil
 }
 
+type expectedSetSpec struct {
+	datatype any
+	flags    []string
+	timeout  int
+	size     int
+}
+
+var expectedSetSpecs = map[string]expectedSetSpec{
+	GuestSetName:       {datatype: "ipv4_addr", flags: []string{"interval"}},
+	AllowSetName:       {datatype: "ipv4_addr", flags: []string{"interval"}},
+	ObservedSetName:    {datatype: "ipv4_addr"},
+	RestrictedSetName:  {datatype: "ipv4_addr"},
+	GuestLinkSetName:   {datatype: "ifname"},
+	GuestSourceSetName: {datatype: []any{"ifname", "ipv4_addr"}},
+	AllowCIDRSetName:   {datatype: []any{"ipv4_addr", "ipv4_addr"}, flags: []string{"interval"}},
+	AllowDNSSetName:    {datatype: []any{"ipv4_addr", "ipv4_addr"}, flags: []string{"timeout"}},
+	FlowSetName: {
+		datatype: []any{"ipv4_addr", "ipv4_addr", "inet_proto", "inet_service"},
+		flags:    []string{"dynamic", "timeout"},
+		timeout:  7 * 60 * 60,
+		size:     FlowRecordCapacity,
+	},
+	BlockedSetName: {
+		datatype: []any{"ipv4_addr", "ipv4_addr", "inet_proto", "inet_service"},
+		flags:    []string{"dynamic", "timeout"},
+		timeout:  7 * 60 * 60,
+		size:     FlowRecordCapacity,
+	},
+}
+
 func verifySetDefinition(name string, datatype any, flags []string, timeout, size int) error {
-	types := []string{"ipv4_addr"}
-	var expectedFlags []string
-	expectedTimeout, expectedSize := 0, 0
-	switch name {
-	case GuestSetName, AllowSetName:
-		expectedFlags = []string{"interval"}
-	case ObservedSetName, RestrictedSetName:
-	case GuestLinkSetName:
-		types = []string{"ifname"}
-	case GuestSourceSetName:
-		types = []string{"ifname", "ipv4_addr"}
-	case AllowCIDRSetName:
-		types = []string{"ipv4_addr", "ipv4_addr"}
-		expectedFlags = []string{"interval"}
-	case AllowDNSSetName:
-		types = []string{"ipv4_addr", "ipv4_addr"}
-		expectedFlags = []string{"timeout"}
-	case FlowSetName, BlockedSetName:
-		types = []string{"ipv4_addr", "ipv4_addr", "inet_proto", "inet_service"}
-		expectedFlags = []string{"dynamic", "timeout"}
-		expectedTimeout, expectedSize = 7*60*60, FlowRecordCapacity
-	default:
+	expected, ok := expectedSetSpecs[name]
+	if !ok {
 		return fmt.Errorf("nftables set %q was not installed by EraInfra", name)
 	}
-	var expectedType any = types[0]
-	if len(types) > 1 {
-		values := make([]any, len(types))
-		for i, value := range types {
-			values[i] = value
-		}
-		expectedType = values
+	sortedFlags := flags
+	if !slices.IsSorted(flags) {
+		sortedFlags = slices.Clone(flags)
+		sort.Strings(sortedFlags)
 	}
-	sort.Strings(flags)
-	if !reflect.DeepEqual(datatype, expectedType) || !slices.Equal(flags, expectedFlags) || timeout != expectedTimeout || size != expectedSize {
+	if !reflect.DeepEqual(datatype, expected.datatype) || !slices.Equal(sortedFlags, expected.flags) || timeout != expected.timeout || size != expected.size {
 		return fmt.Errorf("nftables set %q has an unexpected type, flags, timeout or capacity", name)
 	}
 	return nil

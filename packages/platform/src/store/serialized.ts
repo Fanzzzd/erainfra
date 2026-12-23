@@ -5,7 +5,7 @@
 import { compareValues, jsonToConvex, type JSONValue, type Value } from "convex/values";
 
 import { fieldValue, IndexRangeBuilder, type Doc } from "./expressions.ts";
-import { rangeFields, type ScanPlan, type Store } from "./store.ts";
+import { ALWAYS_TRUE, rangeFields, type ScanPlan, type Store } from "./store.ts";
 
 type RangeExpression = {
   type: "Eq" | "Gt" | "Gte" | "Lt" | "Lte";
@@ -147,13 +147,17 @@ export function planFromSerialized(
     if ("filter" in op) filters.push(op.filter);
     else limit = limit === null ? op.limit : Math.min(limit, op.limit);
   }
+  const hasFilter = filters.length > 0;
   return {
     plan: {
       table,
       index,
       ...builder.keyRange(),
       desc: source.order === "desc",
-      matches: (doc) => filters.every((f) => evaluateJson(f, doc) === true),
+      hasFilter,
+      matches: hasFilter
+        ? (doc) => filters.every((f) => evaluateJson(f, doc) === true)
+        : ALWAYS_TRUE,
     },
     limit,
   };

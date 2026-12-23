@@ -323,3 +323,18 @@ func TestStateJSONMatchesTheGoldenFileTheAgentAndControlPlaneRead(t *testing.T) 
 		"the Action Runner Agent's and the control plane's tests",
 	)
 }
+
+func TestStartWindowAlignmentAvoidsFullPollOvershoot(t *testing.T) {
+	c := newClock()
+	budget := Budget{MaxStarting: 2, StartWindow: 1500 * time.Millisecond, IOPressureLimit: 30, MaxHold: 10 * time.Second}
+	g := gate(t, budget, constant(c, 4), c)
+	admitAtOnce(t, g, 2)
+	// Next Attempt should sleep 1s then 500ms -> exact 1.5s, not 2.0s.
+	decision, err := g.Admit(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Decision{Held: 1500 * time.Millisecond, Reason: ReasonStarting}); decision != want {
+		t.Fatalf("decision = %+v, want %+v", decision, want)
+	}
+}

@@ -79,6 +79,7 @@ admin token. An App with several services needs --service.`,
 			return err
 		}
 		deadline := a.Now().Add(logsWait)
+		pollDelay := 150 * time.Millisecond
 		for attempt := 0; ; attempt++ {
 			reply, status, err := c.poll(ctx, "/logs/"+url.PathEscape(asked.Logs.ID))
 			if err != nil {
@@ -90,9 +91,10 @@ admin token. An App with several services needs --service.`,
 			if !a.Now().Before(deadline) || attempt >= 600 {
 				return fmt.Errorf("%s has not answered in %s; it may be running a long build. The request expires on its own", asked.Logs.Node, logsWait)
 			}
-			if err := a.sleep(ctx, time.Second); err != nil {
+			if err := a.sleep(ctx, pollDelay); err != nil {
 				return err
 			}
+			pollDelay = min(pollDelay*2, time.Second)
 		}
 	},
 }

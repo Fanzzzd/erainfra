@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -301,4 +304,311 @@ func hexOf(raw []byte) string {
 		out = append(out, digits[b>>4], digits[b&0xf])
 	}
 	return string(out)
+}
+
+type testSliceReader struct {
+	data []byte
+}
+
+func (r *testSliceReader) Read(p []byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (r *testSliceReader) Slice(offset, length int64) io.Reader {
+	return bytes.NewReader(r.data[offset : offset+length])
+}
+
+func TestParallelMultipartUploadPreservesOrderAndUniformParts(t *testing.T) {
+	fake := fakes3.New()
+	defer fake.Close()
+	const partBytes = 5 << 20
+	store := newTestStore(t, fake, partBytes)
+
+	// Mix *io.SectionReader and SliceReader across part boundaries (3 parts of
+	// 5 MiB + a 2 MiB final part = 17 MiB).
+	partA := bytes.Repeat([]byte("A"), 7<<20)
+	partB := bytes.Repeat([]byte("B"), 6<<20)
+	partC := bytes.Repeat([]byte("C"), 4<<20)
+	want := append(append(append([]byte(nil), partA...), partB...), partC...)
+
+	upload, err := store.NewUpload(context.Background(), "blobs/parallel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.AddPart(context.Background(), io.NewSectionReader(bytes.NewReader(partA), 0, int64(len(partA))), int64(len(partA))); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.AddPart(context.Background(), &testSliceReader{data: partB}, int64(len(partB))); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.AddPart(context.Background(), io.NewSectionReader(bytes.NewReader(partC), 0, int64(len(partC))), int64(len(partC))); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.Complete(context.Background()); err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	got, ok := fake.Object("erainfra-cache/v1/blobs/parallel")
+	if !ok {
+		t.Fatal("object was not written")
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("assembled %d bytes, want %d with exact byte order", len(got), len(want))
+	}
+}
+
+type closingSliceReader struct {
+	mu          sync.Mutex
+	slices      []*closingSlice
+	totalCloses atomic.Int64
+}
+
+type closingSlice struct {
+	mu        sync.Mutex
+	remaining int64
+	closed    bool
+	closes    int
+	parent    *closingSliceReader
+}
+
+func (r *closingSliceReader) Read([]byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (r *closingSliceReader) Slice(_, length int64) io.Reader {
+	s := &closingSlice{remaining: length, parent: r}
+	r.mu.Lock()
+	r.slices = append(r.slices, s)
+	r.mu.Unlock()
+	return s
+}
+
+func (s *closingSlice) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, os.ErrClosed
+	}
+	if s.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := min(int64(len(p)), s.remaining, 16<<10)
+	clear(p[:n])
+	s.remaining -= n
+	return int(n), nil
+}
+
+func (s *closingSlice) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.closes++
+	s.mu.Unlock()
+	s.parent.totalCloses.Add(1)
+	return nil
+}
+
+func TestParallelMultipartCancellationAndEarlyErrorNoRace(t *testing.T) {
+	const partBytes = 5 << 20
+
+	t.Run("sibling failure cancels active streaming part", func(t *testing.T) {
+		part1Streaming := make(chan struct{})
+		var markStreaming sync.Once
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Query().Has("uploads") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>`)
+				return
+			}
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			switch r.URL.Query().Get("partNumber") {
+			case "1":
+				buf := make([]byte, 32<<10)
+				_, _ = io.ReadFull(r.Body, buf)
+				markStreaming.Do(func() { close(part1Streaming) })
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			case "2":
+				select {
+				case <-part1Streaming:
+				case <-r.Context().Done():
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, "boom")
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+
+		store, err := NewS3(S3Config{
+			Endpoint:  srv.URL,
+			Bucket:    "b",
+			AccessKey: "a",
+			Secret:    "s",
+			PathStyle: true,
+			PartBytes: partBytes,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reader := &closingSliceReader{}
+		upload, err := store.NewUpload(context.Background(), "blobs/cancel-race")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := upload.AddPart(context.Background(), reader, 2*partBytes); err != nil {
+			t.Fatalf("AddPart failed unexpectedly before Complete: %v", err)
+		}
+		if err := upload.Complete(context.Background()); err == nil {
+			t.Fatal("Complete succeeded despite part 2 returning 500")
+		}
+		_ = upload.Abort(context.Background())
+
+		reader.mu.Lock()
+		defer reader.mu.Unlock()
+		if len(reader.slices) != 2 {
+			t.Fatalf("created %d slices, want 2", len(reader.slices))
+		}
+		for i, sl := range reader.slices {
+			sl.mu.Lock()
+			closed, closes := sl.closed, sl.closes
+			sl.mu.Unlock()
+			if !closed || closes != 1 {
+				t.Fatalf("slice %d closed=%v closes=%d, want closed=true closes=1", i, closed, closes)
+			}
+		}
+	})
+
+	t.Run("early 500 while part body is streaming", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Query().Has("uploads") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>u2</UploadId></InitiateMultipartUploadResult>`)
+				return
+			}
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			var one [1]byte
+			_, _ = r.Body.Read(one[:])
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, "early fail")
+		}))
+		defer srv.Close()
+
+		store, err := NewS3(S3Config{
+			Endpoint:  srv.URL,
+			Bucket:    "b",
+			AccessKey: "a",
+			Secret:    "s",
+			PathStyle: true,
+			PartBytes: partBytes,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reader := &closingSliceReader{}
+		upload, err := store.NewUpload(context.Background(), "blobs/early-500")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := upload.AddPart(context.Background(), reader, partBytes); err != nil {
+			t.Fatalf("AddPart failed unexpectedly: %v", err)
+		}
+		if err := upload.Complete(context.Background()); err == nil {
+			t.Fatal("Complete succeeded despite early 500")
+		}
+		_ = upload.Abort(context.Background())
+	})
+}
+
+func TestParallelMultipartContextCancellationOnFlushAndComplete(t *testing.T) {
+	const partBytes = 5 << 20
+
+	t.Run("flush returns uploadCtx error when caller ctx is live", func(t *testing.T) {
+		uploadCtx, uploadCancel := context.WithCancel(context.Background())
+		uploadCancel()
+		sem := make(chan struct{}, 1)
+		sem <- struct{}{}
+		u := &s3Upload{
+			uploadID:     "u-cancelled",
+			buffered:     partBytes,
+			sem:          sem,
+			uploadCtx:    uploadCtx,
+			uploadCancel: uploadCancel,
+		}
+		if err := u.flush(context.Background(), partBytes); !errors.Is(err, context.Canceled) {
+			t.Fatalf("flush returned %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("Complete honors its own shorter context", func(t *testing.T) {
+		partHeld := make(chan struct{})
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Query().Has("uploads") {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>u3</UploadId></InitiateMultipartUploadResult>`)
+				return
+			}
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			close(partHeld)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer func() {
+			close(release)
+			srv.Close()
+		}()
+
+		store, err := NewS3(S3Config{
+			Endpoint:  srv.URL,
+			Bucket:    "b",
+			AccessKey: "a",
+			Secret:    "s",
+			PathStyle: true,
+			PartBytes: partBytes,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reader := &closingSliceReader{}
+		upload, err := store.NewUpload(context.Background(), "blobs/short-complete")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := upload.AddPart(context.Background(), reader, partBytes); err != nil {
+			t.Fatal(err)
+		}
+		<-partHeld
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err = upload.Complete(shortCtx)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("Complete succeeded despite short context expiring")
+		}
+		if elapsed > time.Second {
+			t.Fatalf("Complete took %s, want prompt return on 50ms context deadline", elapsed)
+		}
+		_ = upload.Abort(context.Background())
+	})
 }

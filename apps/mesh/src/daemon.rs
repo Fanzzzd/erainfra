@@ -1,10 +1,10 @@
 //! The daemon: one iroh endpoint, the fleet allowlist, exposures, links and the control API.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -19,9 +19,11 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::api::{self, ApiError, PeerSpec, Request};
+use crate::api::{
+    self, ApiError, PeerSpec, ReconcileExpose, ReconcileLink, ReconcileRelays, Request,
+};
 use crate::fleet::{Fleet, FleetHooks};
-use crate::proxy::{self, ActiveGuard, Counters, StatusGate};
+use crate::proxy::{self, ActiveGuard, Counters};
 use crate::state::{Desired, ExposeSpec, LinkSpec, RelaysSpec, Store};
 use crate::{ALPN_TCP, key};
 
@@ -36,6 +38,15 @@ const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Concurrent streams a peer may open on one connection. Links and exposures enforce their own
 /// limits; this is the ceiling across all of them for one peer.
 const MAX_STREAMS_PER_CONNECTION: u32 = 1024;
+/// Per-stream QUIC receive window (2 MiB). iroh's default (1.25 MB) limits single-stream BDP,
+/// while `noq-proto` 1.4.0 enforces `COMPACT_THRESHOLD = 2048` / `MAX_CHUNKS = 1024` in its
+/// stream assembler without merging full-MTU chunks; keeping the per-stream window at 2 MiB
+/// (~1,800 frames at 1200-byte MTU) raises single-stream throughput by ~1.7x over the default
+/// without triggering `too many gaps in stream buffer` under TCP backpressure.
+const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+/// Per-connection QUIC send window (32 MiB, 3.2x iroh's 10 MB default), allowing up to 16
+/// concurrent streams to fill their 2 MiB receive windows in parallel while bounding send memory.
+const SEND_WINDOW: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -116,7 +127,10 @@ struct Inner {
 /// Outgoing connections, one per peer, reused by every link to that peer.
 #[derive(Default)]
 struct Pool {
-    peers: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
+    /// Read-mostly cache of live connections; hot hits avoid the per-peer dial lock.
+    active: RwLock<HashMap<EndpointId, Connection>>,
+    /// Per-peer dial gates so concurrent misses to the same peer coalesce into one connect().
+    dialing: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Pool {
@@ -126,15 +140,20 @@ impl Pool {
         fleet: &Fleet,
         peer: EndpointId,
     ) -> Result<Connection> {
-        let slot = self
-            .peers
+        if let Some(conn) = self.active.read().expect("pool active lock").get(&peer)
+            && conn.close_reason().is_none()
+        {
+            return Ok(conn.clone());
+        }
+        let gate = self
+            .dialing
             .lock()
-            .expect("pool lock")
+            .expect("pool dial lock")
             .entry(peer)
             .or_default()
             .clone();
-        let mut slot = slot.lock().await;
-        if let Some(conn) = slot.as_ref()
+        let _guard = gate.lock().await;
+        if let Some(conn) = self.active.read().expect("pool active lock").get(&peer)
             && conn.close_reason().is_none()
         {
             return Ok(conn.clone());
@@ -151,12 +170,18 @@ impl Pool {
         if !fleet.register(&conn) {
             anyhow::bail!("peer {} left the fleet while connecting", peer.fmt_short());
         }
-        *slot = Some(conn.clone());
+        if conn.close_reason().is_none() {
+            self.active
+                .write()
+                .expect("pool active lock")
+                .insert(peer, conn.clone());
+        }
         Ok(conn)
     }
 
     fn forget(&self, peer: &EndpointId) {
-        self.peers.lock().expect("pool lock").remove(peer);
+        self.active.write().expect("pool active lock").remove(peer);
+        self.dialing.lock().expect("pool dial lock").remove(peer);
     }
 }
 
@@ -279,6 +304,9 @@ impl Daemon {
 
     /// Re-applies the saved configuration. A saved entry that no longer applies (a port now taken,
     /// say) is logged and dropped rather than keeping the daemon from starting.
+    ///
+    /// Entries are applied in memory without rewriting `state.json` on each step; the file is
+    /// written back at most once if restoring dropped or normalized an entry.
     async fn restore(&self) {
         let Some(store) = &self.store else { return };
         let saved = store.load();
@@ -291,6 +319,8 @@ impl Daemon {
             links = saved.links.len(),
             "restoring saved configuration"
         );
+        let mut inner = self.inner.lock().await;
+        let mut dirty = false;
         let steps = std::iter::once(Request::SetRelays {
             relays: saved.relays.relays.clone(),
             auth_token: saved.relays.auth_token.clone(),
@@ -313,9 +343,14 @@ impl Daemon {
             max_connections: Some(l.max_connections),
         }));
         for step in steps {
-            if let Err(e) = self.handle(step).await {
+            if let Err(e) = self.apply_mutating(&mut inner, step, &mut dirty).await {
                 warn!(error = %e, "dropping a saved entry that no longer applies");
             }
+        }
+        if inner.desired != saved
+            && let Err(e) = store.save(&inner.desired)
+        {
+            warn!(error = %e, "cannot save restored state");
         }
     }
 
@@ -327,62 +362,29 @@ impl Daemon {
                 "the daemon is shutting down",
             ));
         }
+        if let Request::SignChallenge { message } = req {
+            use base64::Engine;
+            // This socket may prove Node-key possession, never sign arbitrary application
+            // traffic. Sign the exact server-supplied UTF-8 bytes without normalizing them.
+            if message.len() > 4096 || !message.starts_with("erainfra/node-endpoint/v1\n") {
+                return Err(ApiError::bad_request(
+                    "expected a Node endpoint challenge, at most 4096 bytes",
+                ));
+            }
+            let endpoint = self.endpoint();
+            let signature = endpoint.secret_key().sign(message.as_bytes());
+            return Ok(json!({
+                "endpoint_id": endpoint.id().to_string(),
+                "signature": base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
+            }));
+        }
         let mut inner = self.inner.lock().await;
-        let before = inner.desired.clone();
-        let result = match req {
-            Request::Status => return Ok(self.status(&inner).await),
-            Request::SignChallenge { message } => {
-                use base64::Engine;
-                // This socket may prove Node-key possession, never sign arbitrary application
-                // traffic. Sign the exact server-supplied UTF-8 bytes without normalizing them.
-                if message.len() > 4096 || !message.starts_with("erainfra/node-endpoint/v1\n") {
-                    return Err(ApiError::bad_request(
-                        "expected a Node endpoint challenge, at most 4096 bytes",
-                    ));
-                }
-                let endpoint = self.endpoint();
-                let signature = endpoint.secret_key().sign(message.as_bytes());
-                return Ok(json!({
-                    "endpoint_id": endpoint.id().to_string(),
-                    "signature": base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
-                }));
-            }
-            Request::SetFleet { peers } => self.set_fleet(&mut inner, peers),
-            Request::SetRelays {
-                relays,
-                auth_token,
-                n0_fallback,
-            } => {
-                self.set_relays(
-                    &mut inner,
-                    RelaysSpec {
-                        relays,
-                        auth_token,
-                        n0_fallback,
-                    },
-                )
-                .await
-            }
-            Request::Expose {
-                name,
-                target,
-                allowed_peers,
-                max_connections,
-            } => self.expose(&mut inner, name, target, allowed_peers, max_connections),
-            Request::Unexpose { name } => self.unexpose(&mut inner, &name),
-            Request::Link {
-                name,
-                peer,
-                service,
-                listen,
-                max_connections,
-            } => {
-                self.link(&mut inner, name, peer, service, listen, max_connections)
-                    .await
-            }
-            Request::Unlink { name } => self.unlink(&mut inner, &name).await,
-        };
-        if inner.desired != before
+        if matches!(req, Request::Status) {
+            return Ok(self.status(&inner).await);
+        }
+        let mut dirty = false;
+        let result = self.apply_mutating(&mut inner, req, &mut dirty).await;
+        if dirty
             && let Some(store) = &self.store
             && let Err(e) = store.save(&inner.desired)
         {
@@ -391,7 +393,325 @@ impl Daemon {
         result
     }
 
-    fn set_fleet(&self, inner: &mut Inner, peers: Vec<PeerSpec>) -> Result<Value, ApiError> {
+    async fn apply_mutating(
+        &self,
+        inner: &mut Inner,
+        req: Request,
+        dirty: &mut bool,
+    ) -> Result<Value, ApiError> {
+        match req {
+            Request::Status | Request::SignChallenge { .. } => {
+                unreachable!("read-only requests are handled before apply_mutating")
+            }
+            Request::SetFleet { peers } => self.set_fleet(inner, peers, dirty),
+            Request::SetRelays {
+                relays,
+                auth_token,
+                n0_fallback,
+            } => {
+                self.set_relays(
+                    inner,
+                    RelaysSpec {
+                        relays,
+                        auth_token,
+                        n0_fallback,
+                    },
+                    dirty,
+                )
+                .await
+            }
+            Request::Expose {
+                name,
+                target,
+                allowed_peers,
+                max_connections,
+            } => self.expose(inner, name, target, allowed_peers, max_connections, dirty),
+            Request::Unexpose { name } => self.unexpose(inner, &name, dirty),
+            Request::Link {
+                name,
+                peer,
+                service,
+                listen,
+                max_connections,
+            } => {
+                self.link(inner, name, peer, service, listen, max_connections, dirty)
+                    .await
+            }
+            Request::Unlink { name } => self.unlink(inner, &name, dirty).await,
+            Request::Reconcile {
+                relays,
+                fleet,
+                exposures,
+                links,
+            } => {
+                self.reconcile(inner, relays, fleet, exposures, links, dirty)
+                    .await
+            }
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        inner: &mut Inner,
+        relays: Option<ReconcileRelays>,
+        fleet: Option<Vec<PeerSpec>>,
+        exposures: Option<Vec<ReconcileExpose>>,
+        links: Option<Vec<ReconcileLink>>,
+        dirty: &mut bool,
+    ) -> Result<Value, ApiError> {
+        let me = self.endpoint().id();
+
+        // Validate every supplied section before mutating any live state.
+        let relays_spec = if let Some(r) = relays {
+            let spec = RelaysSpec {
+                relays: r.relays,
+                auth_token: r.auth_token,
+                n0_fallback: r.n0_fallback,
+            };
+            let _ = relay_configs(&spec)?;
+            Some(spec)
+        } else {
+            None
+        };
+        let desired_fleet_ids: Option<HashSet<EndpointId>> = if let Some(peers) = &fleet {
+            let mut seen = HashSet::with_capacity(peers.len());
+            for spec in peers {
+                let addr = api::peer_addr(spec)?;
+                if addr.id == me {
+                    continue;
+                }
+                if !seen.insert(addr.id) {
+                    return Err(ApiError::bad_request(format!(
+                        "peer {} is listed twice",
+                        addr.id
+                    )));
+                }
+            }
+            Some(seen)
+        } else {
+            None
+        };
+        let mut desired_exposures = HashSet::new();
+        let mut parsed_exposures: Vec<(SocketAddr, u32, BTreeSet<EndpointId>)> = Vec::new();
+        if let Some(exps) = &exposures {
+            desired_exposures.reserve(exps.len());
+            parsed_exposures.reserve(exps.len());
+            for exp in exps {
+                api::validate_name("service", &exp.name)?;
+                if !desired_exposures.insert(exp.name.as_str()) {
+                    return Err(ApiError::bad_request(format!(
+                        "exposure {} is listed twice",
+                        exp.name
+                    )));
+                }
+                let target = api::parse_target(&exp.target)?;
+                let max = api::max_connections(exp.max_connections)?;
+                let allowed = exp
+                    .allowed_peers
+                    .iter()
+                    .map(|peer| api::parse_endpoint_id(peer))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                parsed_exposures.push((target, max, allowed));
+            }
+        }
+        let mut desired_links = HashSet::new();
+        if let Some(lnks) = &links {
+            desired_links.reserve(lnks.len());
+            let mut seen_listen = HashSet::with_capacity(lnks.len());
+            for lnk in lnks {
+                api::validate_name("link", &lnk.name)?;
+                api::validate_name("service", &lnk.service)?;
+                if !desired_links.insert(lnk.name.as_str()) {
+                    return Err(ApiError::bad_request(format!(
+                        "link {} is listed twice",
+                        lnk.name
+                    )));
+                }
+                let peer_id = api::parse_endpoint_id(&lnk.peer)?;
+                if peer_id == me {
+                    return Err(ApiError::bad_request(
+                        "a link cannot point at this Node itself",
+                    ));
+                }
+                let listen_addr = api::parse_listen(&lnk.listen)?;
+                if listen_addr.port() != 0 && !seen_listen.insert(listen_addr) {
+                    return Err(ApiError::bad_request(format!(
+                        "listen address {listen_addr} is listed twice"
+                    )));
+                }
+                api::max_connections(lnk.max_connections)?;
+            }
+        }
+
+        // All revocations run before set_relays and before any grant or addition:
+        // 1. Remove absent exposures and absent links.
+        // 2. For retained exposures, unexpose target/max_connections replacements and shrink
+        //    allowed_peers in place so revoked peers lose access immediately while retained peers
+        //    keep their tokens and live streams.
+        // 3. Remove peers absent from the desired fleet so their connections close immediately.
+        // 4. Apply relays, fleet additions/updates, exposure grants, and links.
+        let mut relays_changed = false;
+        let mut fleet_changed = false;
+        let mut changed_exposures: HashSet<String> = HashSet::new();
+        let mut links_changed: usize = 0;
+
+        if exposures.is_some() {
+            let stale: Vec<String> = inner
+                .desired
+                .exposures
+                .keys()
+                .filter(|name| !desired_exposures.contains(name.as_str()))
+                .cloned()
+                .collect();
+            for name in stale {
+                let res = self.unexpose(inner, &name, dirty)?;
+                if res["changed"] == true {
+                    changed_exposures.insert(name);
+                }
+            }
+        }
+        if links.is_some() {
+            let stale: Vec<String> = inner
+                .links
+                .keys()
+                .filter(|name| !desired_links.contains(name.as_str()))
+                .cloned()
+                .collect();
+            for name in stale {
+                let res = self.unlink(inner, &name, dirty).await?;
+                if res["changed"] == true {
+                    links_changed += 1;
+                }
+            }
+        }
+        if let Some(exps) = &exposures {
+            for (exp, (target, max, desired_allowed)) in exps.iter().zip(parsed_exposures.iter()) {
+                let existing = self
+                    .exposures
+                    .read()
+                    .expect("exposures lock")
+                    .get(&exp.name)
+                    .cloned();
+                let Some(existing) = existing else { continue };
+                if existing.target != *target || existing.max_connections != *max {
+                    let res = self.unexpose(inner, &exp.name, dirty)?;
+                    if res["changed"] == true {
+                        changed_exposures.insert(exp.name.clone());
+                    }
+                    continue;
+                }
+                let (retained, had_revoked) = {
+                    let current = existing.allowed_peers.read().expect("exposure access lock");
+                    let mut had_revoked = false;
+                    let mut retained = BTreeMap::new();
+                    for (id, token) in current.iter() {
+                        if desired_allowed.contains(id) {
+                            retained.insert(*id, token.clone());
+                        } else {
+                            had_revoked = true;
+                        }
+                    }
+                    (retained, had_revoked)
+                };
+                if had_revoked {
+                    let retained_ids: Vec<String> =
+                        retained.keys().map(ToString::to_string).collect();
+                    existing.set_allowed_peers(retained);
+                    if let Some(spec) = inner.desired.exposures.get_mut(&exp.name) {
+                        spec.allowed_peers = retained_ids;
+                    }
+                    *dirty = true;
+                    changed_exposures.insert(exp.name.clone());
+                }
+            }
+        }
+        if let Some(desired_ids) = &desired_fleet_ids {
+            let current = self.fleet.snapshot();
+            if current.keys().any(|id| !desired_ids.contains(id)) {
+                let retained: BTreeMap<EndpointId, EndpointAddr> = current
+                    .into_iter()
+                    .filter(|(id, _)| desired_ids.contains(id))
+                    .collect();
+                let removed = self.fleet.replace(retained);
+                for id in &removed {
+                    self.pool.forget(id);
+                    info!(peer = %id, "peer removed from the fleet; its connections were closed");
+                }
+                inner.desired.fleet.retain(|spec| {
+                    spec.id
+                        .parse::<EndpointId>()
+                        .is_ok_and(|id| desired_ids.contains(&id))
+                });
+                *dirty = true;
+                fleet_changed = true;
+            }
+        }
+        if let Some(spec) = relays_spec {
+            let res = self.set_relays(inner, spec, dirty).await?;
+            relays_changed = res["changed"] == true;
+        }
+        if let Some(peers) = fleet {
+            let res = self.set_fleet(inner, peers, dirty)?;
+            fleet_changed |= res["changed"] == true;
+        }
+        if let Some(exps) = exposures {
+            for exp in exps {
+                let name = exp.name;
+                let res = self.expose(
+                    inner,
+                    name.clone(),
+                    exp.target,
+                    exp.allowed_peers,
+                    exp.max_connections,
+                    dirty,
+                )?;
+                if res["changed"] == true {
+                    changed_exposures.insert(name);
+                }
+            }
+        }
+        let mut bound_links = serde_json::Map::new();
+        if let Some(lnks) = links {
+            for lnk in lnks {
+                let name = lnk.name;
+                let res = self
+                    .link(
+                        inner,
+                        name.clone(),
+                        lnk.peer,
+                        lnk.service,
+                        lnk.listen,
+                        lnk.max_connections,
+                        dirty,
+                    )
+                    .await?;
+                if res["changed"] == true {
+                    links_changed += 1;
+                }
+                if let Some(bound) = res.get("listen").cloned() {
+                    bound_links.insert(name, bound);
+                }
+            }
+        }
+
+        let exposures_changed = changed_exposures.len();
+        let changed = relays_changed || fleet_changed || exposures_changed > 0 || links_changed > 0;
+        Ok(json!({
+            "changed": changed,
+            "relays_changed": relays_changed,
+            "fleet_changed": fleet_changed,
+            "exposures_changed": exposures_changed,
+            "links_changed": links_changed,
+            "links": bound_links,
+        }))
+    }
+
+    fn set_fleet(
+        &self,
+        inner: &mut Inner,
+        peers: Vec<PeerSpec>,
+        dirty: &mut bool,
+    ) -> Result<Value, ApiError> {
         let me = self.endpoint().id();
         let mut map = BTreeMap::new();
         let mut normalized = Vec::new();
@@ -420,6 +740,7 @@ impl Daemon {
         }
         let count = normalized.len();
         inner.desired.fleet = normalized;
+        *dirty = true;
         Ok(json!({
             "changed": true,
             "peers": count,
@@ -427,7 +748,12 @@ impl Daemon {
         }))
     }
 
-    async fn set_relays(&self, inner: &mut Inner, spec: RelaysSpec) -> Result<Value, ApiError> {
+    async fn set_relays(
+        &self,
+        inner: &mut Inner,
+        spec: RelaysSpec,
+        dirty: &mut bool,
+    ) -> Result<Value, ApiError> {
         let want = relay_configs(&spec)?;
         if spec == inner.desired.relays && want == inner.applied_relays {
             return Ok(json!({ "changed": false, "mode": relay_mode_name(&want) }));
@@ -461,7 +787,10 @@ impl Daemon {
             "relays updated"
         );
         inner.applied_relays = want;
-        inner.desired.relays = spec;
+        if inner.desired.relays != spec {
+            inner.desired.relays = spec;
+            *dirty = true;
+        }
         Ok(json!({ "changed": true, "mode": mode }))
     }
 
@@ -472,6 +801,7 @@ impl Daemon {
         target: String,
         allowed_peers: Vec<String>,
         max_connections: Option<u32>,
+        dirty: &mut bool,
     ) -> Result<Value, ApiError> {
         api::validate_name("service", &name)?;
         let target = api::parse_target(&target)?;
@@ -523,12 +853,15 @@ impl Daemon {
         }
         info!(service = %name, %target, max_connections = max, allowed_peers = spec.allowed_peers.len(), "exposed");
         inner.desired.exposures.insert(name, spec);
+        *dirty = true;
         Ok(json!({ "changed": true }))
     }
 
-    fn unexpose(&self, inner: &mut Inner, name: &str) -> Result<Value, ApiError> {
+    fn unexpose(&self, inner: &mut Inner, name: &str, dirty: &mut bool) -> Result<Value, ApiError> {
         let old = self.exposures.write().expect("exposures lock").remove(name);
-        inner.desired.exposures.remove(name);
+        if inner.desired.exposures.remove(name).is_some() {
+            *dirty = true;
+        }
         match old {
             Some(old) => {
                 old.cancel.cancel();
@@ -539,6 +872,7 @@ impl Daemon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn link(
         &self,
         inner: &mut Inner,
@@ -547,6 +881,7 @@ impl Daemon {
         service: String,
         listen: String,
         max_connections: Option<u32>,
+        dirty: &mut bool,
     ) -> Result<Value, ApiError> {
         api::validate_name("link", &name)?;
         api::validate_name("service", &service)?;
@@ -583,8 +918,8 @@ impl Daemon {
         let listener = match TcpListener::bind(listen_addr).await {
             Ok(l) => l,
             Err(e) => {
-                if same_addr {
-                    inner.desired.links.remove(&name);
+                if same_addr && inner.desired.links.remove(&name).is_some() {
+                    *dirty = true;
                 }
                 return Err(ApiError::new(
                     "listen_failed",
@@ -627,11 +962,19 @@ impl Daemon {
             },
         );
         inner.desired.links.insert(name, spec);
+        *dirty = true;
         Ok(json!({ "changed": true, "listen": bound.to_string() }))
     }
 
-    async fn unlink(&self, inner: &mut Inner, name: &str) -> Result<Value, ApiError> {
-        inner.desired.links.remove(name);
+    async fn unlink(
+        &self,
+        inner: &mut Inner,
+        name: &str,
+        dirty: &mut bool,
+    ) -> Result<Value, ApiError> {
+        if inner.desired.links.remove(name).is_some() {
+            *dirty = true;
+        }
         match inner.links.remove(name) {
             Some(old) => {
                 old.cancel.cancel();
@@ -644,9 +987,9 @@ impl Daemon {
     }
 
     async fn status(&self, inner: &Inner) -> Value {
-        let addr: EndpointAddr = self.endpoint().addr();
-        let home: Vec<Value> = self
-            .endpoint()
+        let endpoint = self.endpoint();
+        let addr: EndpointAddr = endpoint.addr();
+        let home: Vec<Value> = endpoint
             .home_relay_status()
             .get()
             .into_iter()
@@ -660,18 +1003,17 @@ impl Daemon {
             })
             .collect();
         let conns = self.fleet.connection_counts();
-        let fleet: Vec<Value> = self
-            .fleet
-            .snapshot()
+        let fleet_snapshot = self.fleet.snapshot();
+        let fleet: Vec<Value> = fleet_snapshot
             .keys()
             .map(|id| json!({ "id": id.to_string(), "connections": conns.get(id).copied().unwrap_or(0) }))
             .collect();
         let exposures: Vec<Value> = {
             let map = self.exposures.read().expect("exposures lock");
-            let mut names: Vec<_> = map.keys().cloned().collect();
-            names.sort();
+            let mut names: Vec<&str> = map.keys().map(String::as_str).collect();
+            names.sort_unstable();
             names
-                .iter()
+                .into_iter()
                 .map(|name| {
                     let e = &map[name];
                     let allowed_peers = e
@@ -681,39 +1023,45 @@ impl Daemon {
                         .keys()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>();
-                    let mut v = json!({
+                    json!({
                         "name": name,
                         "target": e.target.to_string(),
                         "max_connections": e.max_connections,
                         "allowed_peers": allowed_peers,
-                    });
-                    merge(&mut v, e.counters.json());
-                    v
+                        "bytes_sent": e.counters.bytes_sent.load(Ordering::Relaxed),
+                        "bytes_received": e.counters.bytes_received.load(Ordering::Relaxed),
+                        "connections_active": e.counters.connections_active.load(Ordering::Relaxed),
+                        "connections_total": e.counters.connections_total.load(Ordering::Relaxed),
+                        "connections_refused": e.counters.connections_refused.load(Ordering::Relaxed),
+                    })
                 })
                 .collect()
         };
-        let mut names: Vec<_> = inner.links.keys().cloned().collect();
-        names.sort();
+        let mut names: Vec<&str> = inner.links.keys().map(String::as_str).collect();
+        names.sort_unstable();
         let links: Vec<Value> = names
-            .iter()
+            .into_iter()
             .map(|name| {
                 let l = &inner.links[name];
-                let mut v = json!({
+                json!({
                     "name": name,
                     "peer": l.spec.peer,
-                    "peer_in_fleet": self.fleet.contains(&l.peer),
+                    "peer_in_fleet": fleet_snapshot.contains_key(&l.peer),
                     "service": l.spec.service,
                     "listen": l.spec.listen,
                     "bound": l.bound.to_string(),
                     "max_connections": l.spec.max_connections,
-                });
-                merge(&mut v, l.counters.json());
-                v
+                    "bytes_sent": l.counters.bytes_sent.load(Ordering::Relaxed),
+                    "bytes_received": l.counters.bytes_received.load(Ordering::Relaxed),
+                    "connections_active": l.counters.connections_active.load(Ordering::Relaxed),
+                    "connections_total": l.counters.connections_total.load(Ordering::Relaxed),
+                    "connections_refused": l.counters.connections_refused.load(Ordering::Relaxed),
+                })
             })
             .collect();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "endpoint_id": self.endpoint().id().to_string(),
+            "endpoint_id": endpoint.id().to_string(),
             "addr": api::addr_json(&addr),
             "relay": {
                 "mode": relay_mode_name(&inner.applied_relays),
@@ -741,6 +1089,8 @@ async fn bind_endpoint(
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS_PER_CONNECTION))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
+        .send_window(SEND_WINDOW)
         .build();
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
@@ -832,12 +1182,6 @@ fn relay_mode_name(relays: &BTreeMap<RelayUrl, Arc<RelayConfig>>) -> &'static st
         "direct_only"
     } else {
         "relays"
-    }
-}
-
-fn merge(into: &mut Value, from: Value) {
-    if let (Some(a), Value::Object(b)) = (into.as_object_mut(), from) {
-        a.extend(b);
     }
 }
 
@@ -1018,13 +1362,15 @@ async fn serve_authorized_stream(
             return;
         }
     };
-    let _ = tcp.set_nodelay(true);
+    if let Err(e) = tcp.set_nodelay(true) {
+        debug!(%service, target = %exposure.target, error = %e, "could not set TCP_NODELAY");
+    }
     if send.write_all(&[proxy::STATUS_OK]).await.is_err() {
         return;
     }
     let _active = ActiveGuard::new(exposure.counters.clone());
     let (tr, tw) = tcp.into_split();
-    if let Err(e) = proxy::splice(tr, tw, recv, send, &exposure.counters, idle).await {
+    if let Err(e) = proxy::splice(tr, tw, recv, send, &exposure.counters, idle, None).await {
         debug!(peer = %peer.fmt_short(), %service, error = %e, "stream ended");
     }
 }
@@ -1086,7 +1432,9 @@ async fn link_loop(ctx: LinkCtx) {
 }
 
 async fn forward(ctx: &LinkCtx, tcp: TcpStream) {
-    let _ = tcp.set_nodelay(true);
+    if let Err(e) = tcp.set_nodelay(true) {
+        debug!(link = %ctx.name, error = %e, "could not set TCP_NODELAY");
+    }
     let _active = ActiveGuard::new(ctx.counters.clone());
     let endpoint = ctx.endpoint.borrow().clone();
     let conn = match ctx.pool.get(&endpoint, &ctx.fleet, ctx.peer).await {
@@ -1117,9 +1465,8 @@ async fn forward(ctx: &LinkCtx, tcp: TcpStream) {
         return;
     }
     let (tr, tw) = tcp.into_split();
-    let gate = StatusGate::new(recv);
-    let answer = gate.answer();
-    let result = proxy::splice(tr, tw, gate, send, &ctx.counters, ctx.idle).await;
+    let answer = OnceLock::new();
+    let result = proxy::splice(tr, tw, recv, send, &ctx.counters, ctx.idle, Some(&answer)).await;
     match (answer.get().copied(), result) {
         (Some(proxy::STATUS_OK), Ok(())) => {}
         (Some(proxy::STATUS_OK), Err(e)) => {

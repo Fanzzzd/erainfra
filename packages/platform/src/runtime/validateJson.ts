@@ -69,7 +69,9 @@ export function checkJson(
         : `${path} matches no member of its union`;
     case "object": {
       if (!isObject(value)) return `${path} must be an object`;
-      for (const [name, { fieldType, optional }] of Object.entries(validator.value)) {
+      const fields = validator.value;
+      for (const name in fields) {
+        const { fieldType, optional } = fields[name];
         const v = value[name];
         if (v === undefined) {
           if (optional) continue;
@@ -78,18 +80,18 @@ export function checkJson(
         const err = checkJson(fieldType, v, `${path}.${name}`, tableOf);
         if (err) return err;
       }
-      for (const name of Object.keys(value)) {
-        if (!(name in validator.value) && value[name] !== undefined)
+      for (const name in value) {
+        if (!(name in fields) && value[name] !== undefined)
           return `${path}.${name} is not expected`;
       }
       return null;
     }
     case "record": {
       if (!isObject(value)) return `${path} must be an object`;
-      for (const [k, v] of Object.entries(value)) {
+      for (const k in value) {
         const keyErr = checkJson(validator.keys, k, `${path} key ${k}`, tableOf);
         if (keyErr) return keyErr;
-        const err = checkJson(validator.values.fieldType, v, `${path}.${k}`, tableOf);
+        const err = checkJson(validator.values.fieldType, value[k], `${path}.${k}`, tableOf);
         if (err) return err;
       }
       return null;

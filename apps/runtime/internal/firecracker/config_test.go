@@ -130,3 +130,18 @@ func TestDefaultPoolHeadroomIsReachableForTheSmallestSupportedPool(t *testing.T)
 		)
 	}
 }
+
+func TestConfigValidatesHugePagesMode(t *testing.T) {
+	for _, valid := range []string{"", "auto", "2m", "2M", "off"} {
+		cfg := DefaultConfig()
+		cfg.HugePages = valid
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("HugePages %q rejected: %v", valid, err)
+		}
+	}
+	cfg := DefaultConfig()
+	cfg.HugePages = "1g"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("unsupported HugePages mode \"1g\" was accepted")
+	}
+}

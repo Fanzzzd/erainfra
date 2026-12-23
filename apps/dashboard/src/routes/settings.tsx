@@ -4,11 +4,12 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery } from "convex/react";
 import { ConvexError } from "convex/values";
 import { BellRing, Check, Clipboard, KeyRound, Plus, Send, Trash2 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 
 import { ApiTokens } from "@/components/api-tokens";
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
+import { RelativeTime } from "@/components/relative-time";
 import { StatusDot, type Tone } from "@/components/status";
 import { TableRowsSkeleton } from "@/components/table-skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -46,7 +47,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { useNow } from "@/hooks/use-now";
 import { convexSiteUrl } from "@/lib/convex-site";
-import { formatAbsoluteTime, formatRelativeTime } from "@/lib/time";
+import { formatAbsoluteTime } from "@/lib/time";
 
 export const Route = createFileRoute("/settings")({ component: SettingsPage });
 
@@ -117,8 +118,40 @@ const INCIDENT_TONE: Record<Overview["incidents"][number]["status"], Tone> = {
   resolved: "success",
 };
 
+type Incident = Overview["incidents"][number];
+
+const IncidentRow = memo(function IncidentRow({ incident }: { incident: Incident }) {
+  return (
+    <TableRow>
+      <TableCell>
+        <span className="flex items-center gap-2 text-xs capitalize">
+          <StatusDot tone={INCIDENT_TONE[incident.status]} live={incident.status === "firing"} />
+          {incident.status}
+        </span>
+        {incident.status === "firing" && !incident.notified && (
+          <p className="mt-1 text-[10px] text-subtle-foreground">not notified</p>
+        )}
+      </TableCell>
+      <TableCell>
+        <p className="text-sm text-secondary-foreground">{incident.ruleName}</p>
+        <p className="font-mono text-[11px] text-muted-foreground">{incident.subject}</p>
+      </TableCell>
+      <TableCell className="whitespace-normal text-xs leading-5 text-muted-foreground">
+        {incident.summary}
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        <RelativeTime timestamp={incident.since} />
+        {incident.resolvedAt !== undefined && (
+          <p className="text-[10px] text-subtle-foreground">
+            <RelativeTime timestamp={incident.resolvedAt} prefix="resolved " showTitle={false} />
+          </p>
+        )}
+      </TableCell>
+    </TableRow>
+  );
+});
+
 function IncidentsCard({ incidents }: { incidents: Overview["incidents"] | undefined }) {
-  const now = useNow();
   return (
     <Card className="overflow-hidden">
       <CardHeader className="border-b">
@@ -151,45 +184,117 @@ function IncidentsCard({ incidents }: { incidents: Overview["incidents"] | undef
               </TableCell>
             </TableRow>
           ) : (
-            incidents.map((incident) => (
-              <TableRow key={incident._id}>
-                <TableCell>
-                  <span className="flex items-center gap-2 text-xs capitalize">
-                    <StatusDot
-                      tone={INCIDENT_TONE[incident.status]}
-                      live={incident.status === "firing"}
-                    />
-                    {incident.status}
-                  </span>
-                  {incident.status === "firing" && !incident.notified && (
-                    <p className="mt-1 text-[10px] text-subtle-foreground">not notified</p>
-                  )}
-                </TableCell>
-                <TableCell>
-                  <p className="text-sm text-secondary-foreground">{incident.ruleName}</p>
-                  <p className="font-mono text-[11px] text-muted-foreground">{incident.subject}</p>
-                </TableCell>
-                <TableCell className="whitespace-normal text-xs leading-5 text-muted-foreground">
-                  {incident.summary}
-                </TableCell>
-                <TableCell className="text-xs text-muted-foreground">
-                  <span title={formatAbsoluteTime(incident.since)}>
-                    {formatRelativeTime(incident.since, now)}
-                  </span>
-                  {incident.resolvedAt !== undefined && (
-                    <p className="text-[10px] text-subtle-foreground">
-                      resolved {formatRelativeTime(incident.resolvedAt, now)}
-                    </p>
-                  )}
-                </TableCell>
-              </TableRow>
-            ))
+            incidents.map((incident) => <IncidentRow key={incident._id} incident={incident} />)
           )}
         </TableBody>
       </Table>
     </Card>
   );
 }
+
+const RuleRow = memo(function RuleRow({
+  rule,
+  destinations,
+  destinationName,
+  onMute,
+  onToggleEnabled,
+  onDelete,
+}: {
+  rule: Rule;
+  destinations: Destination[];
+  destinationName: Map<Id<"alertDestinations">, string>;
+  onMute: (id: Id<"alertRules">, until: number | null) => void;
+  onToggleEnabled: (id: Id<"alertRules">, enabled: boolean) => void;
+  onDelete: (rule: Rule) => void;
+}) {
+  const now = useNow(rule.mutedUntil !== undefined ? 30_000 : 0);
+  const muted = rule.mutedUntil !== undefined && rule.mutedUntil > now;
+  const mutedTitle = useMemo(
+    () => (rule.mutedUntil !== undefined ? formatAbsoluteTime(rule.mutedUntil) : undefined),
+    [rule.mutedUntil],
+  );
+
+  return (
+    <TableRow>
+      <TableCell>
+        <p className="text-sm text-secondary-foreground">{rule.name}</p>
+        <p className="text-[11px] text-muted-foreground">{rule.description}</p>
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        {rule.profile ?? "Every Profile"}
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        <p>pending {rule.forMinutes}m</p>
+        <p>cooldown {rule.cooldownMinutes}m</p>
+      </TableCell>
+      <TableCell className="whitespace-normal text-xs text-muted-foreground">
+        {rule.destinationIds.length === 0
+          ? "Nowhere (dashboard and /metrics only)"
+          : rule.destinationIds.map((id) => destinationName.get(id) ?? "?").join(", ")}
+      </TableCell>
+      <TableCell>
+        <div className="flex flex-wrap gap-1">
+          {!rule.enabled ? (
+            <Badge variant="outline">off</Badge>
+          ) : rule.firing > 0 ? (
+            <Badge variant="destructive">{rule.firing} firing</Badge>
+          ) : rule.pending > 0 ? (
+            <Badge variant="warning">{rule.pending} pending</Badge>
+          ) : (
+            <Badge variant="success">ok</Badge>
+          )}
+          {muted && mutedTitle !== undefined && (
+            <Badge variant="outline" title={mutedTitle}>
+              muted
+            </Badge>
+          )}
+        </div>
+      </TableCell>
+      <TableCell>
+        <div className="flex justify-end gap-1.5">
+          <RuleDialog destinations={destinations} rule={rule} />
+          {muted ? (
+            <Button size="sm" variant="outline" onClick={() => onMute(rule._id, null)}>
+              Unmute
+            </Button>
+          ) : (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => onMute(rule._id, Date.now() + 60 * 60_000)}
+              >
+                Mute 1h
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => onMute(rule._id, Date.now() + 24 * 60 * 60_000)}
+              >
+                24h
+              </Button>
+            </>
+          )}
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onToggleEnabled(rule._id, !rule.enabled)}
+          >
+            {rule.enabled ? "Disable" : "Enable"}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={`Delete ${rule.name}`}
+            onClick={() => onDelete(rule)}
+          >
+            <Trash2 />
+          </Button>
+        </div>
+      </TableCell>
+    </TableRow>
+  );
+});
 
 function RulesCard({
   rules,
@@ -198,22 +303,51 @@ function RulesCard({
   rules: Rule[] | undefined;
   destinations: Destination[];
 }) {
-  const now = useNow();
   const setEnabled = useMutation(api.alerts.setRuleEnabled);
   const mute = useMutation(api.alerts.muteRule);
   const remove = useMutation(api.alerts.deleteRule);
-  const destinationName = new Map(destinations.map((item) => [item._id, item.name]));
+  const destinationName = useMemo(
+    () => new Map(destinations.map((item) => [item._id, item.name])),
+    [destinations],
+  );
 
-  async function deleteRule(rule: Rule) {
-    const confirmed = await confirmDestructive({
-      title: `Delete the rule "${rule.name}"?`,
-      description: "Its incidents are deleted with it.",
-      confirmLabel: "Delete",
-    });
-    if (confirmed) {
-      void runOrToast(() => remove({ id: rule._id }), "Could not delete the rule");
-    }
-  }
+  const onMute = useCallback(
+    (id: Id<"alertRules">, until: number | null) => {
+      void runOrToast(
+        () => mute({ id, until }),
+        until === null ? "Could not unmute" : "Could not mute",
+      );
+    },
+    [mute],
+  );
+
+  const onToggleEnabled = useCallback(
+    (id: Id<"alertRules">, enabled: boolean) => {
+      void runOrToast(() => setEnabled({ id, enabled }), "Could not change the rule");
+    },
+    [setEnabled],
+  );
+
+  const deleteRule = useCallback(
+    async (rule: Rule) => {
+      const confirmed = await confirmDestructive({
+        title: `Delete the rule "${rule.name}"?`,
+        description: "Its incidents are deleted with it.",
+        confirmLabel: "Delete",
+      });
+      if (confirmed) {
+        void runOrToast(() => remove({ id: rule._id }), "Could not delete the rule");
+      }
+    },
+    [remove],
+  );
+
+  const onDelete = useCallback(
+    (rule: Rule) => {
+      void deleteRule(rule);
+    },
+    [deleteRule],
+  );
 
   return (
     <Card className="overflow-hidden">
@@ -252,113 +386,17 @@ function RulesCard({
               </TableCell>
             </TableRow>
           ) : (
-            rules.map((rule) => {
-              const muted = rule.mutedUntil !== undefined && rule.mutedUntil > now;
-              return (
-                <TableRow key={rule._id}>
-                  <TableCell>
-                    <p className="text-sm text-secondary-foreground">{rule.name}</p>
-                    <p className="text-[11px] text-muted-foreground">{rule.description}</p>
-                  </TableCell>
-                  <TableCell className="text-xs text-muted-foreground">
-                    {rule.profile ?? "Every Profile"}
-                  </TableCell>
-                  <TableCell className="text-xs text-muted-foreground">
-                    <p>pending {rule.forMinutes}m</p>
-                    <p>cooldown {rule.cooldownMinutes}m</p>
-                  </TableCell>
-                  <TableCell className="whitespace-normal text-xs text-muted-foreground">
-                    {rule.destinationIds.length === 0
-                      ? "Nowhere (dashboard and /metrics only)"
-                      : rule.destinationIds.map((id) => destinationName.get(id) ?? "?").join(", ")}
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex flex-wrap gap-1">
-                      {!rule.enabled ? (
-                        <Badge variant="outline">off</Badge>
-                      ) : rule.firing > 0 ? (
-                        <Badge variant="destructive">{rule.firing} firing</Badge>
-                      ) : rule.pending > 0 ? (
-                        <Badge variant="warning">{rule.pending} pending</Badge>
-                      ) : (
-                        <Badge variant="success">ok</Badge>
-                      )}
-                      {muted && rule.mutedUntil !== undefined && (
-                        <Badge variant="outline" title={formatAbsoluteTime(rule.mutedUntil)}>
-                          muted
-                        </Badge>
-                      )}
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex justify-end gap-1.5">
-                      <RuleDialog destinations={destinations} rule={rule} />
-                      {muted ? (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() =>
-                            void runOrToast(
-                              () => mute({ id: rule._id, until: null }),
-                              "Could not unmute",
-                            )
-                          }
-                        >
-                          Unmute
-                        </Button>
-                      ) : (
-                        <>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() =>
-                              void runOrToast(
-                                () => mute({ id: rule._id, until: Date.now() + 60 * 60_000 }),
-                                "Could not mute",
-                              )
-                            }
-                          >
-                            Mute 1h
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() =>
-                              void runOrToast(
-                                () => mute({ id: rule._id, until: Date.now() + 24 * 60 * 60_000 }),
-                                "Could not mute",
-                              )
-                            }
-                          >
-                            24h
-                          </Button>
-                        </>
-                      )}
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          void runOrToast(
-                            () => setEnabled({ id: rule._id, enabled: !rule.enabled }),
-                            "Could not change the rule",
-                          )
-                        }
-                      >
-                        {rule.enabled ? "Disable" : "Enable"}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`Delete ${rule.name}`}
-                        onClick={() => void deleteRule(rule)}
-                      >
-                        <Trash2 />
-                      </Button>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              );
-            })
+            rules.map((rule) => (
+              <RuleRow
+                key={rule._id}
+                rule={rule}
+                destinations={destinations}
+                destinationName={destinationName}
+                onMute={onMute}
+                onToggleEnabled={onToggleEnabled}
+                onDelete={onDelete}
+              />
+            ))
           )}
         </TableBody>
       </Table>
@@ -448,16 +486,52 @@ function Field({ label, id, children }: { label: string; id: string; children: R
 }
 
 function RuleDialog({ destinations, rule }: { destinations: Destination[]; rule?: Rule }) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        {rule === undefined ? (
+          <Button size="sm">
+            <Plus />
+            Add rule
+          </Button>
+        ) : (
+          <Button size="sm" variant="outline">
+            Edit
+          </Button>
+        )}
+      </DialogTrigger>
+      {open && (
+        <RuleDialogContent destinations={destinations} rule={rule} onClose={() => setOpen(false)} />
+      )}
+    </Dialog>
+  );
+}
+
+/**
+ * Mounted only while the dialog is open so closed rule rows do not each open a live
+ * `api.profiles.list` subscription or allocate form state on every fleet heartbeat.
+ */
+function RuleDialogContent({
+  destinations,
+  rule,
+  onClose,
+}: {
+  destinations: Destination[];
+  rule?: Rule;
+  onClose: () => void;
+}) {
   const profiles = useQuery(api.profiles.list);
   const create = useMutation(api.alerts.createRule);
   const update = useMutation(api.alerts.updateRule);
-  const [open, setOpen] = useState(false);
   const [name, setName] = useState(rule?.name ?? "");
   const [kind, setKind] = useState<ConditionKind>(rule?.condition.kind ?? "worker-offline");
   const [form, setForm] = useState<ConditionForm>(() => conditionForm(rule?.condition));
   const [profile, setProfile] = useState(rule?.profile ?? "");
   const [forMinutes, setForMinutes] = useState(String(rule?.forMinutes ?? 0));
   const [cooldownMinutes, setCooldownMinutes] = useState(String(rule?.cooldownMinutes ?? 30));
+  // A new rule notifies every destination unless the operator unticks one.
   const [selected, setSelected] = useState<Set<Id<"alertDestinations">>>(
     () => new Set(rule?.destinationIds ?? destinations.map((item) => item._id)),
   );
@@ -488,7 +562,7 @@ function RuleDialog({ destinations, rule }: { destinations: Destination[]; rule?
     try {
       if (rule === undefined) await create(fields);
       else await update({ id: rule._id, ...fields });
-      setOpen(false);
+      onClose();
     } catch (caught) {
       setError(errorMessage(caught, "Could not save the rule"));
     } finally {
@@ -508,181 +582,282 @@ function RuleDialog({ destinations, rule }: { destinations: Destination[]; rule?
   );
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        if (!next) return;
-        setError(undefined);
-        // A new rule notifies every destination unless the operator unticks one.
-        if (rule === undefined) setSelected(new Set(destinations.map((item) => item._id)));
-      }}
-    >
-      <DialogTrigger asChild>
-        {rule === undefined ? (
-          <Button size="sm">
-            <Plus />
-            Add rule
-          </Button>
-        ) : (
-          <Button size="sm" variant="outline">
-            Edit
-          </Button>
-        )}
-      </DialogTrigger>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{rule === undefined ? "Add alert rule" : `Edit ${rule.name}`}</DialogTitle>
-          <DialogDescription>
-            Evaluated every minute against what the control plane knows about the fleet.
-          </DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <Field label="Condition" id="rule-kind">
-            <select
-              id="rule-kind"
-              className={inputClass}
-              value={kind}
-              onChange={(event) => changeKind(event.target.value as ConditionKind)}
-            >
-              {CONDITION_ORDER.map((item) => (
-                <option key={item} value={item}>
-                  {CONDITION_LABEL[item]}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <div className="grid grid-cols-2 gap-3">
-            {kind === "worker-offline" && number("minutes", "No heartbeat for (minutes)")}
-            {kind === "queue-backlog" && number("minutes", "Oldest queued for (minutes)")}
-            {kind === "attempt-duration" && number("minutes", "Running longer than (minutes)")}
-            {kind === "controller-silent" &&
-              number("minutes", "No listening controller for (minutes)")}
-            {kind === "node-commands-blocked" && number("minutes", "Blocked for (minutes)")}
-            {kind === "node-offline" && number("minutes", "No heartbeat for (minutes)")}
-            {kind === "consecutive-failures" && number("count", "Failed Attempts in a row")}
-            {kind === "failure-rate" && (
-              <>
-                {number("percent", "Failure rate at least (%)")}
-                {number("windowMinutes", "Over the last (minutes)")}
-                {number("minAttempts", "Once at least (Attempts)")}
-              </>
-            )}
-          </div>
-          <Field label="Name" id="rule-name">
-            <Input id="rule-name" value={name} onChange={(event) => setName(event.target.value)} />
-          </Field>
-          <Field label="Profile" id="rule-profile">
-            <select
-              id="rule-profile"
-              className={inputClass}
-              value={profile}
-              onChange={(event) => setProfile(event.target.value)}
-            >
-              <option value="">Every Profile</option>
-              {profiles?.map((item) => (
-                <option key={item._id} value={item.name}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Pending before firing (minutes)" id="rule-for">
-              <Input
-                id="rule-for"
-                inputMode="numeric"
-                value={forMinutes}
-                onChange={(event) => setForMinutes(event.target.value)}
-              />
-            </Field>
-            <Field label="Cooldown between notices (minutes)" id="rule-cooldown">
-              <Input
-                id="rule-cooldown"
-                inputMode="numeric"
-                value={cooldownMinutes}
-                onChange={(event) => setCooldownMinutes(event.target.value)}
-              />
-            </Field>
-          </div>
-          <fieldset className="space-y-2">
-            <legend className="text-xs font-medium">Notify</legend>
-            {destinations.length === 0 ? (
-              <p className="text-xs text-muted-foreground">
-                No destinations yet. The rule still opens incidents here and in /metrics.
-              </p>
-            ) : (
-              destinations.map((destination) => (
-                <label
-                  key={destination._id}
-                  className="flex items-center gap-2 text-sm text-secondary-foreground"
-                >
-                  <input
-                    type="checkbox"
-                    checked={selected.has(destination._id)}
-                    onChange={(event) => {
-                      const next = new Set(selected);
-                      if (event.target.checked) next.add(destination._id);
-                      else next.delete(destination._id);
-                      setSelected(next);
-                    }}
-                  />
-                  {destination.name}
-                  <span className="text-xs text-muted-foreground">{destination.kind}</span>
-                </label>
-              ))
-            )}
-          </fieldset>
-          {error !== undefined && (
-            <Alert variant="destructive">
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
+    <DialogContent className="sm:max-w-lg">
+      <DialogHeader>
+        <DialogTitle>{rule === undefined ? "Add alert rule" : `Edit ${rule.name}`}</DialogTitle>
+        <DialogDescription>
+          Evaluated every minute against what the control plane knows about the fleet.
+        </DialogDescription>
+      </DialogHeader>
+      <div className="space-y-4">
+        <Field label="Condition" id="rule-kind">
+          <select
+            id="rule-kind"
+            className={inputClass}
+            value={kind}
+            onChange={(event) => changeKind(event.target.value as ConditionKind)}
+          >
+            {CONDITION_ORDER.map((item) => (
+              <option key={item} value={item}>
+                {CONDITION_LABEL[item]}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <div className="grid grid-cols-2 gap-3">
+          {kind === "worker-offline" && number("minutes", "No heartbeat for (minutes)")}
+          {kind === "queue-backlog" && number("minutes", "Oldest queued for (minutes)")}
+          {kind === "attempt-duration" && number("minutes", "Running longer than (minutes)")}
+          {kind === "controller-silent" &&
+            number("minutes", "No listening controller for (minutes)")}
+          {kind === "node-commands-blocked" && number("minutes", "Blocked for (minutes)")}
+          {kind === "node-offline" && number("minutes", "No heartbeat for (minutes)")}
+          {kind === "consecutive-failures" && number("count", "Failed Attempts in a row")}
+          {kind === "failure-rate" && (
+            <>
+              {number("percent", "Failure rate at least (%)")}
+              {number("windowMinutes", "Over the last (minutes)")}
+              {number("minAttempts", "Once at least (Attempts)")}
+            </>
           )}
         </div>
-        <DialogFooter>
-          <Button type="button" disabled={pending} onClick={() => void submit()}>
-            {pending ? "Saving…" : rule === undefined ? "Add rule" : "Save"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        <Field label="Name" id="rule-name">
+          <Input id="rule-name" value={name} onChange={(event) => setName(event.target.value)} />
+        </Field>
+        <Field label="Profile" id="rule-profile">
+          <select
+            id="rule-profile"
+            className={inputClass}
+            value={profile}
+            onChange={(event) => setProfile(event.target.value)}
+          >
+            <option value="">Every Profile</option>
+            {profiles?.map((item) => (
+              <option key={item._id} value={item.name}>
+                {item.name}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Pending before firing (minutes)" id="rule-for">
+            <Input
+              id="rule-for"
+              inputMode="numeric"
+              value={forMinutes}
+              onChange={(event) => setForMinutes(event.target.value)}
+            />
+          </Field>
+          <Field label="Cooldown between notices (minutes)" id="rule-cooldown">
+            <Input
+              id="rule-cooldown"
+              inputMode="numeric"
+              value={cooldownMinutes}
+              onChange={(event) => setCooldownMinutes(event.target.value)}
+            />
+          </Field>
+        </div>
+        <fieldset className="space-y-2">
+          <legend className="text-xs font-medium">Notify</legend>
+          {destinations.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              No destinations yet. The rule still opens incidents here and in /metrics.
+            </p>
+          ) : (
+            destinations.map((destination) => (
+              <label
+                key={destination._id}
+                className="flex items-center gap-2 text-sm text-secondary-foreground"
+              >
+                <input
+                  type="checkbox"
+                  checked={selected.has(destination._id)}
+                  onChange={(event) => {
+                    const next = new Set(selected);
+                    if (event.target.checked) next.add(destination._id);
+                    else next.delete(destination._id);
+                    setSelected(next);
+                  }}
+                />
+                {destination.name}
+                <span className="text-xs text-muted-foreground">{destination.kind}</span>
+              </label>
+            ))
+          )}
+        </fieldset>
+        {error !== undefined && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+      </div>
+      <DialogFooter>
+        <Button type="button" disabled={pending} onClick={() => void submit()}>
+          {pending ? "Saving…" : rule === undefined ? "Add rule" : "Save"}
+        </Button>
+      </DialogFooter>
+    </DialogContent>
   );
 }
 
+const DestinationRow = memo(function DestinationRow({
+  destination,
+  onTest,
+  onRotate,
+  onToggleEnabled,
+  onDelete,
+}: {
+  destination: Destination;
+  onTest: (id: Id<"alertDestinations">) => void;
+  onRotate: (destination: Destination) => void;
+  onToggleEnabled: (id: Id<"alertDestinations">, enabled: boolean) => void;
+  onDelete: (destination: Destination) => void;
+}) {
+  const last = destination.lastDelivery;
+  return (
+    <TableRow>
+      <TableCell>
+        <p className="text-sm text-secondary-foreground">{destination.name}</p>
+        <div className="mt-1 flex gap-1">
+          <Badge variant="outline">{destination.kind}</Badge>
+          {destination.signed && <Badge variant="outline">signed</Badge>}
+          {!destination.enabled && <Badge variant="warning">disabled</Badge>}
+        </div>
+      </TableCell>
+      <TableCell className="font-mono text-[11px] text-muted-foreground">
+        {destination.urlHint}
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        {last === undefined ? (
+          "Never"
+        ) : (
+          <>
+            <span className="flex items-center gap-2">
+              <StatusDot
+                tone={
+                  last.status === "delivered"
+                    ? "success"
+                    : last.status === "failed"
+                      ? "destructive"
+                      : "warning"
+                }
+                live={last.status === "pending"}
+              />
+              {last.event} {last.status}{" "}
+              <RelativeTime timestamp={last.createdAt} showTitle={false} />
+            </span>
+            {last.lastError !== undefined && last.status !== "delivered" && (
+              <p className="mt-1 text-[10px] text-destructive">
+                {last.lastError} (attempt {last.attempts})
+              </p>
+            )}
+          </>
+        )}
+      </TableCell>
+      <TableCell>
+        <div className="flex justify-end gap-1.5">
+          <Button size="sm" variant="outline" onClick={() => onTest(destination._id)}>
+            <Send />
+            Test
+          </Button>
+          <ReplaceUrlDialog destination={destination} />
+          {destination.kind === "webhook" && (
+            <Button size="sm" variant="outline" onClick={() => onRotate(destination)}>
+              <KeyRound />
+              Rotate
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onToggleEnabled(destination._id, !destination.enabled)}
+          >
+            {destination.enabled ? "Disable" : "Enable"}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={`Delete ${destination.name}`}
+            onClick={() => onDelete(destination)}
+          >
+            <Trash2 />
+          </Button>
+        </div>
+      </TableCell>
+    </TableRow>
+  );
+});
+
 function DestinationsCard({ destinations }: { destinations: Destination[] | undefined }) {
-  const now = useNow();
   const sendTest = useMutation(api.alerts.sendTest);
   const update = useMutation(api.alerts.updateDestination);
   const rotate = useMutation(api.alerts.rotateSigningSecret);
   const remove = useMutation(api.alerts.deleteDestination);
   const [revealed, setRevealed] = useState<{ name: string; secret: string }>();
 
-  async function rotateSecret(destination: Destination) {
-    const confirmed = await confirmDestructive({
-      title: `Rotate the signing secret for ${destination.name}?`,
-      description: "The old secret stops working at once.",
-      confirmLabel: "Rotate",
-    });
-    if (confirmed) {
+  const onTest = useCallback(
+    (id: Id<"alertDestinations">) => {
       void runOrToast(async () => {
-        const result = await rotate({ id: destination._id });
-        setRevealed({
-          name: destination.name,
-          secret: result.signingSecret,
-        });
-      }, "Could not rotate the secret");
-    }
-  }
+        await sendTest({ id });
+        toast.success("Test notification queued");
+      }, "Could not queue a test");
+    },
+    [sendTest],
+  );
 
-  async function deleteDestination(destination: Destination) {
-    const confirmed = await confirmDestructive({
-      title: `Delete the destination "${destination.name}"?`,
-      confirmLabel: "Delete",
-    });
-    if (confirmed) {
-      void runOrToast(() => remove({ id: destination._id }), "Could not delete the destination");
-    }
-  }
+  const onToggleEnabled = useCallback(
+    (id: Id<"alertDestinations">, enabled: boolean) => {
+      void runOrToast(() => update({ id, enabled }), "Could not change the destination");
+    },
+    [update],
+  );
+
+  const rotateSecret = useCallback(
+    async (destination: Destination) => {
+      const confirmed = await confirmDestructive({
+        title: `Rotate the signing secret for ${destination.name}?`,
+        description: "The old secret stops working at once.",
+        confirmLabel: "Rotate",
+      });
+      if (confirmed) {
+        void runOrToast(async () => {
+          const result = await rotate({ id: destination._id });
+          setRevealed({
+            name: destination.name,
+            secret: result.signingSecret,
+          });
+        }, "Could not rotate the secret");
+      }
+    },
+    [rotate],
+  );
+
+  const onRotate = useCallback(
+    (destination: Destination) => {
+      void rotateSecret(destination);
+    },
+    [rotateSecret],
+  );
+
+  const deleteDestination = useCallback(
+    async (destination: Destination) => {
+      const confirmed = await confirmDestructive({
+        title: `Delete the destination "${destination.name}"?`,
+        confirmLabel: "Delete",
+      });
+      if (confirmed) {
+        void runOrToast(() => remove({ id: destination._id }), "Could not delete the destination");
+      }
+    },
+    [remove],
+  );
+
+  const onDelete = useCallback(
+    (destination: Destination) => {
+      void deleteDestination(destination);
+    },
+    [deleteDestination],
+  );
 
   return (
     <Card className="overflow-hidden">
@@ -729,98 +904,16 @@ function DestinationsCard({ destinations }: { destinations: Destination[] | unde
               </TableCell>
             </TableRow>
           ) : (
-            destinations.map((destination) => {
-              const last = destination.lastDelivery;
-              return (
-                <TableRow key={destination._id}>
-                  <TableCell>
-                    <p className="text-sm text-secondary-foreground">{destination.name}</p>
-                    <div className="mt-1 flex gap-1">
-                      <Badge variant="outline">{destination.kind}</Badge>
-                      {destination.signed && <Badge variant="outline">signed</Badge>}
-                      {!destination.enabled && <Badge variant="warning">disabled</Badge>}
-                    </div>
-                  </TableCell>
-                  <TableCell className="font-mono text-[11px] text-muted-foreground">
-                    {destination.urlHint}
-                  </TableCell>
-                  <TableCell className="text-xs text-muted-foreground">
-                    {last === undefined ? (
-                      "Never"
-                    ) : (
-                      <>
-                        <span className="flex items-center gap-2">
-                          <StatusDot
-                            tone={
-                              last.status === "delivered"
-                                ? "success"
-                                : last.status === "failed"
-                                  ? "destructive"
-                                  : "warning"
-                            }
-                            live={last.status === "pending"}
-                          />
-                          {last.event} {last.status} {formatRelativeTime(last.createdAt, now)}
-                        </span>
-                        {last.lastError !== undefined && last.status !== "delivered" && (
-                          <p className="mt-1 text-[10px] text-destructive">
-                            {last.lastError} (attempt {last.attempts})
-                          </p>
-                        )}
-                      </>
-                    )}
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex justify-end gap-1.5">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          void runOrToast(async () => {
-                            await sendTest({ id: destination._id });
-                            toast.success("Test notification queued");
-                          }, "Could not queue a test")
-                        }
-                      >
-                        <Send />
-                        Test
-                      </Button>
-                      <ReplaceUrlDialog destination={destination} />
-                      {destination.kind === "webhook" && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => void rotateSecret(destination)}
-                        >
-                          <KeyRound />
-                          Rotate
-                        </Button>
-                      )}
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          void runOrToast(
-                            () => update({ id: destination._id, enabled: !destination.enabled }),
-                            "Could not change the destination",
-                          )
-                        }
-                      >
-                        {destination.enabled ? "Disable" : "Enable"}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`Delete ${destination.name}`}
-                        onClick={() => void deleteDestination(destination)}
-                      >
-                        <Trash2 />
-                      </Button>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              );
-            })
+            destinations.map((destination) => (
+              <DestinationRow
+                key={destination._id}
+                destination={destination}
+                onTest={onTest}
+                onRotate={onRotate}
+                onToggleEnabled={onToggleEnabled}
+                onDelete={onDelete}
+              />
+            ))
           )}
         </TableBody>
       </Table>

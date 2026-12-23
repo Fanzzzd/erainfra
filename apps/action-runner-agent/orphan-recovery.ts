@@ -1,11 +1,14 @@
-import { stat } from "node:fs/promises";
-
 import { execa } from "execa";
 
-import { dualEnv, runtimeBinary } from "./dual-env.ts";
+import { runtimeBinary } from "./dual-env.ts";
 import type { ProfileSpec } from "./readiness.js";
+import {
+  callRuntimeSocket,
+  isRuntimeSocket,
+  RuntimeSocketError,
+  runtimeSocketPath,
+} from "./runtime-socket.ts";
 
-const DEFAULT_RUNTIME_SOCKET = "/run/runner-center/runtime.sock";
 const RECOVERY_TIMEOUT_MS = 5 * 60_000;
 
 type RecoveryOptions = {
@@ -18,18 +21,20 @@ type RecoveryOptions = {
   ) => Promise<unknown>;
 };
 
-function runtimeSocketPath() {
-  return dualEnv("RC_RUNTIME_SOCKET")?.trim() || DEFAULT_RUNTIME_SOCKET;
-}
-
-async function isSocket(path: string) {
-  try {
-    return (await stat(path)).isSocket();
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return false;
-    throw error;
+/**
+ * True only when at least one previously live Attempt/Experiment ID disappeared
+ * from the control plane's authoritative live set (shrunk or replaced). Pure
+ * additive live-set growth creates no orphans and must not stall claims behind
+ * a privileged runtime recovery pass.
+ */
+export function hasRemovedLiveIds(
+  previous: ReadonlySet<string>,
+  next: ReadonlySet<string>,
+): boolean {
+  for (const id of previous) {
+    if (!next.has(id)) return true;
   }
+  return false;
 }
 
 /**
@@ -47,14 +52,26 @@ export async function recoverFirecrackerOrphans(
   if ((options.platform ?? process.platform) !== "linux") return false;
 
   const socket = runtimeSocketPath();
-  if (!(await (options.socketAvailable ?? isSocket)(socket))) return false;
+  if (!(await (options.socketAvailable ?? isRuntimeSocket)(socket))) return false;
 
   const live = [...new Set(liveAttemptIds)];
   const binary = runtimeBinary();
-  await (options.run ?? execa)(binary, ["recover"], {
-    input: JSON.stringify(live),
-    timeout: RECOVERY_TIMEOUT_MS,
-  });
+  if (options.run !== undefined) {
+    await options.run(binary, ["recover"], {
+      input: JSON.stringify(live),
+      timeout: RECOVERY_TIMEOUT_MS,
+    });
+  } else {
+    try {
+      await callRuntimeSocket(socket, "/v1/recover", { liveAttemptIds: live }, RECOVERY_TIMEOUT_MS);
+    } catch (error) {
+      if (!(error instanceof RuntimeSocketError) || !error.fallbackEligible) throw error;
+      await execa(binary, ["recover"], {
+        input: JSON.stringify(live),
+        timeout: RECOVERY_TIMEOUT_MS,
+      });
+    }
+  }
   const firecrackerProfiles = profiles.filter((profile) => profile.executor === "firecracker");
   console.log(
     `Firecracker recovery: preserved ${live.length} server-live execution(s); ` +

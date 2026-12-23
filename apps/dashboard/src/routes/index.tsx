@@ -14,10 +14,11 @@ import {
   ShieldCheck,
   UserPlus,
 } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
+import { RelativeTime } from "@/components/relative-time";
 import { StatusDot } from "@/components/status";
 import { TableRowsSkeleton } from "@/components/table-skeleton";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -93,12 +94,10 @@ type MachineRole = "worker" | "node";
 
 function MachinesPage() {
   const machines = useQuery(api.machines.list);
-  const attempts = useQuery(api.attempts.list);
   const profiles = useQuery(api.profiles.list);
   const activity = useQuery(api.profiles.activity);
   const controllers = useQuery(api.profiles.controllers);
   const createRegistrationToken = useMutation(api.machines.createRegistrationToken);
-  const now = useNow();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [role, setRole] = useState<MachineRole>("worker");
   const [installOs, setInstallOs] = useState<InstallOs>("posix");
@@ -107,20 +106,24 @@ function MachinesPage() {
   const [registration, setRegistration] = useState<RegistrationCommand>();
   const [copiedCommand, setCopiedCommand] = useState<string>();
 
-  const summary = useMemo(() => {
-    const list = machines ?? [];
-    const startOfToday = new Date(now);
-    startOfToday.setHours(0, 0, 0, 0);
+  const activityByProfile = useMemo(() => {
+    const map = new Map<string, ProfileActivity>();
+    if (activity !== undefined) {
+      for (const entry of activity) map.set(entry.name, entry);
+    }
+    return map;
+  }, [activity]);
 
-    return {
-      online: list.filter((machine) => isMachineOnline(machine.lastSeen, now)).length,
-      totalMachines: list.length,
-      usedSlots: list.reduce((total, machine) => total + machine.usedSlots, 0),
-      totalSlots: list.reduce((total, machine) => total + machine.maxSlots, 0),
-      runsToday:
-        attempts?.filter((attempt) => attempt.createdAt >= startOfToday.getTime()).length ?? 0,
-    };
-  }, [attempts, machines, now]);
+  const controllersByProfile = useMemo(() => {
+    if (controllers === undefined) return undefined;
+    const map = new Map<string, ControllerRow[]>();
+    for (const row of controllers) {
+      const existing = map.get(row.profile);
+      if (existing === undefined) map.set(row.profile, [row]);
+      else existing.push(row);
+    }
+    return map;
+  }, [controllers]);
 
   const connectedMachine = useMemo(() => {
     if (registration === undefined || machines === undefined) return undefined;
@@ -253,10 +256,7 @@ function MachinesPage() {
                           <span className="text-sm font-medium text-secondary-foreground">
                             Run on the new machine
                           </span>
-                          <span className="text-[11px] text-warning">
-                            Expires in{" "}
-                            {Math.max(0, Math.ceil((registration.expiresAt - now) / 60_000))} min
-                          </span>
+                          <RegistrationCountdown expiresAt={registration.expiresAt} />
                         </div>
                         {/* One registration token, two installer bodies. The token is the same
                             either way, so switching here re-renders the command and never spends a
@@ -309,28 +309,10 @@ function MachinesPage() {
                         )}
                       </div>
 
-                      {connectedMachine ? (
-                        <Alert variant="success">
-                          <Check />
-                          <AlertTitle>{connectedMachine.name} connected</AlertTitle>
-                          <AlertDescription>
-                            The machine is registered and will report online after its first
-                            heartbeat.
-                          </AlertDescription>
-                        </Alert>
-                      ) : now >= registration.expiresAt ? (
-                        <Alert variant="warning">
-                          <AlertTitle>This command has expired</AlertTitle>
-                          <AlertDescription>
-                            Generate a new command before installing.
-                          </AlertDescription>
-                        </Alert>
-                      ) : (
-                        <div className="flex items-center gap-3 rounded-md border border-border bg-muted p-3 text-sm text-secondary-foreground">
-                          <StatusDot tone="success" live />
-                          Waiting for machine…
-                        </div>
-                      )}
+                      <RegistrationWaitStatus
+                        connectedMachineName={connectedMachine?.name}
+                        expiresAt={registration.expiresAt}
+                      />
 
                       <details className="rounded-md border border-border bg-muted px-3 py-2.5 text-xs text-muted-foreground">
                         <summary className="cursor-pointer select-none font-medium text-secondary-foreground">
@@ -376,56 +358,24 @@ function MachinesPage() {
               <Button type="button" variant="outline" onClick={() => changeDialog(false)}>
                 {connectedMachine && role === "worker" ? "Done" : "Cancel"}
               </Button>
-              {role === "worker" && (error || (registration && now >= registration.expiresAt)) && (
-                <Button
-                  type="button"
-                  onClick={() => void beginRegistration()}
-                  disabled={submitting}
-                >
-                  Generate new command
-                </Button>
+              {role === "worker" && (
+                <RegistrationFooterActions
+                  error={error}
+                  registration={registration}
+                  connected={connectedMachine !== undefined}
+                  submitting={submitting}
+                  installOs={installOs}
+                  copiedCommand={copiedCommand}
+                  onRegenerate={() => void beginRegistration()}
+                  onCopy={(command) => void copyCommand(command)}
+                />
               )}
-              {role === "worker" &&
-                registration &&
-                !connectedMachine &&
-                now < registration.expiresAt && (
-                  <Button
-                    type="button"
-                    onClick={() => void copyCommand(registration.commands[installOs])}
-                  >
-                    {copiedCommand === registration.commands[installOs] ? <Check /> : <Clipboard />}
-                    {copiedCommand === registration.commands[installOs]
-                      ? "Copied"
-                      : `Copy the ${INSTALL_OS_LABEL[installOs]} command`}
-                  </Button>
-                )}
             </DialogFooter>
           </DialogContent>
         </Dialog>
       </PageHeader>
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <StatTile
-          label="Machines online"
-          value={machines === undefined ? undefined : `${summary.online}/${summary.totalMachines}`}
-          detail={
-            machines === undefined
-              ? "Loading fleet"
-              : `${summary.totalMachines} registered ${summary.totalMachines === 1 ? "host" : "hosts"}`
-          }
-          live
-        />
-        <StatTile
-          label="Slots in use"
-          value={machines === undefined ? undefined : `${summary.usedSlots}/${summary.totalSlots}`}
-          detail="Concurrent runner capacity"
-        />
-        <StatTile
-          label="Runs today"
-          value={attempts === undefined ? undefined : String(summary.runsToday)}
-          detail="Scale-set Attempts since midnight"
-        />
-      </div>
+      <FleetSummaryTiles machines={machines} />
 
       <Card className="overflow-hidden">
         <CardHeader className="border-b">
@@ -471,16 +421,12 @@ function MachinesPage() {
                 <ProfileRow
                   key={profile._id}
                   profile={profile}
-                  activity={activity?.find((entry) => entry.name === profile.name)}
-                  controller={
-                    controllers === undefined
+                  activity={activityByProfile.get(profile.name)}
+                  controllers={
+                    controllersByProfile === undefined
                       ? undefined
-                      : controllerLiveness(
-                          controllers.filter((row) => row.profile === profile.name),
-                          now,
-                        )
+                      : (controllersByProfile.get(profile.name) ?? EMPTY_CONTROLLERS)
                   }
-                  now={now}
                 />
               ))
             )}
@@ -540,100 +486,7 @@ function MachinesPage() {
                 </TableCell>
               </TableRow>
             ) : (
-              machines.map((machine) => {
-                const online = isMachineOnline(machine.lastSeen, now);
-                const slotPercent = Math.min(
-                  100,
-                  Math.max(0, (machine.usedSlots / machine.maxSlots) * 100),
-                );
-
-                return (
-                  <TableRow key={machine._id}>
-                    <TableCell>
-                      <MachineStatus online={online} />
-                    </TableCell>
-                    <TableCell>
-                      <div className="font-medium text-foreground">{machine.name}</div>
-                      {machine.arch && (
-                        <div className="mt-0.5 text-[10px] text-subtle-foreground">
-                          {machine.arch}
-                          {machine.cpus && ` · ${machine.cpus} CPU`}
-                          {machine.memoryMiB && ` · ${formatMemory(machine.memoryMiB)}`}
-                        </div>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant="outline" className="font-mono">
-                        {formatOs(machine.os)}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      <ProfileReadiness readiness={machine.readiness} />
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-3">
-                        <span className="tabular-nums w-7 text-secondary-foreground">
-                          {machine.usedSlots}/{machine.maxSlots}
-                        </span>
-                        <div
-                          className="h-1 w-12 overflow-hidden rounded-full bg-accent"
-                          role="progressbar"
-                          aria-label={`${machine.usedSlots} of ${machine.maxSlots} slots in use`}
-                          aria-valuemin={0}
-                          aria-valuemax={machine.maxSlots}
-                          aria-valuenow={machine.usedSlots}
-                        >
-                          <div
-                            className={cn(
-                              "h-full rounded-full",
-                              machine.usedSlots >= machine.maxSlots
-                                ? "bg-warning"
-                                : "bg-muted-foreground",
-                            )}
-                            style={{ width: `${slotPercent}%` }}
-                          />
-                        </div>
-                      </div>
-                      {machine.recommendedSlots !== undefined && (
-                        <p className="mt-1 text-[10px] text-subtle-foreground">
-                          {machine.slotPolicy === "fixed" ? "fixed" : "auto"} · configured{" "}
-                          {machine.configuredSlots ?? "auto"} · resource{" "}
-                          {machine.resourceRecommendedSlots ?? machine.recommendedSlots} ·
-                          recommended {machine.recommendedSlots} · effective {machine.maxSlots}
-                        </p>
-                      )}
-                      {machine.benchmark && (
-                        <p
-                          className="mt-1 text-[10px] text-subtle-foreground"
-                          title={`CPU ${machine.benchmark.cpuSha256MiBps?.toFixed(0) ?? "n/a"} MiB/s · memory ${machine.benchmark.memoryCopyMiBps?.toFixed(0) ?? "n/a"} MiB/s · disk ${machine.benchmark.diskWriteMiBps?.toFixed(0) ?? "n/a"}/${machine.benchmark.diskReadMiBps?.toFixed(0) ?? "n/a"} MiB/s · fsync ${machine.benchmark.diskFsyncLatencyMs?.toFixed(1) ?? "n/a"} ms · package-link ${machine.benchmark.packageLinkOpsPerSec?.toFixed(0) ?? "n/a"} files/s · ${machine.benchmark.network.map((observation) => `${observation.target} ${observation.ttfbMs?.toFixed(0) ?? "n/a"} ms/${observation.throughputMbps?.toFixed(1) ?? "n/a"} Mbps`).join(" · ")} · measured ${formatAbsoluteTime(machine.benchmark.measuredAt)} · ${machine.benchmark.confidence}${machine.benchmark.errors.length > 0 ? ` · ${machine.benchmark.errors.join("; ")}` : ""}`}
-                        >
-                          benchmark {machine.benchmark.scores.balanced}/100 · CPU{" "}
-                          {machine.benchmark.scores.cpu} · I/O {machine.benchmark.scores.disk} · net{" "}
-                          {machine.benchmark.scores.network}
-                        </p>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <span
-                        className="tabular-nums whitespace-nowrap text-muted-foreground"
-                        title={
-                          machine.lastSeen > 0
-                            ? formatAbsoluteTime(machine.lastSeen)
-                            : "No heartbeat received"
-                        }
-                      >
-                        {formatRelativeTime(machine.lastSeen, now)}
-                      </span>
-                    </TableCell>
-                    <TableCell>
-                      <ActiveRuns
-                        attempts={machine.currentAttempts}
-                        experiments={machine.currentExperiments}
-                      />
-                    </TableCell>
-                  </TableRow>
-                );
-              })
+              machines.map((machine) => <MachineRow key={machine._id} machine={machine} />)
             )}
           </TableBody>
         </Table>
@@ -743,6 +596,253 @@ function StatTile({
     </Card>
   );
 }
+
+type MachineRowData = (typeof api.machines.list)["_returnType"][number];
+type ControllerRow = (typeof api.profiles.controllers)["_returnType"][number];
+
+const EMPTY_CONTROLLERS: ControllerRow[] = [];
+
+function RegistrationCountdown({ expiresAt }: { expiresAt: number }) {
+  const now = useNow(15_000);
+  return (
+    <span className="text-[11px] text-warning">
+      Expires in {Math.max(0, Math.ceil((expiresAt - now) / 60_000))} min
+    </span>
+  );
+}
+
+function RegistrationWaitStatus({
+  connectedMachineName,
+  expiresAt,
+}: {
+  connectedMachineName: string | undefined;
+  expiresAt: number;
+}) {
+  const now = useNow(connectedMachineName === undefined ? 15_000 : 0);
+  if (connectedMachineName !== undefined) {
+    return (
+      <Alert variant="success">
+        <Check />
+        <AlertTitle>{connectedMachineName} connected</AlertTitle>
+        <AlertDescription>
+          The machine is registered and will report online after its first heartbeat.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  if (now >= expiresAt) {
+    return (
+      <Alert variant="warning">
+        <AlertTitle>This command has expired</AlertTitle>
+        <AlertDescription>Generate a new command before installing.</AlertDescription>
+      </Alert>
+    );
+  }
+  return (
+    <div className="flex items-center gap-3 rounded-md border border-border bg-muted p-3 text-sm text-secondary-foreground">
+      <StatusDot tone="success" live />
+      Waiting for machine…
+    </div>
+  );
+}
+
+function RegistrationFooterActions({
+  error,
+  registration,
+  connected,
+  submitting,
+  installOs,
+  copiedCommand,
+  onRegenerate,
+  onCopy,
+}: {
+  error: string | undefined;
+  registration: RegistrationCommand | undefined;
+  connected: boolean;
+  submitting: boolean;
+  installOs: InstallOs;
+  copiedCommand: string | undefined;
+  onRegenerate: () => void;
+  onCopy: (command: string) => void;
+}) {
+  const now = useNow(registration !== undefined && !connected ? 15_000 : 0);
+  const expired = registration !== undefined && now >= registration.expiresAt;
+
+  return (
+    <>
+      {(error !== undefined || expired) && (
+        <Button type="button" onClick={onRegenerate} disabled={submitting}>
+          Generate new command
+        </Button>
+      )}
+      {registration !== undefined && !connected && !expired && (
+        <Button type="button" onClick={() => onCopy(registration.commands[installOs])}>
+          {copiedCommand === registration.commands[installOs] ? <Check /> : <Clipboard />}
+          {copiedCommand === registration.commands[installOs]
+            ? "Copied"
+            : `Copy the ${INSTALL_OS_LABEL[installOs]} command`}
+        </Button>
+      )}
+    </>
+  );
+}
+
+function FleetSummaryTiles({ machines }: { machines: MachineRowData[] | undefined }) {
+  const now = useNow(15_000);
+  // Quantized to local midnight so 15 s clock ticks never re-subscribe `attempts.runsToday`.
+  // Local midnight is 15-minute aligned in every modern IANA timezone, so `attempts.runsToday`
+  // sums `attemptCountBuckets` with zero reads on `attempts`.
+  const startOfTodayMs = useMemo(() => {
+    const startOfToday = new Date(now);
+    startOfToday.setHours(0, 0, 0, 0);
+    return startOfToday.getTime();
+  }, [now]);
+  const runsToday = useQuery(api.attempts.runsToday, { since: startOfTodayMs });
+  const summary = useMemo(() => {
+    const list = machines ?? [];
+
+    let online = 0;
+    let usedSlots = 0;
+    let totalSlots = 0;
+    for (const machine of list) {
+      if (isMachineOnline(machine.lastSeen, now)) online += 1;
+      usedSlots += machine.usedSlots;
+      totalSlots += machine.maxSlots;
+    }
+
+    return {
+      online,
+      totalMachines: list.length,
+      usedSlots,
+      totalSlots,
+    };
+  }, [machines, now]);
+
+  return (
+    <div className="grid gap-3 sm:grid-cols-3">
+      <StatTile
+        label="Machines online"
+        value={machines === undefined ? undefined : `${summary.online}/${summary.totalMachines}`}
+        detail={
+          machines === undefined
+            ? "Loading fleet"
+            : `${summary.totalMachines} registered ${summary.totalMachines === 1 ? "host" : "hosts"}`
+        }
+        live
+      />
+      <StatTile
+        label="Slots in use"
+        value={machines === undefined ? undefined : `${summary.usedSlots}/${summary.totalSlots}`}
+        detail="Concurrent runner capacity"
+      />
+      <StatTile
+        label="Runs today"
+        value={
+          runsToday === undefined
+            ? undefined
+            : runsToday.truncated
+              ? `${runsToday.count}+`
+              : String(runsToday.count)
+        }
+        detail="Scale-set Attempts since midnight"
+      />
+    </div>
+  );
+}
+
+function MachineStatusCell({ lastSeen }: { lastSeen: number }) {
+  const now = useNow(lastSeen > 0 ? 15_000 : 0);
+  return <MachineStatus online={isMachineOnline(lastSeen, now)} />;
+}
+
+const MachineRow = memo(function MachineRow({ machine }: { machine: MachineRowData }) {
+  const slotPercent = Math.min(100, Math.max(0, (machine.usedSlots / machine.maxSlots) * 100));
+  const benchmarkTitle = useMemo(() => {
+    const benchmark = machine.benchmark;
+    if (!benchmark) return undefined;
+    const net = benchmark.network
+      .map(
+        (observation) =>
+          `${observation.target} ${observation.ttfbMs?.toFixed(0) ?? "n/a"} ms/${observation.throughputMbps?.toFixed(1) ?? "n/a"} Mbps`,
+      )
+      .join(" · ");
+    const errors = benchmark.errors.length > 0 ? ` · ${benchmark.errors.join("; ")}` : "";
+    return `CPU ${benchmark.cpuSha256MiBps?.toFixed(0) ?? "n/a"} MiB/s · memory ${benchmark.memoryCopyMiBps?.toFixed(0) ?? "n/a"} MiB/s · disk ${benchmark.diskWriteMiBps?.toFixed(0) ?? "n/a"}/${benchmark.diskReadMiBps?.toFixed(0) ?? "n/a"} MiB/s · fsync ${benchmark.diskFsyncLatencyMs?.toFixed(1) ?? "n/a"} ms · package-link ${benchmark.packageLinkOpsPerSec?.toFixed(0) ?? "n/a"} files/s · ${net} · measured ${formatAbsoluteTime(benchmark.measuredAt)} · ${benchmark.confidence}${errors}`;
+  }, [machine.benchmark]);
+
+  return (
+    <TableRow>
+      <TableCell>
+        <MachineStatusCell lastSeen={machine.lastSeen} />
+      </TableCell>
+      <TableCell>
+        <div className="font-medium text-foreground">{machine.name}</div>
+        {machine.arch && (
+          <div className="mt-0.5 text-[10px] text-subtle-foreground">
+            {machine.arch}
+            {machine.cpus && ` · ${machine.cpus} CPU`}
+            {machine.memoryMiB && ` · ${formatMemory(machine.memoryMiB)}`}
+          </div>
+        )}
+      </TableCell>
+      <TableCell>
+        <Badge variant="outline" className="font-mono">
+          {formatOs(machine.os)}
+        </Badge>
+      </TableCell>
+      <TableCell>
+        <ProfileReadiness readiness={machine.readiness} />
+      </TableCell>
+      <TableCell>
+        <div className="flex items-center gap-3">
+          <span className="tabular-nums w-7 text-secondary-foreground">
+            {machine.usedSlots}/{machine.maxSlots}
+          </span>
+          <div
+            className="h-1 w-12 overflow-hidden rounded-full bg-accent"
+            role="progressbar"
+            aria-label={`${machine.usedSlots} of ${machine.maxSlots} slots in use`}
+            aria-valuemin={0}
+            aria-valuemax={machine.maxSlots}
+            aria-valuenow={machine.usedSlots}
+          >
+            <div
+              className={cn(
+                "h-full rounded-full",
+                machine.usedSlots >= machine.maxSlots ? "bg-warning" : "bg-muted-foreground",
+              )}
+              style={{ width: `${slotPercent}%` }}
+            />
+          </div>
+        </div>
+        {machine.recommendedSlots !== undefined && (
+          <p className="mt-1 text-[10px] text-subtle-foreground">
+            {machine.slotPolicy === "fixed" ? "fixed" : "auto"} · configured{" "}
+            {machine.configuredSlots ?? "auto"} · resource{" "}
+            {machine.resourceRecommendedSlots ?? machine.recommendedSlots} · recommended{" "}
+            {machine.recommendedSlots} · effective {machine.maxSlots}
+          </p>
+        )}
+        {machine.benchmark && (
+          <p className="mt-1 text-[10px] text-subtle-foreground" title={benchmarkTitle}>
+            benchmark {machine.benchmark.scores.balanced}/100 · CPU {machine.benchmark.scores.cpu} ·
+            I/O {machine.benchmark.scores.disk} · net {machine.benchmark.scores.network}
+          </p>
+        )}
+      </TableCell>
+      <TableCell>
+        <RelativeTime
+          timestamp={machine.lastSeen}
+          emptyTitle="No heartbeat received"
+          className="tabular-nums whitespace-nowrap text-muted-foreground"
+        />
+      </TableCell>
+      <TableCell>
+        <ActiveRuns attempts={machine.currentAttempts} experiments={machine.currentExperiments} />
+      </TableCell>
+    </TableRow>
+  );
+});
 
 function MachineStatus({ online }: { online: boolean }) {
   return (
@@ -886,27 +986,23 @@ const BOUNDARY_COPY = {
  * prerequisite each Worker proved, which is what turns "not ready" into an
  * actionable message.
  */
-function ProfileRow({
+const ProfileRow = memo(function ProfileRow({
   profile,
   activity,
-  controller,
-  now,
+  controllers,
 }: {
   profile: ProfileSummary;
   activity: ProfileActivity | undefined;
-  controller: ControllerLiveness | undefined;
-  now: number;
+  controllers: ControllerRow[] | undefined;
 }) {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
   const guestKernel = profile.boundary === "guest-kernel";
   const boundary = BOUNDARY_COPY[profile.boundary];
-  const unhealthy = profile.workers.filter((worker) => worker.state !== "ready");
-  const lastJob = activity?.lastJob;
-  const idle =
-    profile.readyWorkers > 0 &&
-    activity !== undefined &&
-    (lastJob === undefined || now - lastJob.at > ACTIVITY_WINDOW_MS);
+  const unhealthyCount = useMemo(
+    () => profile.workers.reduce((count, worker) => count + (worker.state !== "ready" ? 1 : 0), 0),
+    [profile.workers],
+  );
 
   return (
     <>
@@ -937,7 +1033,7 @@ function ProfileRow({
           </div>
         </TableCell>
         <TableCell className="text-xs">
-          <ControllerStatus liveness={controller} paused={profile.state === "paused"} now={now} />
+          <ControllerStatus controllers={controllers} paused={profile.state === "paused"} />
         </TableCell>
         <TableCell>
           {/* A button, so the keyboard reaches the explanation, which shows nowhere else. */}
@@ -995,39 +1091,15 @@ function ProfileRow({
         </TableCell>
         <TableCell className="tabular-nums text-xs text-secondary-foreground">
           {profile.readyWorkers}
-          {unhealthy.length > 0 && (
-            <span className="ml-1.5 text-[10px] text-warning">+{unhealthy.length} not ready</span>
+          {unhealthyCount > 0 && (
+            <span className="ml-1.5 text-[10px] text-warning">+{unhealthyCount} not ready</span>
           )}
         </TableCell>
         <TableCell className="tabular-nums text-xs text-secondary-foreground">
           {profile.freeSlots}/{profile.readySlots} free
         </TableCell>
         <TableCell className="text-xs">
-          {activity === undefined ? (
-            <Skeleton className="h-3.5 w-28" />
-          ) : lastJob === undefined ? (
-            <span className={cn("text-muted-foreground", idle && "text-warning")}>
-              No job started here yet
-            </span>
-          ) : (
-            <>
-              <code
-                className="block max-w-[210px] truncate text-[11px] text-foreground"
-                title={lastJob.displayName ?? lastJob.repo}
-              >
-                {lastJob.repo}
-              </code>
-              <p
-                className={cn(
-                  "mt-0.5 tabular-nums text-[10px] text-subtle-foreground",
-                  idle && "text-warning",
-                )}
-              >
-                {formatRelativeTime(lastJob.at, now)} · {activity.jobsInWindow}
-                {activity.sampleExhausted && "+"} in 7 d
-              </p>
-            </>
-          )}
+          <ProfileLastJob activity={activity} readyWorkers={profile.readyWorkers} />
         </TableCell>
         <TableCell>
           <code
@@ -1048,13 +1120,52 @@ function ProfileRow({
             ) : (
               <div className="space-y-2.5">
                 {profile.workers.map((worker) => (
-                  <WorkerReadiness key={worker.machineId} worker={worker} now={now} />
+                  <WorkerReadiness key={worker.machineId} worker={worker} />
                 ))}
               </div>
             )}
           </TableCell>
         </TableRow>
       )}
+    </>
+  );
+});
+
+function ProfileLastJob({
+  activity,
+  readyWorkers,
+}: {
+  activity: ProfileActivity | undefined;
+  readyWorkers: number;
+}) {
+  const lastJob = activity?.lastJob;
+  const now = useNow(readyWorkers > 0 && lastJob !== undefined ? 60_000 : 0);
+  if (activity === undefined) return <Skeleton className="h-3.5 w-28" />;
+  const idle = readyWorkers > 0 && (lastJob === undefined || now - lastJob.at > ACTIVITY_WINDOW_MS);
+  if (lastJob === undefined) {
+    return (
+      <span className={cn("text-muted-foreground", idle && "text-warning")}>
+        No job started here yet
+      </span>
+    );
+  }
+  return (
+    <>
+      <code
+        className="block max-w-[210px] truncate text-[11px] text-foreground"
+        title={lastJob.displayName ?? lastJob.repo}
+      >
+        {lastJob.repo}
+      </code>
+      <p
+        className={cn(
+          "mt-0.5 tabular-nums text-[10px] text-subtle-foreground",
+          idle && "text-warning",
+        )}
+      >
+        <RelativeTime timestamp={lastJob.at} showTitle={false} /> · {activity.jobsInWindow}
+        {activity.sampleExhausted && "+"} in 7 d
+      </p>
     </>
   );
 }
@@ -1087,14 +1198,17 @@ const TOKEN_SLOT_COPY = {
  * never notice.
  */
 function ControllerStatus({
-  liveness,
+  controllers,
   paused,
-  now,
 }: {
-  liveness: ControllerLiveness | undefined;
+  controllers: ControllerRow[] | undefined;
   paused: boolean;
-  now: number;
 }) {
+  const now = useNow(controllers !== undefined && controllers.length > 0 ? 15_000 : 0);
+  const liveness: ControllerLiveness | undefined = useMemo(
+    () => (controllers === undefined ? undefined : controllerLiveness(controllers, now)),
+    [controllers, now],
+  );
   if (liveness === undefined) return <Skeleton className="h-3.5 w-24" />;
   if (liveness.status === "unknown") {
     return (
@@ -1225,14 +1339,8 @@ function workerFacts(worker: ProfileSummary["workers"][number]): Fact[] {
  * facts it measured. Checks come first and stay legible on their own — a named
  * check with its detail is the difference between "not ready" and a fix.
  */
-function WorkerReadiness({
-  worker,
-  now,
-}: {
-  worker: ProfileSummary["workers"][number];
-  now: number;
-}) {
-  const facts = workerFacts(worker);
+function WorkerReadiness({ worker }: { worker: ProfileSummary["workers"][number] }) {
+  const facts = useMemo(() => workerFacts(worker), [worker]);
   const checks = worker.checks ?? [];
 
   return (
@@ -1260,13 +1368,9 @@ function WorkerReadiness({
         {worker.statusDetail !== undefined && worker.statusDetail !== "" && (
           <span>{worker.statusDetail}</span>
         )}
-        <span title={formatAbsoluteTime(worker.checkedAt)}>
-          checked {formatRelativeTime(worker.checkedAt, now)}
-        </span>
+        <RelativeTime timestamp={worker.checkedAt} prefix="checked " />
         {worker.preparedAt !== undefined && (
-          <span title={formatAbsoluteTime(worker.preparedAt)}>
-            last ready {formatRelativeTime(worker.preparedAt, now)}
-          </span>
+          <RelativeTime timestamp={worker.preparedAt} prefix="last ready " />
         )}
       </div>
 

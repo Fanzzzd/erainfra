@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -44,13 +45,49 @@ type Runtime struct {
 	egress *egress.Guard
 	// admission spaces Attempt starts out within config.StartBudget.
 	admission *admission.Gate
+	// hugePages tracks committed 2 MiB hugepage reservations across all live
+	// and parked microVMs so MAP_NORESERVE never overcommits the host pool.
+	hugePages *hugePagePool
+	// cpus assigns disjoint, single-NUMA, SMT-aligned CPU sets to microVMs.
+	cpus *cpuAllocator
 
-	recoveryMu sync.Mutex
-	activeMu   sync.Mutex
-	active     map[string]*machineLease
+	recoveryMu   sync.Mutex
+	activeMu     sync.Mutex
+	active       map[string]*machineLease
+	containerdMu sync.Mutex
+	containerd   *containerd.Client
 	// roots names every live guest's root snapshot, for the pool reserve those
 	// guests already wrote (storage.poolReserveUsedMiB).
 	roots liveRoots
+}
+
+// containerdClient returns a shared, lazily opened containerd gRPC client so
+// Preflight, prepareImage, bootVM, and recover do not dial and close a new
+// Unix socket connection on every call. gRPC transparently reconnects on
+// socket restart.
+func (r *Runtime) containerdClient() (*containerd.Client, error) {
+	r.containerdMu.Lock()
+	defer r.containerdMu.Unlock()
+	if r.containerd != nil {
+		return r.containerd, nil
+	}
+	client, err := containerd.New(r.config.ContainerdAddress, containerd.WithTimeout(5*time.Second))
+	if err != nil {
+		return nil, err
+	}
+	r.containerd = client
+	return client, nil
+}
+
+func (r *Runtime) closeContainerdClient() error {
+	r.containerdMu.Lock()
+	client := r.containerd
+	r.containerd = nil
+	r.containerdMu.Unlock()
+	if client == nil {
+		return nil
+	}
+	return client.Close()
 }
 
 // cacheBearerTTL is how long a minted runner-auth bearer stays valid. It must
@@ -109,12 +146,11 @@ func (r *Runtime) recover(ctx context.Context, policy recoveryPolicy) error {
 		}
 	}
 
-	client, err := containerd.New(r.config.ContainerdAddress)
+	client, err := r.containerdClient()
 	if err != nil {
 		cleanupErrors = append(cleanupErrors, fmt.Errorf("connect to containerd: %w", err))
 		return errors.Join(cleanupErrors...)
 	}
-	defer client.Close() //nolint:errcheck // closes the gRPC connection; nothing is buffered
 	ctx = namespaces.WithNamespace(ctx, r.config.ContainerdNamespace)
 	all, err := client.LeasesService().List(ctx)
 	if err != nil {
@@ -171,6 +207,12 @@ func New(config Config) (*Runtime, error) {
 		return nil, err
 	}
 	runtime.admission = gate
+	hugePages, err := newHugePagePoolWithFaultReader(config.HugePages, readHostHugePages, readHostProcessHugePages2M)
+	if err != nil {
+		return nil, fmt.Errorf("configure hugepages: %w", err)
+	}
+	runtime.hugePages = hugePages
+	runtime.cpus = newCPUAllocator(discoverCPUTopology(defaultSysfsRoot, goruntime.NumCPU()))
 	runtime.pool = newWarmPoolManager(runtime.newWarmSlot)
 	return runtime, nil
 }
@@ -290,16 +332,19 @@ func (r *Runtime) prepareImage(ctx context.Context, profile executor.Profile) (s
 	if err := profile.Validate(); err != nil {
 		return "", err
 	}
-	if _, err := r.Preflight(ctx, profile.Egress); err != nil {
+	// Sample parked count before preflightWithRoots reads live roots and thin-pool
+	// free space so a parked VM booting concurrently cannot over-credit headroom.
+	parked := r.pool.parkedTotal()
+	preflightReport, liveWritten, err := r.preflightWithRoots(ctx, profile.Egress)
+	if err != nil {
 		return "", err
 	}
-	client, err := containerd.New(r.config.ContainerdAddress)
+	client, err := r.containerdClient()
 	if err != nil {
 		return "", fmt.Errorf("connect to containerd: %w", err)
 	}
-	defer client.Close() //nolint:errcheck // closes the gRPC connection; nothing is buffered
 	containerdContext := namespaces.WithNamespace(ctx, r.config.ContainerdNamespace)
-	image, err := ensureImage(containerdContext, client, r.config.Snapshotter, profile.ImageRelease)
+	image, pulled, err := ensureImageWithPullState(containerdContext, client, r.config.Snapshotter, profile.ImageRelease)
 	if err != nil {
 		return "", err
 	}
@@ -316,19 +361,23 @@ func (r *Runtime) prepareImage(ctx context.Context, profile executor.Profile) (s
 	if profile.WarmPool > 0 {
 		// Parked guests are already in the pool and their writes are already
 		// missing from the free space, so credit those writes back before
-		// charging every target guest a full reserve. Read the writes before
-		// sampling the pool, as Preflight does.
-		parked := r.pool.parkedTotal()
-		roots := r.roots.list()
-		written := r.rootsWrittenBytes(ctx, roots)
-		storage, err := thinPoolStorage(ctx, r.config.Snapshotter, r.config.ThinPoolName)
-		if err != nil {
-			return "", err
-		}
-		live := r.roots.stillLive(roots)
-		liveWritten := make([]int64, 0, len(live))
-		for _, key := range live {
-			liveWritten = append(liveWritten, written[key])
+		// charging every target guest a full reserve. Reuse Preflight's fresh
+		// measurement when no image was pulled; re-sample after a pull because
+		// unpacking changes free space.
+		storage := preflightReport.Storage
+		if pulled {
+			parked = r.pool.parkedTotal()
+			roots := r.roots.list()
+			written := r.rootsWrittenBytes(ctx, roots)
+			storage, err = thinPoolStorage(ctx, r.config.Snapshotter, r.config.ThinPoolName)
+			if err != nil {
+				return "", err
+			}
+			live := r.roots.stillLive(roots)
+			liveWritten = make([]int64, 0, len(live))
+			for _, key := range live {
+				liveWritten = append(liveWritten, written[key])
+			}
 		}
 		credit := parkedReserveUsedMiB(liveWritten, parked, r.config.MinPoolFreeMiB)
 		required := int64(r.pool.totalTargetWith(profile)) * r.config.MinPoolFreeMiB
@@ -349,7 +398,9 @@ func (r *Runtime) RemoveProfile(ctx context.Context, profile string) error {
 // AdmissionState reports the start budget and how much of it is in use.
 func (r *Runtime) AdmissionState() admission.State { return r.admission.State() }
 
-func (r *Runtime) Shutdown(ctx context.Context) error { return r.pool.Shutdown(ctx) }
+func (r *Runtime) Shutdown(ctx context.Context) error {
+	return errors.Join(r.pool.Shutdown(ctx), r.closeContainerdClient())
+}
 
 func (r *Runtime) Start(ctx context.Context, spec executor.Spec) (_ executor.Lease, returnedError error) {
 	if err := spec.Validate(); err != nil {
@@ -424,15 +475,25 @@ func ensureImage(
 	snapshotter string,
 	imageRelease string,
 ) (containerd.Image, error) {
+	image, _, err := ensureImageWithPullState(ctx, client, snapshotter, imageRelease)
+	return image, err
+}
+
+func ensureImageWithPullState(
+	ctx context.Context,
+	client *containerd.Client,
+	snapshotter string,
+	imageRelease string,
+) (containerd.Image, bool, error) {
 	if err := validateImageRelease(imageRelease); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	image, err := client.GetImage(ctx, imageRelease)
 	if err == nil {
-		return image, nil
+		return image, false, nil
 	}
 	if !errdefs.IsNotFound(err) {
-		return nil, fmt.Errorf("inspect Image Release: %w", err)
+		return nil, false, fmt.Errorf("inspect Image Release: %w", err)
 	}
 	image, err = client.Pull(
 		ctx,
@@ -441,9 +502,9 @@ func ensureImage(
 		containerd.WithPullSnapshotter(snapshotter),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("pull Image Release: %w", err)
+		return nil, false, fmt.Errorf("pull Image Release: %w", err)
 	}
-	return image, nil
+	return image, true, nil
 }
 
 func validateImageRelease(imageRelease string) error {

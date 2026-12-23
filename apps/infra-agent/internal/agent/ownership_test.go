@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -447,5 +448,112 @@ func TestDeployAppRefusesALabelledVolumeAForeignContainerMounts(t *testing.T) {
 	}
 	if d.has(t, "run ") {
 		t.Fatalf("started a container after refusing: %q", d.calls(t))
+	}
+}
+
+// newBatchDocker returns a fake docker CLI that mimics real Docker's multi-argument inspect
+// behavior: returns a JSON array for all existing names on stdout, writes "No such ..." lines on
+// stderr for missing names, and supports `network inspect`.
+func newBatchDocker(tb testing.TB) stateDocker {
+	tb.Helper()
+	dir := tb.TempDir()
+	log := filepath.Join(dir, "calls.log")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> ` + shellQuote(log) + `
+if [ "$1" = network ] && [ "$2" = inspect ]; then
+  exit 0
+fi
+if [ "$1" = container ] && [ "$2" = inspect ]; then
+  shift 2
+  printf '['
+  first=1
+  for n in "$@"; do
+    if [ "$first" = 0 ]; then printf ','; fi
+    printf '{"Id":"id-%s","Name":"/%s","Config":{"Labels":{"erainfra.app":"shop","erainfra.service":"%s"}},"NetworkSettings":{"Networks":{"shop-net":{"Aliases":["%s"]}}}}' "$n" "$n" "${n#shop-}" "${n#shop-}"
+    first=0
+  done
+  printf ']\n'
+  exit 0
+fi
+if [ "$1" = volume ] && [ "$2" = inspect ]; then
+  shift 2
+  printf '['
+  first=1
+  for n in "$@"; do
+    if [ "$first" = 0 ]; then printf ','; fi
+    printf '{"Name":"%s","Labels":{"erainfra.app":"shop"}}' "$n"
+    first=0
+  done
+  printf ']\n'
+  exit 0
+fi
+exit 0
+`
+	path := filepath.Join(dir, "docker")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		tb.Fatal(err)
+	}
+	return stateDocker{path: path, dir: dir, log: log}
+}
+
+func multiServiceSpec() []Service {
+	services := make([]Service, 8)
+	for i := range services {
+		svc := Service{
+			Name:  fmt.Sprintf("svc-%d", i),
+			Image: fmt.Sprintf("img-%d:1", i%2),
+		}
+		if i < 4 {
+			svc.Args = []string{"-v", fmt.Sprintf("shop-vol-%d:/data", i)}
+		}
+		services[i] = svc
+	}
+	return services
+}
+
+func TestDeployAppBatchesInspectAndParallelizesMultiService(t *testing.T) {
+	d := newBatchDocker(t)
+	runner := ShellRunner{Docker: d.path}
+	if _, err := runner.DeployAppAdopting(context.Background(), "shop", multiServiceSpec(), nil); err != nil {
+		t.Fatal(err)
+	}
+	calls := d.calls(t)
+	var containerInspects, volumeInspects, networkCreates, runs int
+	for _, c := range calls {
+		switch {
+		case strings.HasPrefix(c, "container inspect "):
+			containerInspects++
+		case strings.HasPrefix(c, "volume inspect "):
+			volumeInspects++
+		case strings.HasPrefix(c, "network create "):
+			networkCreates++
+		case strings.HasPrefix(c, "run -d "):
+			runs++
+		}
+	}
+	if containerInspects != 1 {
+		t.Errorf("container inspect calls = %d, want 1; calls=%q", containerInspects, calls)
+	}
+	if volumeInspects != 1 {
+		t.Errorf("volume inspect calls = %d, want 1; calls=%q", volumeInspects, calls)
+	}
+	if networkCreates != 0 {
+		t.Errorf("network create calls = %d, want 0 (already existed)", networkCreates)
+	}
+	if runs != 8 {
+		t.Errorf("run calls = %d, want 8", runs)
+	}
+}
+
+func BenchmarkDeployAppMultiService(b *testing.B) {
+	d := newBatchDocker(b)
+	runner := ShellRunner{Docker: d.path}
+	services := multiServiceSpec()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := runner.DeployAppAdopting(context.Background(), "shop", services, nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

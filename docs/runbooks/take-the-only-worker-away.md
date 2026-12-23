@@ -47,6 +47,10 @@ If the probe fails, keep the old runtime. Upgrade the host's kernel and nftables
 maintenance window with out-of-band console access. Do not remove isolation rules or weaken
 readiness to make the update start.
 
+`/install --role worker-host --update` runs this same probe first, then drains, swaps, verifies and
+rolls back ([Update the runtime](../workers.md#update-the-runtime)). The rest of this section is for
+a host it does not fit.
+
 Passing this probe does not install the policy. After draining the Worker, use the release's host
 provisioner to install the full policy before switching the daemon. Run the new binary's
 `verify-network` afterward. Keep both the old binary and the old policy for rollback.

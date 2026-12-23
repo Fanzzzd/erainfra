@@ -3,9 +3,10 @@ import type { Id } from "@erainfra/backend/dataModel";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "convex/react";
 import { ArrowLeft, Gauge, OctagonAlert, TestTubeDiagonal } from "lucide-react";
+import { memo, useMemo, useState } from "react";
 
 import { EmptyState } from "@/components/empty-state";
-import { MetricChart } from "@/components/metric-chart";
+import { MetricChart, type ChartSeries } from "@/components/metric-chart";
 import { PageHeader } from "@/components/page-header";
 import { RunnerCauseNote } from "@/components/runner-cause";
 import { TestCaseList, totalsLine } from "@/components/test-results";
@@ -21,6 +22,7 @@ import {
   metricsRows,
   sourceLabel,
   type MetricsRow,
+  type MetricsSeries,
   type MetricsSummary,
 } from "@/lib/metrics";
 import { formatAbsoluteTime, formatDuration } from "@/lib/time";
@@ -29,9 +31,90 @@ export const Route = createFileRoute("/attempts_/$attemptId")({ component: Attem
 
 const GIB = 1024 ** 3;
 
+type PreparedCharts = {
+  rows: MetricsRow[];
+  seconds: number[];
+  cpu: ChartSeries[];
+  memory: ChartSeries[];
+  network: ChartSeries[] | undefined;
+  disk: ChartSeries[] | undefined;
+};
+
+function prepareCharts(series: MetricsSeries | null): PreparedCharts | undefined {
+  if (series === null) return undefined;
+  const rows = metricsRows(series);
+  const seconds: number[] = [];
+  const cpuAvg: number[] = [];
+  const cpuMax: number[] = [];
+  const mem: number[] = [];
+  const hasNet = series.points.netRxBytes !== undefined;
+  const hasDisk = series.points.diskReadBytes !== undefined;
+  const netRx: Array<number | undefined> | undefined = hasNet ? [] : undefined;
+  const netTx: Array<number | undefined> | undefined = hasNet ? [] : undefined;
+  const diskRead: Array<number | undefined> | undefined = hasDisk ? [] : undefined;
+  const diskWrite: Array<number | undefined> | undefined = hasDisk ? [] : undefined;
+
+  for (const row of rows) {
+    seconds.push(row.seconds);
+    cpuAvg.push(row.cpuAvg);
+    cpuMax.push(row.cpuMax);
+    mem.push(row.memory);
+    if (netRx !== undefined && netTx !== undefined) {
+      netRx.push(row.netRx);
+      netTx.push(row.netTx);
+    }
+    if (diskRead !== undefined && diskWrite !== undefined) {
+      diskRead.push(row.diskRead);
+      diskWrite.push(row.diskWrite);
+    }
+  }
+
+  return {
+    rows,
+    seconds,
+    cpu: [
+      { name: "average", values: cpuAvg },
+      { name: "busiest sample", values: cpuMax },
+    ],
+    memory: [{ name: "memory", values: mem }],
+    network:
+      netRx !== undefined && netTx !== undefined
+        ? [
+            { name: "received", values: netRx },
+            { name: "sent", values: netTx },
+          ]
+        : undefined,
+    disk:
+      diskRead !== undefined && diskWrite !== undefined
+        ? [
+            { name: "read", values: diskRead },
+            { name: "written", values: diskWrite },
+          ]
+        : undefined,
+  };
+}
+
 function AttemptPage() {
   const { attemptId } = Route.useParams();
   const page = useQuery(api.attemptMetrics.get, { attemptId: attemptId as Id<"attempts"> });
+  const series = page?.series ?? null;
+  const summary = page?.summary ?? null;
+  const charts = useMemo(() => prepareCharts(series), [series]);
+  const cpuReference = useMemo(
+    () =>
+      summary === null ? undefined : { label: `${summary.vcpus} allotted`, value: summary.vcpus },
+    [summary],
+  );
+  const memoryReference = useMemo(
+    () =>
+      summary === null
+        ? undefined
+        : {
+            label: `${formatBytes(summary.memoryLimitBytes)} limit`,
+            value: summary.memoryLimitBytes,
+          },
+    [summary],
+  );
 
   const back = (
     <Link
@@ -69,7 +152,7 @@ function AttemptPage() {
     );
   }
 
-  const { attempt, summary, series } = page;
+  const { attempt } = page;
   const repository =
     attempt.repo === undefined
       ? undefined
@@ -77,7 +160,6 @@ function AttemptPage() {
         ? attempt.repo
         : `${attempt.owner}/${attempt.repo}`;
   const end = attempt.finishedAt;
-  const rows = series === null ? [] : metricsRows(series);
 
   return (
     <div className="space-y-6">
@@ -104,7 +186,7 @@ function AttemptPage() {
       </p>
       {attempt.cause !== undefined && <RunnerCauseNote cause={attempt.cause} />}
 
-      {summary === null || series === null ? (
+      {summary === null || series === null || charts === undefined ? (
         <Card>
           <EmptyState
             icon={Gauge}
@@ -123,45 +205,33 @@ function AttemptPage() {
           <div className="grid gap-4 lg:grid-cols-2">
             <MetricChart
               title="CPU (vCPUs)"
-              seconds={rows.map((row) => row.seconds)}
-              series={[
-                { name: "average", values: rows.map((row) => row.cpuAvg) },
-                { name: "busiest sample", values: rows.map((row) => row.cpuMax) },
-              ]}
-              reference={{ label: `${summary.vcpus} allotted`, value: summary.vcpus }}
+              seconds={charts.seconds}
+              series={charts.cpu}
+              reference={cpuReference}
               format={formatVcpus}
             />
             <MetricChart
               title="Memory"
-              seconds={rows.map((row) => row.seconds)}
-              series={[{ name: "memory", values: rows.map((row) => row.memory) }]}
-              reference={{
-                label: `${formatBytes(summary.memoryLimitBytes)} limit`,
-                value: summary.memoryLimitBytes,
-              }}
+              seconds={charts.seconds}
+              series={charts.memory}
+              reference={memoryReference}
               format={formatBytes}
               binary
             />
-            {series.points.netRxBytes !== undefined && (
+            {charts.network !== undefined && (
               <MetricChart
                 title="Network"
-                seconds={rows.map((row) => row.seconds)}
-                series={[
-                  { name: "received", values: rows.map((row) => row.netRx) },
-                  { name: "sent", values: rows.map((row) => row.netTx) },
-                ]}
+                seconds={charts.seconds}
+                series={charts.network}
                 format={formatRate}
                 binary
               />
             )}
-            {series.points.diskReadBytes !== undefined && (
+            {charts.disk !== undefined && (
               <MetricChart
                 title="Disk"
-                seconds={rows.map((row) => row.seconds)}
-                series={[
-                  { name: "read", values: rows.map((row) => row.diskRead) },
-                  { name: "written", values: rows.map((row) => row.diskWrite) },
-                ]}
+                seconds={charts.seconds}
+                series={charts.disk}
                 format={formatRate}
                 binary
               />
@@ -176,7 +246,7 @@ function AttemptPage() {
             {series.errors > 0 &&
               ` ${series.errors} reading(s) failed${series.lastError ? `: ${series.lastError}` : ""}.`}
           </p>
-          <DataTable rows={rows} />
+          <DataTable rows={charts.rows} />
         </>
       )}
 
@@ -301,49 +371,61 @@ function cell(value: number | undefined, format: (value: number) => string) {
   return value === undefined ? "–" : format(value);
 }
 
-/** The table view every chart's values are reachable through without hovering. */
-function DataTable({ rows }: { rows: MetricsRow[] }) {
+const DATA_TABLE_HEADINGS = [
+  "Elapsed",
+  "CPU avg",
+  "CPU busiest",
+  "Memory",
+  "Received",
+  "Sent",
+  "Read",
+  "Written",
+] as const;
+
+/**
+ * The table view every chart's values are reachable through without hovering. Rows are mounted
+ * only while the `<details>` disclosure is open, avoiding ~2,880 idle `<td>` nodes on load.
+ */
+const DataTable = memo(function DataTable({ rows }: { rows: MetricsRow[] }) {
+  const [open, setOpen] = useState(false);
+
   return (
-    <details className="rounded-lg border border-border bg-card">
+    <details
+      className="rounded-lg border border-border bg-card"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
       <summary className="cursor-pointer px-4 py-3 text-xs text-muted-foreground hover:text-foreground">
         Show the {rows.length} points as a table
       </summary>
-      <div className="max-h-96 overflow-auto border-t border-border">
-        <table className="w-full text-left text-[11px] tabular-nums">
-          <thead className="sticky top-0 bg-card text-muted-foreground">
-            <tr>
-              {[
-                "Elapsed",
-                "CPU avg",
-                "CPU busiest",
-                "Memory",
-                "Received",
-                "Sent",
-                "Read",
-                "Written",
-              ].map((heading) => (
-                <th key={heading} className="px-3 py-2 font-medium">
-                  {heading}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody className="text-secondary-foreground">
-            {rows.map((row) => (
-              <tr key={row.seconds} className="border-t border-border">
-                <td className="px-3 py-1.5">{formatElapsed(row.seconds)}</td>
-                <td className="px-3 py-1.5">{formatVcpus(row.cpuAvg)}</td>
-                <td className="px-3 py-1.5">{formatVcpus(row.cpuMax)}</td>
-                <td className="px-3 py-1.5">{formatBytes(row.memory)}</td>
-                <td className="px-3 py-1.5">{cell(row.netRx, formatRate)}</td>
-                <td className="px-3 py-1.5">{cell(row.netTx, formatRate)}</td>
-                <td className="px-3 py-1.5">{cell(row.diskRead, formatRate)}</td>
-                <td className="px-3 py-1.5">{cell(row.diskWrite, formatRate)}</td>
+      {open && (
+        <div className="max-h-96 overflow-auto border-t border-border">
+          <table className="w-full text-left text-[11px] tabular-nums">
+            <thead className="sticky top-0 bg-card text-muted-foreground">
+              <tr>
+                {DATA_TABLE_HEADINGS.map((heading) => (
+                  <th key={heading} className="px-3 py-2 font-medium">
+                    {heading}
+                  </th>
+                ))}
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody className="text-secondary-foreground">
+              {rows.map((row) => (
+                <tr key={row.seconds} className="border-t border-border">
+                  <td className="px-3 py-1.5">{formatElapsed(row.seconds)}</td>
+                  <td className="px-3 py-1.5">{formatVcpus(row.cpuAvg)}</td>
+                  <td className="px-3 py-1.5">{formatVcpus(row.cpuMax)}</td>
+                  <td className="px-3 py-1.5">{formatBytes(row.memory)}</td>
+                  <td className="px-3 py-1.5">{cell(row.netRx, formatRate)}</td>
+                  <td className="px-3 py-1.5">{cell(row.netTx, formatRate)}</td>
+                  <td className="px-3 py-1.5">{cell(row.diskRead, formatRate)}</td>
+                  <td className="px-3 py-1.5">{cell(row.diskWrite, formatRate)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </details>
   );
-}
+});

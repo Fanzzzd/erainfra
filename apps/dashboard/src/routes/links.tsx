@@ -1,8 +1,9 @@
 import { api } from "@erainfra/backend/api";
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { Link2, Plus, Trash2 } from "lucide-react";
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, memo, useCallback, useId, useMemo, useState } from "react";
 
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
@@ -28,6 +29,8 @@ import { heartbeatsByName, type LinkState, linkState } from "@/lib/infra";
 
 export const Route = createFileRoute("/links")({ component: LinksPage });
 
+type LinkItem = FunctionReturnType<typeof api.infra.operator.links>[number];
+
 const STATE_TONE: Record<LinkState, Tone> = {
   active: "success",
   degraded: "destructive",
@@ -39,7 +42,6 @@ function LinksPage() {
   const nodes = useQuery(api.infra.operator.nodes);
   const declare = useMutation(api.infra.operator.link);
   const unlink = useMutation(api.infra.operator.unlink);
-  const now = useNow();
   const fieldId = useId();
   const [provider, setProvider] = useState("");
   const [providerPort, setProviderPort] = useState("");
@@ -47,8 +49,8 @@ function LinksPage() {
   const [localPort, setLocalPort] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
-  const heartbeats = heartbeatsByName(nodes ?? []);
-  const nodeNames = (nodes ?? []).map((node) => node.name);
+  const heartbeats = useMemo(() => heartbeatsByName(nodes ?? []), [nodes]);
+  const nodeNames = useMemo(() => (nodes ?? []).map((node) => node.name), [nodes]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -73,19 +75,22 @@ function LinksPage() {
     }
   }
 
-  async function remove(name: string) {
-    const confirmed = await confirmDestructive({
-      title: `Remove ${name}?`,
-      description: "Both Nodes drop the link on their next snapshot.",
-      confirmLabel: "Remove",
-    });
-    if (!confirmed) return;
-    try {
-      await unlink({ name });
-    } catch (caught) {
-      toast.error(caught instanceof Error ? caught.message : "Could not remove the link");
-    }
-  }
+  const remove = useCallback(
+    async (name: string) => {
+      const confirmed = await confirmDestructive({
+        title: `Remove ${name}?`,
+        description: "Both Nodes drop the link on their next snapshot.",
+        confirmLabel: "Remove",
+      });
+      if (!confirmed) return;
+      try {
+        await unlink({ name });
+      } catch (caught) {
+        toast.error(caught instanceof Error ? caught.message : "Could not remove the link");
+      }
+    },
+    [unlink],
+  );
 
   return (
     <div className="space-y-6">
@@ -213,53 +218,14 @@ function LinksPage() {
                 </TableCell>
               </TableRow>
             ) : (
-              links.map((link) => {
-                const { state, reason } = linkState(link, heartbeats, now);
-                return (
-                  <TableRow key={`${link.kind}:${link.app ?? ""}:${link.name}`}>
-                    <TableCell>
-                      <p className="text-xs font-medium text-secondary-foreground">{link.name}</p>
-                      <p className="mt-0.5 text-[10px] text-subtle-foreground">
-                        {link.app !== null
-                          ? `dependency of ${link.app}`
-                          : link.createdBy === "deploy"
-                            ? "managed by the deploy pipeline"
-                            : "standalone"}
-                      </p>
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {link.provider ?? "?"}:{link.providerPort}
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      {link.consumer ?? "?"} <code className="text-[10px]">{link.listen}</code>
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      <span className="flex items-center gap-2 capitalize">
-                        <StatusDot tone={STATE_TONE[state]} />
-                        {state}
-                      </span>
-                      {reason !== null && (
-                        <p className="mt-0.5 text-[10px] leading-4 text-subtle-foreground">
-                          {reason}
-                        </p>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      {link.kind === "standalone" && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          aria-label={`Remove ${link.name}`}
-                          onClick={() => void remove(link.name)}
-                        >
-                          <Trash2 />
-                        </Button>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                );
-              })
+              links.map((link) => (
+                <LinkRow
+                  key={`${link.kind}:${link.app ?? ""}:${link.name}`}
+                  link={link}
+                  heartbeats={heartbeats}
+                  onRemove={remove}
+                />
+              ))
             )}
           </TableBody>
         </Table>
@@ -270,5 +236,75 @@ function LinksPage() {
         from traffic.
       </p>
     </div>
+  );
+}
+
+const LinkRow = memo(function LinkRow({
+  link,
+  heartbeats,
+  onRemove,
+}: {
+  link: LinkItem;
+  heartbeats: Map<string, number | null>;
+  onRemove: (name: string) => Promise<void>;
+}) {
+  return (
+    <TableRow>
+      <TableCell>
+        <p className="text-xs font-medium text-secondary-foreground">{link.name}</p>
+        <p className="mt-0.5 text-[10px] text-subtle-foreground">
+          {link.app !== null
+            ? `dependency of ${link.app}`
+            : link.createdBy === "deploy"
+              ? "managed by the deploy pipeline"
+              : "standalone"}
+        </p>
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        {link.provider ?? "?"}:{link.providerPort}
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        {link.consumer ?? "?"} <code className="text-[10px]">{link.listen}</code>
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        <LinkStateCell link={link} heartbeats={heartbeats} />
+      </TableCell>
+      <TableCell>
+        {link.kind === "standalone" && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={`Remove ${link.name}`}
+            onClick={() => void onRemove(link.name)}
+          >
+            <Trash2 />
+          </Button>
+        )}
+      </TableCell>
+    </TableRow>
+  );
+});
+
+/** Re-evaluates link liveness on the shared 15 s clock without re-rendering sibling cells. */
+function LinkStateCell({
+  link,
+  heartbeats,
+}: {
+  link: LinkItem;
+  heartbeats: Map<string, number | null>;
+}) {
+  const now = useNow(link.state === "pending" ? 0 : 15_000);
+  const { state, reason } = linkState(link, heartbeats, now);
+  return (
+    <>
+      <span className="flex items-center gap-2 capitalize">
+        <StatusDot tone={STATE_TONE[state]} />
+        {state}
+      </span>
+      {reason !== null && (
+        <p className="mt-0.5 text-[10px] leading-4 text-subtle-foreground">{reason}</p>
+      )}
+    </>
   );
 }

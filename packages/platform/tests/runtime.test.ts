@@ -14,6 +14,7 @@ import { v } from "convex/values";
 import { describe, expect, test } from "vitest";
 
 import { Runtime, type FileStore } from "../src/runtime/runtime.ts";
+import type { Sql, SqlValue } from "../src/store/sql.ts";
 import { schemaInfo } from "../src/store/store.ts";
 import { nodeSql } from "../src/testing/nodeSql.ts";
 
@@ -164,5 +165,58 @@ describe("Runtime", () => {
     const id = await runtime.upload(token, new TextEncoder().encode("x"), "text/plain");
     expect(id).not.toBeNull();
     expect(await runtime.upload(token, new TextEncoder().encode("x"), "text/plain")).toBeNull();
+  });
+
+  test("skips alarm/cron scans on unrelated mutations and re-arms on scheduled writes", async () => {
+    let now = Date.now();
+    const base = nodeSql();
+    let cronScans = 0;
+    let scheduledScans = 0;
+    const countingSql: Sql = {
+      exec(query: string, ...bindings: SqlValue[]) {
+        if (query.includes("FROM _index")) {
+          if (bindings[0] === "_cron_state") cronScans++;
+          if (bindings[0] === "_scheduled_functions") scheduledScans++;
+        }
+        return base.exec(query, ...bindings);
+      },
+      transactionSync<T>(fn: () => T): T {
+        return base.transactionSync(fn);
+      },
+    };
+    const alarms: (number | null)[] = [];
+    const runtime = new Runtime({
+      modules,
+      schema: schemaInfo(schema),
+      sql: countingSql,
+      now: () => now,
+      setAlarm: (at) => alarms.push(at),
+    });
+    runtime.start();
+    // Run the initial due cron so `_cron_state` has a future nextRun (now + 10_000).
+    await runtime.runDue();
+    expect(alarms.at(-1)).toBe(now + 10_000);
+
+    // Unrelated mutations must not scan `_cron_state` or `_scheduled_functions` or call `setAlarm`.
+    cronScans = 0;
+    scheduledScans = 0;
+    const alarmsBefore = alarms.length;
+    await runtime.run("jobs:record", { what: "a" });
+    await runtime.run("jobs:record", { what: "b" });
+    expect(cronScans).toBe(0);
+    expect(scheduledScans).toBe(0);
+    expect(alarms.length).toBe(alarmsBefore);
+
+    // Scheduling an earlier job re-checks `_scheduled_functions`, reuses cached cron state (0 cron scans), and updates the alarm.
+    const beforeSchedule = Date.now();
+    await runtime.run("jobs:later", { ms: 2_000 });
+    const afterSchedule = Date.now();
+    expect(cronScans).toBe(0);
+    expect(scheduledScans).toBe(1);
+    expect(alarms.length).toBe(alarmsBefore + 1);
+    const armed = alarms.at(-1) as number;
+    expect(armed).toBeGreaterThanOrEqual(beforeSchedule + 2_000);
+    expect(armed).toBeLessThanOrEqual(afterSchedule + 2_000);
+    expect(armed).toBeLessThan(now + 10_000);
   });
 });

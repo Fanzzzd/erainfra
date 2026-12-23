@@ -17,6 +17,7 @@ import type * as alertRules from "../alertRules.js";
 import type * as alerts from "../alerts.js";
 import type * as apiTokenPolicy from "../apiTokenPolicy.js";
 import type * as apiTokens from "../apiTokens.js";
+import type * as attemptCounts from "../attemptCounts.js";
 import type * as attemptMetrics from "../attemptMetrics.js";
 import type * as attemptMetricsModel from "../attemptMetricsModel.js";
 import type * as attemptScheduler from "../attemptScheduler.js";
@@ -122,6 +123,7 @@ declare const fullApi: ApiFromModules<{
   alerts: typeof alerts;
   apiTokenPolicy: typeof apiTokenPolicy;
   apiTokens: typeof apiTokens;
+  attemptCounts: typeof attemptCounts;
   attemptMetrics: typeof attemptMetrics;
   attemptMetricsModel: typeof attemptMetricsModel;
   attemptScheduler: typeof attemptScheduler;

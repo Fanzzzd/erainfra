@@ -6,7 +6,7 @@ import { defineSchema, defineTable } from "convex/server";
 import { v, type Value } from "convex/values";
 import { describe, expect, test } from "vitest";
 
-import { schemaInfo, Store } from "../src/store/index.ts";
+import { schemaInfo, Store, type Sql, type SqlValue } from "../src/store/index.ts";
 import { nodeSql } from "../src/testing/nodeSql.ts";
 
 const schema = defineSchema({
@@ -317,5 +317,67 @@ describe("Store", () => {
     ).rejects.toThrow(/more than one/);
     await store.run((db) => db.patch(id, { tag: undefined }));
     expect(await store.run((db) => db.get(id))).not.toHaveProperty("tag");
+  });
+
+  test("diffs index keys on patch, caches _ids lookups, and pushes SQL LIMIT", async () => {
+    const base = nodeSql();
+    const queries: string[] = [];
+    const countingSql: Sql = {
+      exec(query: string, ...bindings: SqlValue[]) {
+        queries.push(query.trim());
+        return base.exec(query, ...bindings);
+      },
+      transactionSync<T>(fn: () => T): T {
+        return base.transactionSync(fn);
+      },
+    };
+    const store = new Store(countingSql, schemaInfo(schema));
+    const id = await store.run((db) =>
+      db.insert("items", { n: 1, group: "a", score: -0, tag: "x" }),
+    );
+
+    // Patching an unindexed field (tag) performs 0 _index deletes/inserts and 0 _ids writes.
+    queries.length = 0;
+    await store.run((db) => db.patch(id, { tag: "y" }));
+    expect(queries.filter((q) => q.startsWith("DELETE FROM _index"))).toHaveLength(0);
+    expect(queries.filter((q) => q.startsWith("INSERT INTO _index"))).toHaveLength(0);
+    expect(queries.filter((q) => q.includes("_ids"))).toHaveLength(0);
+    expect(queries.filter((q) => q.startsWith("UPDATE _docs"))).toHaveLength(1);
+    // Only 1 SELECT _docs during patch lookup; Store.write reuses the tx-cached doc.
+    expect(queries.filter((q) => q.startsWith("SELECT tbl, doc FROM _docs"))).toHaveLength(1);
+
+    // Patching -0 to +0 on indexed field `score` MUST update only `by_score` and `by_group_score`.
+    queries.length = 0;
+    await store.run((db) => db.patch(id, { score: 0 }));
+    expect(queries.filter((q) => q.startsWith("DELETE FROM _index"))).toHaveLength(2);
+    expect(queries.filter((q) => q.startsWith("INSERT INTO _index"))).toHaveLength(2);
+
+    // Repeated normalizeId hits the immutable _ids cache with 0 SQL queries.
+    queries.length = 0;
+    expect(await store.run((db) => db.normalizeId("items", id))).toBe(id);
+    expect(await store.run((db) => db.normalizeId("items", id))).toBe(id);
+    expect(queries).toHaveLength(0);
+
+    // Unfiltered first()/take() push LIMIT down to SQLite.
+    queries.length = 0;
+    await store.run((db) =>
+      db
+        .query("items")
+        .withIndex("by_group", (q) => q.eq("group", "a"))
+        .first(),
+    );
+    expect(queries.some((q) => q.includes("LIMIT ?"))).toBe(true);
+
+    // Insert + delete in the same transaction keeps normalizeId valid without touching _docs/_index.
+    queries.length = 0;
+    const ephemeral = await store.run(async (db) => {
+      const tmp = await db.insert("owners", { name: "ephemeral" });
+      await db.delete(tmp);
+      return tmp;
+    });
+    expect(queries.filter((q) => q.includes("_docs"))).toHaveLength(0);
+    expect(queries.filter((q) => q.includes("_index"))).toHaveLength(0);
+    expect(await store.run((db) => db.normalizeId("owners", ephemeral))).toBe(ephemeral);
+    expect(await store.run((db) => db.get(ephemeral))).toBeNull();
   });
 });

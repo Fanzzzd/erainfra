@@ -8,13 +8,23 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/aptmirror"
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/registrymirror"
 )
 
-const maxMetadataBytes = 1 << 20
+const (
+	maxMetadataBytes = 1 << 20
+	// Local Firecracker MMDS is served in memory by the VMM with zero network
+	// or disk I/O, so a short steady poll keeps warm-claim pickup around 12-25ms
+	// instead of backing off to multi-second idle waits.
+	defaultMetadataPollInterval = 25 * time.Millisecond
+	mmdsTokenTTLSeconds         = 900
+	mmdsTokenTTL                = mmdsTokenTTLSeconds * time.Second
+	mmdsTokenRefreshMargin      = 60 * time.Second
+)
 
 type Metadata struct {
 	Kind           string   `json:"kind"`
@@ -102,8 +112,14 @@ func (m Metadata) Validate() error {
 }
 
 type MetadataClient struct {
-	baseURL string
-	client  *http.Client
+	baseURL      string
+	client       *http.Client
+	pollInterval time.Duration
+	now          func() time.Time
+
+	tokenMu        sync.Mutex
+	token          string
+	tokenExpiresAt time.Time
 }
 
 func NewMetadataClient(baseURL string, client *http.Client) *MetadataClient {
@@ -113,58 +129,59 @@ func NewMetadataClient(baseURL string, client *http.Client) *MetadataClient {
 			Transport: &http.Transport{Proxy: nil},
 		}
 	}
-	return &MetadataClient{baseURL: baseURL, client: client}
+	return &MetadataClient{
+		baseURL:      baseURL,
+		client:       client,
+		pollInterval: defaultMetadataPollInterval,
+		now:          time.Now,
+	}
 }
 
 func (c *MetadataClient) Fetch(ctx context.Context) (Metadata, error) {
-	delay := 250 * time.Millisecond
+	poll := c.pollInterval
+	if poll <= 0 {
+		poll = defaultMetadataPollInterval
+	}
+	timer := time.NewTimer(poll)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
 	for {
 		metadata, err := c.fetchOnce(ctx)
 		if err == nil {
 			return metadata, nil
 		}
+		timer.Reset(poll)
 		select {
 		case <-ctx.Done():
 			return Metadata{}, ctx.Err()
-		case <-time.After(delay):
+		case <-timer.C:
 		}
-		delay = min(3*time.Second, delay*2)
 	}
 }
 
 func (c *MetadataClient) fetchOnce(ctx context.Context) (Metadata, error) {
-	tokenRequest, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/latest/api/token", nil)
+	token, err := c.getToken(ctx, false)
 	if err != nil {
-		return Metadata{}, fmt.Errorf("create MMDS token request: %w", err)
+		return Metadata{}, err
 	}
-	tokenRequest.Header.Set("X-Metadata-Token-TTL-Seconds", "900")
-	tokenResponse, err := c.client.Do(tokenRequest)
-	if err != nil {
-		return Metadata{}, fmt.Errorf("request MMDS token: %w", err)
+	payload, statusCode, err := c.fetchMetadataWithToken(ctx, token)
+	if err != nil && statusCode == http.StatusUnauthorized {
+		// Token expired or rotated on the VMM side: refresh once immediately
+		// while preserving strict MMDSv2 token authentication (no v1 fallback).
+		token, err = c.getToken(ctx, true)
+		if err != nil {
+			return Metadata{}, err
+		}
+		payload, _, err = c.fetchMetadataWithToken(ctx, token)
 	}
-	token, err := readResponse(tokenResponse, http.StatusOK)
 	if err != nil {
-		return Metadata{}, fmt.Errorf("read MMDS token: %w", err)
-	}
-
-	metadataRequest, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodGet,
-		c.baseURL+"/latest/meta-data/runner-center",
-		nil,
-	)
-	if err != nil {
-		return Metadata{}, fmt.Errorf("create MMDS metadata request: %w", err)
-	}
-	metadataRequest.Header.Set("Accept", "application/json")
-	metadataRequest.Header.Set("X-Metadata-Token", string(token))
-	metadataResponse, err := c.client.Do(metadataRequest)
-	if err != nil {
-		return Metadata{}, fmt.Errorf("request MMDS metadata: %w", err)
-	}
-	payload, err := readResponse(metadataResponse, http.StatusOK)
-	if err != nil {
-		return Metadata{}, fmt.Errorf("read MMDS metadata: %w", err)
+		return Metadata{}, err
 	}
 
 	var metadata Metadata
@@ -177,9 +194,71 @@ func (c *MetadataClient) fetchOnce(ctx context.Context) (Metadata, error) {
 	return metadata, nil
 }
 
+func (c *MetadataClient) getToken(ctx context.Context, forceRefresh bool) (string, error) {
+	now := c.now
+	if now == nil {
+		now = time.Now
+	}
+	currentTime := now()
+	c.tokenMu.Lock()
+	if !forceRefresh && c.token != "" && currentTime.Add(mmdsTokenRefreshMargin).Before(c.tokenExpiresAt) {
+		token := c.token
+		c.tokenMu.Unlock()
+		return token, nil
+	}
+	c.tokenMu.Unlock()
+
+	tokenRequest, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/latest/api/token", nil)
+	if err != nil {
+		return "", fmt.Errorf("create MMDS token request: %w", err)
+	}
+	tokenRequest.Header.Set("X-Metadata-Token-TTL-Seconds", fmt.Sprintf("%d", mmdsTokenTTLSeconds))
+	tokenResponse, err := c.client.Do(tokenRequest)
+	if err != nil {
+		return "", fmt.Errorf("request MMDS token: %w", err)
+	}
+	rawToken, err := readResponse(tokenResponse, http.StatusOK)
+	if err != nil {
+		return "", fmt.Errorf("read MMDS token: %w", err)
+	}
+	token := string(rawToken)
+	c.tokenMu.Lock()
+	c.token = token
+	c.tokenExpiresAt = now().Add(mmdsTokenTTL)
+	c.tokenMu.Unlock()
+	return token, nil
+}
+
+func (c *MetadataClient) fetchMetadataWithToken(ctx context.Context, token string) ([]byte, int, error) {
+	metadataRequest, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodGet,
+		c.baseURL+"/latest/meta-data/runner-center",
+		nil,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf("create MMDS metadata request: %w", err)
+	}
+	metadataRequest.Header.Set("Accept", "application/json")
+	metadataRequest.Header.Set("X-Metadata-Token", token)
+	metadataResponse, err := c.client.Do(metadataRequest)
+	if err != nil {
+		return nil, 0, fmt.Errorf("request MMDS metadata: %w", err)
+	}
+	statusCode := metadataResponse.StatusCode
+	payload, err := readResponse(metadataResponse, http.StatusOK)
+	if err != nil {
+		return nil, statusCode, fmt.Errorf("read MMDS metadata: %w", err)
+	}
+	return payload, statusCode, nil
+}
+
 func readResponse(response *http.Response, expectedStatus int) ([]byte, error) {
 	defer response.Body.Close() //nolint:errcheck // read-only body; a close error loses nothing
 	if response.StatusCode != expectedStatus {
+		// Drain short error bodies (such as 404 while parked) so net/http
+		// reuses the keep-alive TCP connection across 25ms polls.
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<10))
 		return nil, fmt.Errorf("unexpected HTTP status %d", response.StatusCode)
 	}
 	payload, err := io.ReadAll(io.LimitReader(response.Body, maxMetadataBytes+1))

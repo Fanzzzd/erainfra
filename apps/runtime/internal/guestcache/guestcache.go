@@ -49,8 +49,12 @@ type Config struct {
 	// CacheTransport reaches the cache service. Nil defaults to a plain transport.
 	CacheTransport http.RoundTripper
 	// InstallTrustAnchor installs the interceptor's CA so the runner trusts the
-	// leaf it serves. Required.
+	// leaf it serves. Required when Authority is nil.
 	InstallTrustAnchor func(caPEM []byte) error
+	// Authority is an optional pre-minted per-guest authority whose trust anchor
+	// has already been installed. When set, Start uses it directly without
+	// minting a second authority or calling InstallTrustAnchor again.
+	Authority *cacheca.Authority
 	// ListenAddr is where the interceptor's TLS listener binds. Defaults to
 	// 127.0.0.1:0, an ephemeral loopback port.
 	ListenAddr string
@@ -75,7 +79,7 @@ func Start(cfg Config) (*Interceptor, error) {
 		return nil, errors.New("guestcache: a cache service URL is required")
 	case cfg.RunnerToken == "":
 		return nil, errors.New("guestcache: a runner token is required")
-	case cfg.InstallTrustAnchor == nil:
+	case cfg.Authority == nil && cfg.InstallTrustAnchor == nil:
 		return nil, errors.New("guestcache: a trust-anchor installer is required")
 	}
 
@@ -92,12 +96,15 @@ func Start(cfg Config) (*Interceptor, error) {
 		return nil, fmt.Errorf("guestcache: parse cache service url: %w", err)
 	}
 
-	authority, err := cacheca.Mint(time.Now(), certLifetime)
-	if err != nil {
-		return nil, fmt.Errorf("guestcache: mint authority: %w", err)
-	}
-	if err := cfg.InstallTrustAnchor(authority.TrustAnchorPEM); err != nil {
-		return nil, fmt.Errorf("guestcache: install trust anchor: %w", err)
+	authority := cfg.Authority
+	if authority == nil {
+		authority, err = cacheca.Mint(time.Now(), certLifetime)
+		if err != nil {
+			return nil, fmt.Errorf("guestcache: mint authority: %w", err)
+		}
+		if err := cfg.InstallTrustAnchor(authority.TrustAnchorPEM); err != nil {
+			return nil, fmt.Errorf("guestcache: install trust anchor: %w", err)
+		}
 	}
 
 	token := cfg.RunnerToken
@@ -159,5 +166,8 @@ func transportOrDefault(t http.RoundTripper) http.RoundTripper {
 	if t != nil {
 		return t
 	}
-	return http.DefaultTransport.(*http.Transport).Clone()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
+	return transport
 }

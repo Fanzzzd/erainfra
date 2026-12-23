@@ -31,7 +31,6 @@ package cacheindex
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -148,7 +147,7 @@ type Record struct {
 // Created is the entry's creation time.
 func (r Record) Created() time.Time { return time.UnixMilli(r.CreatedAt).UTC() }
 
-func (i *Index) markDirty(repository string) {
+func (i *Index) scheduleDirty(repository string) {
 	i.dirtyMu.Lock()
 	defer i.dirtyMu.Unlock()
 	if i.dirty == nil {
@@ -169,46 +168,43 @@ func (i *Index) takeDirty() []string {
 	return repositories
 }
 
-// metadataMemo caches parsed entry documents by object name. An entry is
-// immutable — its object name carries its key, version, scope and creation
-// millisecond — so a document read once is the document forever, and only the
-// first sweep of a repository pays a read per entry.
+// maxMetadataMemoEntries bounds the in-memory entry metadata cache between
+// sweeps so busy build caches stay within a few megabytes.
+const maxMetadataMemoEntries = 32768
+
+// metadataMemo caches parsed entry documents by object name using a bounded
+// SIEVE cache. An entry is immutable because its object name carries its key,
+// version, scope and creation millisecond, so a document read once stays valid
+// until evicted.
 type metadataMemo struct {
-	mu      sync.Mutex
-	entries map[string]Entry
+	once  sync.Once
+	cache *sieveCache[string, Entry]
+}
+
+func (m *metadataMemo) ensure() *sieveCache[string, Entry] {
+	m.once.Do(func() {
+		m.cache = newSieveCache[string, Entry](maxMetadataMemoEntries)
+	})
+	return m.cache
 }
 
 func (m *metadataMemo) get(object string) (Entry, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	entry, ok := m.entries[object]
-	return entry, ok
+	return m.ensure().Get(object)
 }
 
 func (m *metadataMemo) put(object string, entry Entry) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.entries == nil {
-		m.entries = map[string]Entry{}
-	}
-	m.entries[object] = entry
+	m.ensure().Put(object, entry)
 }
 
 func (m *metadataMemo) forget(object string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.entries, object)
+	m.ensure().Delete(object)
 }
 
 // keepOnly drops every memoised entry under prefix that is not in keep.
 func (m *metadataMemo) keepOnly(prefix string, keep map[string]bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for object := range m.entries {
-		if strings.HasPrefix(object, prefix) && !keep[object] {
-			delete(m.entries, object)
-		}
-	}
+	m.ensure().KeepOnly(func(object string) bool {
+		return strings.HasPrefix(object, prefix)
+	}, keep)
 }
 
 // snapshot is one repository's objects, as listed.
@@ -328,28 +324,11 @@ func (i *Index) scan(ctx context.Context, repository string, garbage bool) (map[
 	return snapshots, nil
 }
 
-// entryAt reads one entry document, through the memo. A document that has gone
-// (another replica evicted it) or does not parse answers nil and no error: it
-// is not an entry anyone can restore.
+// entryAt reads one entry document, through the memo and flight coalescer. A
+// document that has gone (another replica evicted it) or does not parse answers
+// nil and no error: it is not an entry anyone can restore.
 func (i *Index) entryAt(ctx context.Context, object string) (*Entry, error) {
-	if entry, ok := i.memo.get(object); ok {
-		return &entry, nil
-	}
-	body, err := i.store.GetBytes(ctx, object, maxEntryMetadataBytes)
-	if err != nil {
-		if errors.Is(err, objectstore.ErrNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var entry Entry
-	if err := json.Unmarshal(body, &entry); err != nil {
-		i.logger.Warn("cache entry metadata does not parse", "object", object, "error", err)
-		return nil, nil
-	}
-	entry.Object = object
-	i.memo.put(object, entry)
-	return &entry, nil
+	return i.loadEntry(ctx, object)
 }
 
 // records turns a snapshot's entry names into records, reading each document at
@@ -458,6 +437,7 @@ func (i *Index) evict(ctx context.Context, record Record) error {
 		return err
 	}
 	i.memo.forget(record.Object)
+	i.exact.deleteKey(record.Repository, record.Version, record.Key)
 	if err := i.store.Delete(ctx, accessRoot+record.Object); err != nil {
 		return err
 	}
@@ -516,7 +496,7 @@ func (i *Index) SweepDirty(ctx context.Context) (SweepReport, error) {
 		total.add(report)
 		if err != nil {
 			// Put it back: the quota is still owed.
-			i.markDirty(repository)
+			i.scheduleDirty(repository)
 			return total, err
 		}
 	}
@@ -553,6 +533,7 @@ func (i *Index) sweep(ctx context.Context, repository string) (SweepReport, erro
 		prefix += repositorySegment(repository) + "/"
 	}
 	i.memo.keepOnly(prefix, seen)
+	i.exact.keepOnly(repository, seen)
 	return total, nil
 }
 
@@ -743,92 +724,4 @@ func (i *Index) sweepSnapshot(ctx context.Context, snap *snapshot) (SweepReport,
 		}
 	}
 	return report, live, nil
-}
-
-// Match selects entries for the admin API. Every field narrows; an empty field
-// matches anything. Exactly one of Key, Prefix and All is set for a delete.
-type Match struct {
-	// Key matches the cache key exactly.
-	Key string
-	// Prefix matches cache keys that start with it.
-	Prefix string
-	// Search matches cache keys that contain it.
-	Search string
-	// Version matches the client's version string exactly.
-	Version string
-	// Ref matches the scope an entry was saved under, such as refs/heads/main.
-	Ref string
-	// RepositoryID matches entries saved by that GitHub repository ID. Zero
-	// matches any.
-	RepositoryID int64
-	// All is the explicit "every entry", for clearing a repository.
-	All bool
-}
-
-// Matches reports whether a record is selected.
-func (m Match) Matches(record Record) bool {
-	if m.Key != "" && record.Key != m.Key {
-		return false
-	}
-	if m.Prefix != "" && !strings.HasPrefix(record.Key, m.Prefix) {
-		return false
-	}
-	if m.Search != "" && !strings.Contains(record.Key, m.Search) {
-		return false
-	}
-	if m.Version != "" && record.Version != m.Version {
-		return false
-	}
-	if m.Ref != "" && record.Ref != m.Ref {
-		return false
-	}
-	if m.RepositoryID != 0 && record.RepositoryID != m.RepositoryID {
-		return false
-	}
-	return true
-}
-
-// Entries lists one repository's entries that match. The repository is always
-// explicit: there is no call that reaches across repositories.
-func (i *Index) Entries(ctx context.Context, repository string, match Match) ([]Record, error) {
-	snapshots, err := i.scan(ctx, repository, false)
-	if err != nil {
-		return nil, err
-	}
-	snap := snapshots[repositorySegment(repository)]
-	if snap == nil {
-		return []Record{}, nil
-	}
-	records, err := i.records(ctx, snap)
-	if err != nil {
-		return nil, err
-	}
-	selected := make([]Record, 0, len(records))
-	for _, record := range records {
-		if match.Matches(record) {
-			selected = append(selected, record)
-		}
-	}
-	return selected, nil
-}
-
-// Remove deletes one repository's entries that match, through the same path
-// eviction takes: a restore after this returns is a miss, and the bytes go once
-// nothing can still be downloading them.
-func (i *Index) Remove(ctx context.Context, repository string, match Match) ([]Record, error) {
-	selected, err := i.Entries(ctx, repository, match)
-	if err != nil {
-		return nil, err
-	}
-	removed := make([]Record, 0, len(selected))
-	for _, record := range selected {
-		if err := i.evict(ctx, record); err != nil {
-			return removed, err
-		}
-		removed = append(removed, record)
-	}
-	if len(removed) > 0 {
-		i.markDirty(repository)
-	}
-	return removed, nil
 }

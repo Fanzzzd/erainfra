@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,11 +38,34 @@ type credentials struct {
 	region    string
 }
 
+type cachedSigningKey struct {
+	date string
+	key  []byte
+}
+
+func signingKeyCached(creds credentials, cache *atomic.Pointer[cachedSigningKey], now time.Time) []byte {
+	date := now.UTC().Format(dateLayout)
+	if cache != nil {
+		if cached := cache.Load(); cached != nil && cached.date == date {
+			return cached.key
+		}
+	}
+	key := signingKeyForDate(creds, date)
+	if cache != nil {
+		cache.Store(&cachedSigningKey{date: date, key: key})
+	}
+	return key
+}
+
 // signRequest signs req in place with the header form of SigV4. payloadHash is
 // either a hex sha256 of the body or unsignedPayload; a streaming body of known
 // length cannot be hashed without buffering it, and over TLS the transport
 // already covers integrity, so uploads pass unsignedPayload.
 func signRequest(req *http.Request, creds credentials, payloadHash string, now time.Time) {
+	signRequestWithKey(req, creds, signingKey(creds, now), payloadHash, now)
+}
+
+func signRequestWithKey(req *http.Request, creds credentials, key []byte, payloadHash string, now time.Time) {
 	now = now.UTC()
 	amzDate := now.Format(isoLayout)
 	scope := now.Format(dateLayout) + "/" + creds.region + "/" + service + "/aws4_request"
@@ -62,7 +86,7 @@ func signRequest(req *http.Request, creds credentials, payloadHash string, now t
 		payloadHash,
 	}, "\n")
 
-	signature := hex.EncodeToString(hmacSHA256(signingKey(creds, now), stringToSign(amzDate, scope, canonical)))
+	signature := hex.EncodeToString(hmacSHA256(key, stringToSign(amzDate, scope, canonical)))
 	req.Header.Set("Authorization", algorithm+
 		" Credential="+creds.accessKey+"/"+scope+
 		", SignedHeaders="+signedHeaders+
@@ -75,6 +99,10 @@ func signRequest(req *http.Request, creds credentials, payloadHash string, now t
 // the method is baked into the signature, the object is the path, and
 // X-Amz-Expires is the lifetime.
 func presignGet(target *url.URL, creds credentials, ttl time.Duration, now time.Time) string {
+	return presignGetWithKey(target, creds, signingKey(creds, now), ttl, now)
+}
+
+func presignGetWithKey(target *url.URL, creds credentials, key []byte, ttl time.Duration, now time.Time) string {
 	now = now.UTC()
 	amzDate := now.Format(isoLayout)
 	scope := now.Format(dateLayout) + "/" + creds.region + "/" + service + "/aws4_request"
@@ -96,7 +124,7 @@ func presignGet(target *url.URL, creds credentials, ttl time.Duration, now time.
 	}, "\n")
 
 	query.Set("X-Amz-Signature", hex.EncodeToString(
-		hmacSHA256(signingKey(creds, now), stringToSign(amzDate, scope, canonical))))
+		hmacSHA256(key, stringToSign(amzDate, scope, canonical))))
 
 	signed := *target
 	signed.RawQuery = canonicalQuery(query)
@@ -109,7 +137,11 @@ func stringToSign(amzDate, scope, canonical string) string {
 }
 
 func signingKey(creds credentials, now time.Time) []byte {
-	key := hmacSHA256([]byte("AWS4"+creds.secret), now.UTC().Format(dateLayout))
+	return signingKeyForDate(creds, now.UTC().Format(dateLayout))
+}
+
+func signingKeyForDate(creds credentials, date string) []byte {
+	key := hmacSHA256([]byte("AWS4"+creds.secret), date)
 	key = hmacSHA256(key, creds.region)
 	key = hmacSHA256(key, service)
 	return hmacSHA256(key, "aws4_request")

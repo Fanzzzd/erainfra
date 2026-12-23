@@ -147,19 +147,24 @@ func startJobHint(ctx context.Context, md guest.Metadata) (stop func()) {
 }
 
 // installTrustAnchor writes the interceptor's per-guest CA and folds it into the
-// system trust store. The runner is additionally handed the same path as
-// NODE_EXTRA_CA_CERTS because Node ships its own trust store and ignores this one.
-// It returns the guestcache trust-anchor installer, closing over the setup
-// context so update-ca-certificates is bounded by the same deadline as the rest.
+// system trust store. When /etc/ssl/certs/ca-certificates.crt already exists it
+// appends the CA atomically and creates the OpenSSL subject-hash symlink without
+// running update-ca-certificates across all system roots; otherwise it falls
+// back to update-ca-certificates bounded by ctx. The runner is additionally
+// handed the same path as NODE_EXTRA_CA_CERTS because Node ships its own trust
+// store and ignores this one.
 func installTrustAnchor(ctx context.Context) func([]byte) error {
+	store := trustAnchorStore{
+		anchorPath: cacheTrustAnchor,
+		bundlePath: guestcache.SystemTrustBundle,
+		certsDir:   filepath.Dir(guestcache.SystemTrustBundle),
+		fallback: func(ctx context.Context) error {
+			return runCmd(ctx, "update-ca-certificates")
+		},
+		logf: logf,
+	}
 	return func(caPEM []byte) error {
-		if err := os.MkdirAll(filepath.Dir(cacheTrustAnchor), 0o755); err != nil {
-			return fmt.Errorf("create trust-anchor directory: %w", err)
-		}
-		if err := os.WriteFile(cacheTrustAnchor, caPEM, 0o644); err != nil {
-			return fmt.Errorf("write trust anchor: %w", err)
-		}
-		return runCmd(ctx, "update-ca-certificates")
+		return store.install(ctx, caPEM)
 	}
 }
 

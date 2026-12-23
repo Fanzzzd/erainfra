@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/cacheindex"
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/config"
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/objectstore"
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/objectstore/fakes3"
@@ -61,6 +62,7 @@ func newHarnessWithEndpoint(t *testing.T, store *fakes3.Server, endpoint string,
 		LookupTimeout:   5 * time.Second,
 		ReserveTimeout:  10 * time.Second,
 		TransferTimeout: 2 * time.Minute,
+		ExactCacheTTL:   cacheindex.DefaultExactCacheTTL,
 		MaxEntryBytes:   1 << 30,
 		SpoolDir:        t.TempDir(),
 		Store: objectstore.S3Config{

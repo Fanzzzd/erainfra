@@ -394,3 +394,109 @@ func TestTableRefusesWhatTheProxyMustNotDial(t *testing.T) {
 		}
 	}
 }
+
+func TestReloadSkipsUnchangedStatAndPicksUpAtomicRename(t *testing.T) {
+	h := newHarness(t)
+	one := upstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "one") }))
+	two := upstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "two") }))
+	if err := WriteTable(h.routes, Table{V: 1, Revision: "r1", Gateway: true, Routes: []Route{{Host: "web", Upstream: ptr(one)}}}); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := h.proxy.Reload()
+	if err != nil || !changed {
+		t.Fatalf("first Reload = (%v, %v), want (true, nil)", changed, err)
+	}
+	changed, err = h.proxy.Reload()
+	if err != nil || changed {
+		t.Fatalf("second Reload = (%v, %v), want (false, nil)", changed, err)
+	}
+	if err := WriteTable(h.routes, Table{V: 1, Revision: "r2", Gateway: true, Routes: []Route{{Host: "web", Upstream: ptr(two)}}}); err != nil {
+		t.Fatal(err)
+	}
+	changed, err = h.proxy.Reload()
+	if err != nil || !changed {
+		t.Fatalf("after WriteTable Reload = (%v, %v), want (true, nil)", changed, err)
+	}
+	if got := body(t, h.do("web.example.test", http.MethodGet, "/", nil, nil)); got != "two" {
+		t.Fatalf("served %q, want two", got)
+	}
+}
+
+func BenchmarkGatewayReloadUnchanged(b *testing.B) {
+	routesPath := filepath.Join(b.TempDir(), "routes.json")
+	routes := make([]Route, 100)
+	for i := range routes {
+		addr := fmt.Sprintf("127.0.0.1:%d", 62000+i)
+		routes[i] = Route{Host: fmt.Sprintf("app-%03d", i), Upstream: &addr}
+	}
+	if err := WriteTable(routesPath, Table{V: 1, Revision: "r1", Gateway: true, Routes: routes}); err != nil {
+		b.Fatal(err)
+	}
+	p, err := New(Config{Zones: []string{"example.test"}, RoutesFile: routesPath})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := p.Reload(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := p.Reload(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGatewayReverseProxy(b *testing.B) {
+	payload := bytes.Repeat([]byte("a"), 64*1024)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer up.Close()
+	upAddr := strings.TrimPrefix(up.URL, "http://")
+
+	routesPath := filepath.Join(b.TempDir(), "routes.json")
+	if err := WriteTable(routesPath, Table{
+		V: 1, Revision: "r1", Gateway: true,
+		Routes: []Route{{Host: "bench", Upstream: &upAddr}},
+	}); err != nil {
+		b.Fatal(err)
+	}
+	p, err := New(Config{Zones: []string{"example.test"}, RoutesFile: routesPath})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := p.Reload(); err != nil {
+		b.Fatal(err)
+	}
+	ln, err := (&net.ListenConfig{}).Listen(b.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv := p.Server()
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+
+	client := &http.Client{Transport: &http.Transport{
+		Proxy:               nil,
+		DisableCompression:  true,
+		MaxIdleConnsPerHost: 32,
+	}}
+	url := "http://" + ln.Addr().String() + "/"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		req, err := http.NewRequestWithContext(b.Context(), http.MethodGet, url, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		req.Host = "bench.example.test"
+		resp, err := client.Do(req)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+}

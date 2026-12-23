@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { recoverFirecrackerOrphans } from "../orphan-recovery.ts";
+import { hasRemovedLiveIds, recoverFirecrackerOrphans } from "../orphan-recovery.ts";
 import type { ProfileSpec } from "../readiness.ts";
 
 const FIRECRACKER_PROFILE: ProfileSpec = {
@@ -77,5 +77,20 @@ describe("Agent startup orphan recovery", () => {
       true,
     );
     assert.equal(calls, 1);
+  });
+});
+
+describe("hasRemovedLiveIds", () => {
+  it("returns false for unchanged or purely additive live sets", () => {
+    assert.equal(hasRemovedLiveIds(new Set(), new Set()), false);
+    assert.equal(hasRemovedLiveIds(new Set(), new Set(["a1"])), false);
+    assert.equal(hasRemovedLiveIds(new Set(["a1"]), new Set(["a1", "a2"])), false);
+    assert.equal(hasRemovedLiveIds(new Set(["a1", "a2"]), new Set(["a1", "a2"])), false);
+  });
+
+  it("returns true whenever a previously live ID disappears or is replaced", () => {
+    assert.equal(hasRemovedLiveIds(new Set(["a1"]), new Set()), true);
+    assert.equal(hasRemovedLiveIds(new Set(["a1", "a2"]), new Set(["a1"])), true);
+    assert.equal(hasRemovedLiveIds(new Set(["a1", "a2"]), new Set(["a1", "a3"])), true);
   });
 });

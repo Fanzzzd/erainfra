@@ -213,7 +213,12 @@ func newHelper(ctx context.Context, cfg Config, dir string) *helper {
 	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Minute}
+		// Size the idle pool for concurrent cmd/go cache requests instead of
+		// http.DefaultTransport's 2-conn cap.
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.MaxIdleConns = 64
+		transport.MaxIdleConnsPerHost = 64
+		client = &http.Client{Transport: transport, Timeout: 10 * time.Minute}
 	}
 	stderr := cfg.Stderr
 	if stderr == nil {
@@ -354,16 +359,28 @@ func (h *helper) getRemote(id int64, actionID string) (response, bool) {
 	return response{ID: id, OutputID: raw, Size: size, Time: &now, DiskPath: h.outputPath(outputID)}, true
 }
 
+const copyBufSize = 128 << 10
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, copyBufSize)
+		return &buf
+	},
+}
+
 // storeVerified writes a downloaded body into the local tier only if it
 // hashes to its output ID, which cmd/go defines as the SHA-256 of the body. A
 // truncated or corrupted download is therefore a miss, never a bad object
 // handed to the compiler.
 func (h *helper) storeVerified(body io.Reader, outputID string, declared int64) (int64, error) {
+	bufp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufp)
+
 	final := h.outputPath(outputID)
 	if info, err := os.Stat(final); err == nil && (declared < 0 || info.Size() == declared) {
 		// Already here from an earlier action with the same output. Drain so
 		// the connection can be reused.
-		_, _ = io.Copy(io.Discard, body)
+		_, _ = io.CopyBuffer(io.Discard, body, *bufp)
 		return info.Size(), nil
 	}
 	tmp, err := os.CreateTemp(filepath.Join(h.dir, "tmp"), "get-*")
@@ -371,8 +388,12 @@ func (h *helper) storeVerified(body io.Reader, outputID string, declared int64) 
 		return 0, err
 	}
 	defer os.Remove(tmp.Name()) //nolint:errcheck // gone after the rename; this only cleans up a failure
+	bw := bufio.NewWriterSize(tmp, copyBufSize)
 	hash := sha256.New()
-	size, err := io.Copy(io.MultiWriter(tmp, hash), body)
+	size, err := io.CopyBuffer(io.MultiWriter(bw, hash), body, *bufp)
+	if flushErr := bw.Flush(); err == nil {
+		err = flushErr
+	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}

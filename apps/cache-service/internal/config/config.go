@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/cacheindex"
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/objectstore"
 	"github.com/Fanzzzd/erainfra/internal/cachetoken"
 )
@@ -66,6 +67,10 @@ type Config struct {
 	ReserveTimeout  time.Duration
 	TransferTimeout time.Duration
 
+	// ExactCacheTTL bounds how long a positive exact-key index lookup is cached
+	// in memory before re-listing the store. Zero disables it.
+	ExactCacheTTL time.Duration
+
 	MaxEntryBytes int64
 	SpoolDir      string
 	LogLevel      slog.Level
@@ -108,6 +113,7 @@ func Load() (Config, error) {
 		FactsWait:        45 * time.Second,
 		ReserveTimeout:   10 * time.Second,
 		TransferTimeout:  30 * time.Minute,
+		ExactCacheTTL:    cacheindex.DefaultExactCacheTTL,
 		MaxEntryBytes:    10 << 30,
 		IdleTTL:          7 * 24 * time.Hour,
 		RepoQuotaBytes:   10 << 30,
@@ -166,6 +172,13 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("ERAINFRA_CACHE_FACTS_WAIT must be a duration such as 45s, or 0 to refuse at once")
 		}
 		config.FactsWait = wait
+	}
+	if value := strings.TrimSpace(os.Getenv("ERAINFRA_CACHE_EXACT_CACHE_TTL")); value != "" {
+		ttl, err := ParseDuration(value)
+		if err != nil || ttl < 0 {
+			return Config{}, fmt.Errorf("ERAINFRA_CACHE_EXACT_CACHE_TTL must be a duration such as 5s, or 0 to disable")
+		}
+		config.ExactCacheTTL = ttl
 	}
 	for name, target := range map[string]*time.Duration{
 		"ERAINFRA_CACHE_DOWNLOAD_TTL":      &config.DownloadTTL,

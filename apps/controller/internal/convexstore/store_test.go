@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/fleet"
+	"github.com/Fanzzzd/erainfra/apps/controller/internal/httpclient"
 )
 
 func TestStoreUsesAuthenticatedFleetProtocol(t *testing.T) {
@@ -301,5 +302,19 @@ func TestCancelAttemptReportsAnAttemptThatAlreadyStartedAJob(t *testing.T) {
 	}
 	if err := store.CancelAttempt(t.Context(), "erainfra-4vcpu-ubuntu-2404", "other", "scale down"); err == nil || errors.Is(err, fleet.ErrAttemptRunning) {
 		t.Fatalf("500 = %v, want a plain error", err)
+	}
+}
+
+func TestNewUsesPooledTransportByDefault(t *testing.T) {
+	store, err := New("https://control.example.com", "controller-secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := store.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport = %T, want *http.Transport", store.client.Transport)
+	}
+	if tr.MaxIdleConnsPerHost != httpclient.MaxIdleConnsPerHost {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want %d", tr.MaxIdleConnsPerHost, httpclient.MaxIdleConnsPerHost)
 	}
 }

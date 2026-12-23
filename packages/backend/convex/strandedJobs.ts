@@ -259,6 +259,7 @@ export const scan = internalMutation({
         )
         .take(SCAN_BATCH)
     ).filter((row) => row.stranded === undefined);
+    const waitingProfiles = new Set(waiting.map((row) => row.profile));
     const ready = new Map<string, boolean>();
     let snapshot: SchedulerSnapshot | undefined;
     for (const row of waiting) {
@@ -272,7 +273,9 @@ export const scan = internalMutation({
           // A Profile removed under its jobs: nothing to judge readiness by, so leave them.
           hasReadyWorker = true;
         } else {
-          snapshot ??= await loadSchedulerSnapshot(ctx, now);
+          snapshot ??= await loadSchedulerSnapshot(ctx, now, undefined, {
+            onlyProfiles: waitingProfiles,
+          });
           hasReadyWorker =
             schedulableWorkers(snapshot, profile, now).length > 0 ||
             (await readyWorkerHeardSince(ctx, profile.name, cutoff));

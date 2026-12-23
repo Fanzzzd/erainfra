@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Fanzzzd/erainfra/apps/controller/internal/httpclient"
 	"github.com/actions/scaleset"
 	"github.com/golang-jwt/jwt/v4"
 )
@@ -113,7 +114,7 @@ func New(config Config) (*Client, error) {
 		now:         time.Now,
 	}
 	if client.http == nil {
-		client.http = &http.Client{}
+		client.http = httpclient.New(0)
 	}
 	if config.TokenSource != nil {
 		// Do not mutate a shared caller-owned client or forward a rotating

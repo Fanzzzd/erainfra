@@ -37,9 +37,30 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/cacheca"
 )
+
+type proxyBufPool struct {
+	pool sync.Pool
+}
+
+func newProxyBufPool(size int) *proxyBufPool {
+	return &proxyBufPool{
+		pool: sync.Pool{
+			New: func() any {
+				buf := make([]byte, size)
+				return &buf
+			},
+		},
+	}
+}
+
+func (p *proxyBufPool) Get() []byte  { return *p.pool.Get().(*[]byte) }
+func (p *proxyBufPool) Put(b []byte) { p.pool.Put(&b) }
+
+var sharedProxyBufPool = newProxyBufPool(128 << 10)
 
 // cacheServiceMarker is the v2 Actions cache Twirp path. On the intercepted host
 // GitHub serves cache v2 and Artifacts v4; only the CacheService path is
@@ -201,7 +222,8 @@ func buildProxy(
 	// the validation above.
 	target := *upstream
 	return &httputil.ReverseProxy{
-		Transport: transport,
+		Transport:  transport,
+		BufferPool: sharedProxyBufPool,
 		// FlushInterval -1 streams each write straight through, which matters for
 		// cache blobs that are hundreds of megabytes: buffering the whole body
 		// would hold it in host memory and stall the transfer.

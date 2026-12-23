@@ -10,33 +10,58 @@
 // A Transaction buffers its writes and applies them in one `transactionSync` at commit, so a
 // mutation that throws leaves nothing behind, as in Convex.
 
-import { convexToJson, jsonToConvex, type GenericValidator } from "convex/values";
+import { convexToJson, jsonToConvex, type GenericValidator, type Value } from "convex/values";
 
-import {
-  evaluate,
-  filterBuilder,
-  IndexRangeBuilder,
-  type Doc,
-  type Expression,
-  fieldValue,
-} from "./expressions.ts";
-import { encodeKey } from "./keys.ts";
+import { fieldValue, type Doc } from "./expressions.ts";
+import type { CommitChange, MutableCommitChange } from "./invalidation.ts";
 import type { Sql, SqlValue } from "./sql.ts";
-import { validateDocument } from "./validate.ts";
+import { Transaction } from "./transaction.ts";
+import {
+  indexKey,
+  SYSTEM_INDEXES,
+  type Row,
+  type SchemaInfo,
+  type StoreBackend,
+  type TableInfo,
+  type Write,
+} from "./types.ts";
 
-export type TableInfo = {
-  /** Index name to the indexed fields, without the implicit trailing _creationTime. */
-  indexes: Record<string, readonly string[]>;
-  /** The table's document validator, or undefined to accept any document. */
-  validator?: GenericValidator;
-};
+export {
+  cloneCommitChange,
+  createReadSet,
+  EMPTY_COMMIT_CHANGE,
+  mergeCommitChange,
+  readSetOverlaps,
+  SubscriptionIndex,
+  type CommitChange,
+  type MutableCommitChange,
+  type ReadRange,
+  type ReadSet,
+  type SubscriptionIndexStats,
+} from "./invalidation.ts";
+export {
+  Query,
+  Transaction,
+  type PaginationOptions,
+  type PaginationResult,
+  type ScanPlan,
+} from "./transaction.ts";
+export {
+  ALWAYS_TRUE,
+  indexKey,
+  rangeFields,
+  SYSTEM_INDEXES,
+  type RawRow,
+  type Row,
+  type SchemaInfo,
+  type TableInfo,
+  type Write,
+} from "./types.ts";
 
-export type SchemaInfo = { tables: Record<string, TableInfo>; validate: boolean };
+const SYSTEM_INDEX_ENTRIES: readonly (readonly [string, readonly string[]])[] =
+  Object.entries(SYSTEM_INDEXES);
 
-const SYSTEM_INDEXES: Record<string, readonly string[]> = {
-  by_creation_time: ["_creationTime"],
-  by_id: ["_id"],
-};
+const ID_TABLE_CACHE_LIMIT = 50_000;
 
 /** Reads table, index and validator definitions from the result of Convex's `defineSchema`. */
 export function schemaInfo(schema: {
@@ -56,30 +81,32 @@ export function schemaInfo(schema: {
   return { tables, validate: schema.schemaValidation !== false };
 }
 
-const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
-
-function newId(): string {
-  const bytes = new Uint8Array(20);
-  crypto.getRandomValues(bytes);
-  let out = "";
-  for (const b of bytes) out += BASE32[b & 31];
-  return out;
-}
-
 const serialize = (doc: Doc): string => JSON.stringify(convexToJson(doc));
 const deserialize = (text: string): Doc => jsonToConvex(JSON.parse(text)) as Doc;
 
-type Write = { table: string; doc: Doc | null };
+function samePrimitive(a: Value | undefined, b: Value | undefined): boolean {
+  return (typeof a !== "object" || a === null) && Object.is(a, b);
+}
 
-export type Row = { key: string; doc: Doc };
-
-export class Store {
+export class Store implements StoreBackend {
   private lastCreationTime = 0;
+  private commitSeq = 0;
+  private readonly indexesByTable = new Map<string, Record<string, readonly string[]>>();
+  private readonly indexEntriesByTable = new Map<
+    string,
+    readonly (readonly [string, readonly string[]])[]
+  >();
+  private readonly idTableCache = new Map<string, string>();
 
   constructor(
     readonly sql: Sql,
     readonly schema: SchemaInfo,
   ) {
+    for (const [table, info] of Object.entries(schema.tables)) {
+      const merged: Record<string, readonly string[]> = { ...SYSTEM_INDEXES, ...info.indexes };
+      this.indexesByTable.set(table, merged);
+      this.indexEntriesByTable.set(table, Object.entries(merged));
+    }
     this.migrate();
   }
 
@@ -88,7 +115,20 @@ export class Store {
   }
 
   indexesOf(table: string): Record<string, readonly string[]> {
-    return { ...SYSTEM_INDEXES, ...this.schema.tables[table]?.indexes };
+    return this.indexesByTable.get(table) ?? SYSTEM_INDEXES;
+  }
+
+  indexEntriesOf(table: string): readonly (readonly [string, readonly string[]])[] {
+    return this.indexEntriesByTable.get(table) ?? SYSTEM_INDEX_ENTRIES;
+  }
+
+  currentCommitSeq(): number {
+    return this.commitSeq;
+  }
+
+  private cacheIdTable(id: string, table: string): void {
+    if (this.idTableCache.size >= ID_TABLE_CACHE_LIMIT) this.idTableCache.clear();
+    this.idTableCache.set(id, table);
   }
 
   private migrate(): void {
@@ -119,7 +159,7 @@ export class Store {
         ...this.exec("SELECT DISTINCT tbl FROM _docs").map((r) => r.tbl as string),
       ]);
       for (const table of tables) {
-        for (const [index, fields] of Object.entries(this.indexesOf(table))) {
+        for (const [index, fields] of this.indexEntriesOf(table)) {
           wanted.set(`${table}\u0000${index}`, { table, index, fields });
         }
       }
@@ -163,82 +203,256 @@ export class Store {
     return this.lastCreationTime;
   }
 
-  readDoc(id: string): { table: string; doc: Doc } | null {
+  readDocRaw(id: string): { table: string; rawJson: string } | null {
     const row = this.exec("SELECT tbl, doc FROM _docs WHERE id = ?", id)[0];
-    return row ? { table: row.tbl as string, doc: deserialize(row.doc as string) } : null;
+    if (!row) return null;
+    const table = row.tbl as string;
+    this.cacheIdTable(id, table);
+    return { table, rawJson: row.doc as string };
+  }
+
+  readDoc(id: string): { table: string; doc: Doc } | null {
+    const raw = this.readDocRaw(id);
+    return raw ? { table: raw.table, doc: deserialize(raw.rawJson) } : null;
   }
 
   /** The table an ID was issued for, even if its document has since been deleted. */
   tableOfId(id: string): string | null {
+    const cached = this.idTableCache.get(id);
+    if (cached !== undefined) return cached;
     const row = this.exec("SELECT tbl FROM _ids WHERE id = ?", id)[0];
-    return row ? (row.tbl as string) : null;
+    if (!row) return null;
+    const table = row.tbl as string;
+    this.cacheIdTable(id, table);
+    return table;
   }
 
-  *scan(table: string, index: string, lo: string, hi: string, desc: boolean): Generator<Row> {
-    const rows = this.sql.exec(
-      `SELECT i.key AS key, d.doc AS doc FROM _index i JOIN _docs d ON d.id = i.id
+  count(table: string): number {
+    const row = this.exec("SELECT COUNT(*) AS n FROM _docs WHERE tbl = ?", table)[0];
+    return typeof row?.n === "number" ? row.n : Number(row?.n ?? 0);
+  }
+
+  *scan(
+    table: string,
+    index: string,
+    lo: string,
+    hi: string,
+    desc: boolean,
+    limit?: number,
+  ): Generator<Row> {
+    const rows =
+      limit !== undefined
+        ? this.sql.exec(
+            `SELECT i.key AS key, d.doc AS doc FROM _index i JOIN _docs d ON d.id = i.id
+       WHERE i.tbl = ? AND i.idx = ? AND i.key >= ? AND i.key < ? ORDER BY i.key ${desc ? "DESC" : "ASC"} LIMIT ?`,
+            table,
+            index,
+            lo,
+            hi,
+            limit,
+          )
+        : this.sql.exec(
+            `SELECT i.key AS key, d.doc AS doc FROM _index i JOIN _docs d ON d.id = i.id
        WHERE i.tbl = ? AND i.idx = ? AND i.key >= ? AND i.key < ? ORDER BY i.key ${desc ? "DESC" : "ASC"}`,
-      table,
-      index,
-      lo,
-      hi,
-    );
+            table,
+            index,
+            lo,
+            hi,
+          );
     for (const row of rows) yield { key: row.key as string, doc: deserialize(row.doc as string) };
   }
 
-  private readonly commitListeners = new Set<(tables: ReadonlySet<string>) => void>();
+  *scanRaw(
+    table: string,
+    index: string,
+    lo: string,
+    hi: string,
+    desc: boolean,
+    limit?: number,
+    includeId = false,
+  ): Generator<{ key: string; id?: string; rawJson: string }> {
+    const select = includeId
+      ? "SELECT i.key AS key, d.doc AS doc, i.id AS id FROM _index i JOIN _docs d ON d.id = i.id"
+      : "SELECT i.key AS key, d.doc AS doc FROM _index i JOIN _docs d ON d.id = i.id";
+    const order = desc ? "DESC" : "ASC";
+    const rows =
+      limit !== undefined
+        ? this.sql.exec(
+            `${select}
+       WHERE i.tbl = ? AND i.idx = ? AND i.key >= ? AND i.key < ? ORDER BY i.key ${order} LIMIT ?`,
+            table,
+            index,
+            lo,
+            hi,
+            limit,
+          )
+        : this.sql.exec(
+            `${select}
+       WHERE i.tbl = ? AND i.idx = ? AND i.key >= ? AND i.key < ? ORDER BY i.key ${order}`,
+            table,
+            index,
+            lo,
+            hi,
+          );
+    if (includeId) {
+      for (const row of rows) {
+        yield { key: row.key as string, id: row.id as string, rawJson: row.doc as string };
+      }
+    } else {
+      for (const row of rows) {
+        yield { key: row.key as string, rawJson: row.doc as string };
+      }
+    }
+  }
 
-  /** Calls `listener` with the tables each commit wrote. Returns a function that unsubscribes. */
-  onCommit(listener: (tables: ReadonlySet<string>) => void): () => void {
+  private readonly commitListeners = new Set<(change: CommitChange) => void>();
+
+  /** Calls `listener` with the scoped change set each commit wrote. Returns an unsubscribe fn. */
+  onCommit(listener: (change: CommitChange) => void): () => void {
     this.commitListeners.add(listener);
     return () => this.commitListeners.delete(listener);
   }
 
-  apply(writes: Map<string, Write>): void {
+  apply(
+    writes: Map<string, Write>,
+    baseDocs?: ReadonlyMap<string, { table: string; doc: Doc } | null>,
+    startSeq?: number,
+  ): void {
     if (writes.size === 0) return;
-    this.write(writes);
-    const tables = new Set([...writes.values()].map((w) => w.table));
-    for (const listener of this.commitListeners) listener(tables);
+    const trackChange = this.commitListeners.size > 0;
+    const { change, newIds } = this.write(writes, baseDocs, startSeq, trackChange);
+    this.commitSeq++;
+    for (let i = 0; i < newIds.length; i++) {
+      this.cacheIdTable(newIds[i][0], newIds[i][1]);
+    }
+    if (change && (change.tables.size > 0 || change.ids.size > 0)) {
+      for (const listener of this.commitListeners) listener(change);
+    }
   }
 
-  private write(writes: Map<string, Write>): void {
+  private write(
+    writes: Map<string, Write>,
+    baseDocs: ReadonlyMap<string, { table: string; doc: Doc } | null> | undefined,
+    startSeq: number | undefined,
+    trackChange: boolean,
+  ): { change: MutableCommitChange | null; newIds: [string, string][] } {
+    const canReuseBase = baseDocs !== undefined && startSeq === this.commitSeq;
+    const change: MutableCommitChange | null = trackChange
+      ? { tables: new Set(), ids: new Set(), indexKeys: new Map() }
+      : null;
+    const newIds: [string, string][] = [];
+    const recordKey = (tableIndex: string, key: string) => {
+      const list = change!.indexKeys.get(tableIndex);
+      if (list) list.push(key);
+      else change!.indexKeys.set(tableIndex, [key]);
+    };
+
     this.sql.transactionSync(() => {
       for (const [id, { table, doc }] of writes) {
-        const stored = this.readDoc(id);
-        const indexes = this.indexesOf(table);
-        if (stored) {
-          for (const [index, fields] of Object.entries(indexes)) {
+        const stored = canReuseBase && baseDocs.has(id) ? baseDocs.get(id)! : this.readDoc(id);
+        const entries = this.indexEntriesOf(table);
+
+        if (doc === null) {
+          if (stored) {
+            if (change) {
+              change.tables.add(table);
+              change.ids.add(id);
+            }
+            for (let i = 0; i < entries.length; i++) {
+              const [index, fields] = entries[i];
+              const oldKey = indexKey(stored.doc, fields);
+              this.exec(
+                "DELETE FROM _index WHERE tbl = ? AND idx = ? AND key = ?",
+                table,
+                index,
+                oldKey,
+              );
+              if (change) recordKey(`${table}\u0000${index}`, oldKey);
+            }
+            this.exec("DELETE FROM _docs WHERE id = ?", id);
+          } else {
+            // Inserted and deleted within the same transaction: keep the ID valid for normalizeId.
+            this.exec("INSERT OR IGNORE INTO _ids (id, tbl) VALUES (?, ?)", id, table);
+            newIds.push([id, table]);
+          }
+          continue;
+        }
+
+        if (change) {
+          change.tables.add(table);
+          change.ids.add(id);
+        }
+
+        if (!stored) {
+          this.exec("INSERT OR IGNORE INTO _ids (id, tbl) VALUES (?, ?)", id, table);
+          newIds.push([id, table]);
+          this.exec(
+            "INSERT INTO _docs (id, tbl, ct, doc) VALUES (?, ?, ?, ?)",
+            id,
+            table,
+            doc._creationTime as number,
+            serialize(doc),
+          );
+          for (let i = 0; i < entries.length; i++) {
+            const [index, fields] = entries[i];
+            const newKey = indexKey(doc, fields);
+            this.exec(
+              "INSERT INTO _index (tbl, idx, key, id) VALUES (?, ?, ?, ?)",
+              table,
+              index,
+              newKey,
+              id,
+            );
+            if (change) recordKey(`${table}\u0000${index}`, newKey);
+          }
+          continue;
+        }
+
+        // Updating an existing document: `_ids` already contains `(id, table)`.
+        this.exec("UPDATE _docs SET doc = ? WHERE id = ?", serialize(doc), id);
+        for (let i = 0; i < entries.length; i++) {
+          const [index, fields] = entries[i];
+          let unchanged = true;
+          for (let j = 0; j < fields.length; j++) {
+            const f = fields[j];
+            if (!samePrimitive(fieldValue(stored.doc, f), fieldValue(doc, f))) {
+              unchanged = false;
+              break;
+            }
+          }
+          if (unchanged) {
+            if (change) recordKey(`${table}\u0000${index}`, indexKey(doc, fields));
+            continue;
+          }
+          const oldKey = indexKey(stored.doc, fields);
+          const newKey = indexKey(doc, fields);
+          if (oldKey !== newKey) {
             this.exec(
               "DELETE FROM _index WHERE tbl = ? AND idx = ? AND key = ?",
               table,
               index,
-              indexKey(stored.doc, fields),
+              oldKey,
             );
+            this.exec(
+              "INSERT INTO _index (tbl, idx, key, id) VALUES (?, ?, ?, ?)",
+              table,
+              index,
+              newKey,
+              id,
+            );
+            if (change) {
+              const ti = `${table}\u0000${index}`;
+              recordKey(ti, oldKey);
+              recordKey(ti, newKey);
+            }
+          } else if (change) {
+            recordKey(`${table}\u0000${index}`, newKey);
           }
-        }
-        if (doc === null) {
-          this.exec("DELETE FROM _docs WHERE id = ?", id);
-          continue;
-        }
-        this.exec("INSERT OR IGNORE INTO _ids (id, tbl) VALUES (?, ?)", id, table);
-        this.exec(
-          "INSERT INTO _docs (id, tbl, ct, doc) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET doc = excluded.doc",
-          id,
-          table,
-          doc._creationTime as number,
-          serialize(doc),
-        );
-        for (const [index, fields] of Object.entries(indexes)) {
-          this.exec(
-            "INSERT INTO _index (tbl, idx, key, id) VALUES (?, ?, ?, ?)",
-            table,
-            index,
-            indexKey(doc, fields),
-            id,
-          );
         }
       }
     });
+
+    return { change, newIds };
   }
 
   /** Starts a transaction. Reads see its own writes; nothing is stored until `commit`. */
@@ -253,353 +467,4 @@ export class Store {
     tx.commit();
     return result;
   }
-}
-
-/**
- * The fields a range may name on an index: its own, then the implicit _creationTime every user
- * index ends with (the key layout in indexKey already sorts by it).
- */
-export function rangeFields(index: string, fields: readonly string[]): readonly string[] {
-  return index in SYSTEM_INDEXES ? fields : [...fields, "_creationTime"];
-}
-
-export function indexKey(doc: Doc, fields: readonly string[]): string {
-  return encodeKey([...fields.map((f) => fieldValue(doc, f)), doc._creationTime, doc._id]);
-}
-
-const clone = <T>(v: T): T => structuredClone(v);
-
-export class Transaction {
-  readonly writes = new Map<string, Write>();
-  /** The tables this transaction read, for invalidating live queries. */
-  readonly reads = new Set<string>();
-  private committed = false;
-
-  constructor(private readonly store: Store) {}
-
-  private lookup(id: string): { table: string; doc: Doc | null } | null {
-    const table = this.tableOf(id);
-    if (table) this.reads.add(table);
-    const written = this.writes.get(id);
-    if (written) return written;
-    return this.store.readDoc(id);
-  }
-
-  private tableOf = (id: string): string | null =>
-    this.writes.get(id)?.table ?? this.store.tableOfId(id);
-
-  private validate(table: string, doc: Doc): void {
-    const info = this.store.schema.tables[table];
-    if (!info) {
-      if (this.store.schema.validate) throw new Error(`Table "${table}" is not in the schema`);
-      return;
-    }
-    if (this.store.schema.validate && info.validator) {
-      validateDocument(table, info.validator, doc, this.tableOf);
-    }
-  }
-
-  // Convex accepts `get(id)` and, newer, `get(table, id)`; the same holds for patch, replace and
-  // delete.
-  private resolve(args: unknown[]): { id: string; rest: unknown[]; table?: string } {
-    if (args.length >= 2 && typeof args[1] === "string") {
-      return { table: args[0] as string, id: args[1], rest: args.slice(2) };
-    }
-    return { id: args[0] as string, rest: args.slice(1) };
-  }
-
-  private existing(id: string, table: string | undefined, op: string): { table: string; doc: Doc } {
-    const found = this.lookup(id);
-    if (!found || found.doc === null) throw new Error(`${op}: no document with ID "${id}"`);
-    if (table && found.table !== table)
-      throw new Error(`${op}: ID "${id}" is not in table "${table}"`);
-    return { table: found.table, doc: found.doc };
-  }
-
-  async get(...args: unknown[]): Promise<Doc | null> {
-    const { id, table } = this.resolve(args);
-    const found = this.lookup(id);
-    if (!found || found.doc === null) return null;
-    if (table && found.table !== table) return null;
-    return clone(found.doc);
-  }
-
-  async insert(table: string, value: Doc): Promise<string> {
-    if (table.startsWith("_")) throw new Error(`insert: "${table}" is a system table`);
-    if ("_id" in value || "_creationTime" in value) {
-      throw new Error("insert: the document must not set _id or _creationTime");
-    }
-    const id = newId();
-    const doc = stripUndefined({
-      ...clone(value),
-      _id: id,
-      _creationTime: this.store.nextCreationTime(),
-    });
-    this.validate(table, doc);
-    this.writes.set(id, { table, doc });
-    return id;
-  }
-
-  async patch(...args: unknown[]): Promise<void> {
-    const { id, table, rest } = this.resolve(args);
-    const value = rest[0] as Doc;
-    const current = this.existing(id, table, "patch");
-    for (const field of ["_id", "_creationTime"] as const) {
-      if (field in value && value[field] !== undefined && value[field] !== current.doc[field]) {
-        throw new Error(`patch: ${field} cannot change`);
-      }
-    }
-    const next: Doc = { ...current.doc };
-    for (const [k, v] of Object.entries(clone(value))) {
-      if (v === undefined) delete next[k];
-      else next[k] = v;
-    }
-    this.validate(current.table, next);
-    this.writes.set(id, { table: current.table, doc: next });
-  }
-
-  async replace(...args: unknown[]): Promise<void> {
-    const { id, table, rest } = this.resolve(args);
-    const value = rest[0] as Doc;
-    const current = this.existing(id, table, "replace");
-    const next = stripUndefined({
-      ...clone(value),
-      _id: current.doc._id,
-      _creationTime: current.doc._creationTime,
-    });
-    this.validate(current.table, next);
-    this.writes.set(id, { table: current.table, doc: next });
-  }
-
-  async delete(...args: unknown[]): Promise<void> {
-    const { id, table } = this.resolve(args);
-    const current = this.existing(id, table, "delete");
-    this.writes.set(id, { table: current.table, doc: null });
-  }
-
-  /** The table an ID belongs to, counting this transaction's inserts. */
-  tableOfId(id: string): string | null {
-    return this.tableOf(id);
-  }
-
-  normalizeId(table: string, id: string): string | null {
-    return this.tableOf(id) === table ? id : null;
-  }
-
-  query(table: string): Query {
-    return new Query(this.store, this, table);
-  }
-
-  /** Writes in this transaction to `table`, as [id, doc or null for a delete]. */
-  pending(table: string): [string, Doc | null][] {
-    const out: [string, Doc | null][] = [];
-    for (const [id, w] of this.writes) if (w.table === table) out.push([id, w.doc]);
-    return out;
-  }
-
-  // Index order from SQL merged with this transaction's own writes: stored rows the transaction
-  // changed or deleted are skipped, and its new versions are merged in by key. With `after`, only
-  // rows past that key in the plan's order.
-  *scan(plan: ScanPlan, after?: string): Generator<Row> {
-    let { lo, hi } = plan;
-    if (after !== undefined) {
-      if (plan.desc) hi = after < hi ? after : hi;
-      else lo = `${after}0` > lo ? `${after}0` : lo;
-    }
-    const fields = this.store.indexesOf(plan.table)[plan.index];
-    if (!fields) throw new Error(`Index "${plan.table}.${plan.index}" is not defined`);
-    this.reads.add(plan.table);
-    const pending = this.pending(plan.table);
-    const touched = new Set(pending.map(([id]) => id));
-    const overlay: Row[] = [];
-    for (const [, doc] of pending) {
-      if (!doc) continue;
-      const key = indexKey(doc, fields);
-      if (key >= lo && key < hi) overlay.push({ key, doc });
-    }
-    overlay.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) * (plan.desc ? -1 : 1));
-    let o = 0;
-    for (const row of this.store.scan(plan.table, plan.index, lo, hi, plan.desc)) {
-      if (touched.has(row.doc._id as string)) continue;
-      while (o < overlay.length && before(overlay[o], row, plan.desc)) {
-        const next = overlay[o++];
-        if (plan.matches(next.doc)) yield { key: next.key, doc: clone(next.doc) };
-      }
-      if (plan.matches(row.doc)) yield row;
-    }
-    while (o < overlay.length) {
-      const next = overlay[o++];
-      if (plan.matches(next.doc)) yield { key: next.key, doc: clone(next.doc) };
-    }
-  }
-
-  // A cursor is "<fingerprint>.<key>". The fingerprint binds it to the query that issued it, so
-  // a cursor from another query, or a made-up one, is refused, as Convex refuses it.
-  page(plan: ScanPlan, opts: PaginationOptions): PaginationResult {
-    const fp = fingerprint(plan);
-    const end = `${fp}.${END_CURSOR}`;
-    if (opts.cursor === end) return { page: [], isDone: true, continueCursor: end };
-    let after: string | undefined;
-    if (opts.cursor !== null) {
-      const dot = opts.cursor.indexOf(".");
-      const key = opts.cursor.slice(dot + 1);
-      if (dot < 0 || opts.cursor.slice(0, dot) !== fp || !/^[0-9a-f]+$/.test(key)) {
-        throw new Error("InvalidCursor: the cursor was not issued for this query");
-      }
-      after = key;
-    }
-    const page: Doc[] = [];
-    let last = after;
-    let isDone = true;
-    for (const row of this.scan(plan, after)) {
-      if (page.length >= opts.numItems) {
-        isDone = false;
-        break;
-      }
-      page.push(row.doc);
-      last = row.key;
-    }
-    return { page, isDone, continueCursor: isDone ? end : `${fp}.${last as string}` };
-  }
-
-  /** Inserts into a system table (`_scheduled_functions`, `_storage`); only the platform does. */
-  insertSystem(table: string, value: Doc): string {
-    if (!table.startsWith("_")) throw new Error(`insertSystem: "${table}" is not a system table`);
-    const id = newId();
-    const doc = stripUndefined({
-      ...clone(value),
-      _id: id,
-      _creationTime: this.store.nextCreationTime(),
-    });
-    this.writes.set(id, { table, doc });
-    return id;
-  }
-
-  /** Patches a system-table document without schema validation. */
-  patchSystem(id: string, value: Doc): void {
-    const current = this.existing(id, undefined, "patchSystem");
-    if (!current.table.startsWith("_")) throw new Error("patchSystem: not a system table");
-    this.writes.set(id, { table: current.table, doc: { ...current.doc, ...clone(value) } });
-  }
-
-  commit(): void {
-    if (this.committed) throw new Error("transaction already committed");
-    this.committed = true;
-    this.store.apply(this.writes);
-  }
-}
-
-function fingerprint(plan: ScanPlan): string {
-  // FNV-1a over the parts that define the query's order and range.
-  let h = 0x811c9dc5;
-  for (const ch of `${plan.table}\u0000${plan.index}\u0000${plan.lo}\u0000${plan.hi}\u0000${plan.desc}`) {
-    h ^= ch.charCodeAt(0);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h.toString(36);
-}
-
-function stripUndefined(doc: Doc): Doc {
-  for (const k of Object.keys(doc)) if (doc[k] === undefined) delete doc[k];
-  return doc;
-}
-
-export type PaginationOptions = { numItems: number; cursor: string | null };
-export type PaginationResult = { page: Doc[]; isDone: boolean; continueCursor: string };
-
-const END_CURSOR = "_end";
-
-/** A resolved query: one index range, an order and a document predicate. */
-export type ScanPlan = {
-  table: string;
-  index: string;
-  lo: string;
-  hi: string;
-  desc: boolean;
-  matches: (doc: Doc) => boolean;
-};
-
-export class Query {
-  private index = "by_creation_time";
-  private range: IndexRangeBuilder;
-  private desc = false;
-  private filters: Expression[] = [];
-
-  constructor(
-    private readonly store: Store,
-    private readonly tx: Transaction,
-    private readonly table: string,
-  ) {
-    this.range = new IndexRangeBuilder(this.index, SYSTEM_INDEXES.by_creation_time);
-  }
-
-  withIndex(name: string, build?: (q: IndexRangeBuilder) => IndexRangeBuilder): this {
-    const fields = this.store.indexesOf(this.table)[name];
-    if (!fields) throw new Error(`Index "${this.table}.${name}" is not defined`);
-    this.index = name;
-    this.range = new IndexRangeBuilder(name, rangeFields(name, fields));
-    if (build) build(this.range);
-    return this;
-  }
-
-  fullTableScan(): this {
-    return this;
-  }
-
-  order(order: "asc" | "desc"): this {
-    this.desc = order === "desc";
-    return this;
-  }
-
-  filter(build: (q: typeof filterBuilder) => Expression): this {
-    this.filters.push(build(filterBuilder));
-    return this;
-  }
-
-  plan(): ScanPlan {
-    const filters = this.filters;
-    return {
-      table: this.table,
-      index: this.index,
-      ...this.range.keyRange(),
-      desc: this.desc,
-      matches: (doc) => filters.every((f) => evaluate(f, doc) === true),
-    };
-  }
-
-  async take(n: number): Promise<Doc[]> {
-    const out: Doc[] = [];
-    if (n <= 0) return out;
-    for (const row of this.tx.scan(this.plan())) {
-      out.push(row.doc);
-      if (out.length >= n) break;
-    }
-    return out;
-  }
-
-  async collect(): Promise<Doc[]> {
-    return [...this.tx.scan(this.plan())].map((r) => r.doc);
-  }
-
-  async first(): Promise<Doc | null> {
-    return (await this.take(1))[0] ?? null;
-  }
-
-  async unique(): Promise<Doc | null> {
-    const found = await this.take(2);
-    if (found.length > 1) throw new Error(`unique() on ${this.table} found more than one document`);
-    return found[0] ?? null;
-  }
-
-  async paginate(opts: PaginationOptions): Promise<PaginationResult> {
-    return this.tx.page(this.plan(), opts);
-  }
-
-  async *[Symbol.asyncIterator](): AsyncGenerator<Doc> {
-    for (const row of this.tx.scan(this.plan())) yield row.doc;
-  }
-}
-
-function before(a: Row, b: Row, desc: boolean): boolean {
-  return desc ? a.key > b.key : a.key < b.key;
 }

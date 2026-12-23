@@ -1,28 +1,37 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 )
 
+var cellSanitizer = strings.NewReplacer("\t", " ", "\n", " ")
+
 // writeJSON prints a value indented, with a trailing newline, so `| jq` and a
 // human both read it.
 func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
+	bw := bufio.NewWriterSize(w, 64*1024)
+	enc := json.NewEncoder(bw)
 	enc.SetIndent("", "  ")
 	enc.SetEscapeHTML(false)
-	return enc.Encode(v)
+	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 // writeRawJSON re-indents a body from the API without decoding it, so a field
 // the server adds later reaches scripts without a CLI release.
 func writeRawJSON(w io.Writer, body []byte) error {
 	var out bytes.Buffer
+	out.Grow(len(body) + len(body)/4 + 1)
 	if err := json.Indent(&out, body, "", "  "); err != nil {
 		return err
 	}
@@ -36,11 +45,20 @@ func newTable(w io.Writer) *tabwriter.Writer {
 }
 
 func row(tw *tabwriter.Writer, cells ...string) {
+	var stackBuf [256]byte
+	line := stackBuf[:0]
 	for i, cell := range cells {
+		if i > 0 {
+			line = append(line, '\t')
+		}
 		// A tab or newline inside a value would break the column layout.
-		cells[i] = strings.NewReplacer("\t", " ", "\n", " ").Replace(cell)
+		if strings.ContainsAny(cell, "\t\n") {
+			cell = cellSanitizer.Replace(cell)
+		}
+		line = append(line, cell...)
 	}
-	_, _ = fmt.Fprintln(tw, strings.Join(cells, "\t"))
+	line = append(line, '\n')
+	_, _ = tw.Write(line)
 }
 
 func orDash(value *string) string {
@@ -61,18 +79,16 @@ func ago(timestamp *string, now time.Time) string {
 	}
 	elapsed := now.Sub(at)
 	switch {
-	case elapsed < 0:
-		return "just now"
 	case elapsed < 5*time.Second:
 		return "just now"
 	case elapsed < time.Minute:
-		return fmt.Sprintf("%ds ago", int(elapsed.Seconds()))
+		return strconv.Itoa(int(elapsed.Seconds())) + "s ago"
 	case elapsed < time.Hour:
-		return fmt.Sprintf("%dm ago", int(elapsed.Minutes()))
+		return strconv.Itoa(int(elapsed.Minutes())) + "m ago"
 	case elapsed < 48*time.Hour:
-		return fmt.Sprintf("%dh ago", int(elapsed.Hours()))
+		return strconv.Itoa(int(elapsed.Hours())) + "h ago"
 	}
-	return fmt.Sprintf("%dd ago", int(elapsed.Hours()/24))
+	return strconv.Itoa(int(elapsed.Hours()/24)) + "d ago"
 }
 
 // millis renders a duration the API reports in milliseconds.
@@ -83,9 +99,9 @@ func millis(ms *int64) string {
 	d := time.Duration(*ms) * time.Millisecond
 	switch {
 	case d < time.Second:
-		return fmt.Sprintf("%dms", *ms)
+		return strconv.FormatInt(*ms, 10) + "ms"
 	case d < time.Minute:
-		return fmt.Sprintf("%ds", int(d.Seconds()))
+		return strconv.Itoa(int(d.Seconds())) + "s"
 	case d < time.Hour:
 		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
 	}
@@ -94,7 +110,7 @@ func millis(ms *int64) string {
 
 func memory(mib int64) string {
 	if mib%1024 == 0 {
-		return fmt.Sprintf("%d GiB", mib/1024)
+		return strconv.FormatInt(mib/1024, 10) + " GiB"
 	}
-	return fmt.Sprintf("%d MiB", mib)
+	return strconv.FormatInt(mib, 10) + " MiB"
 }

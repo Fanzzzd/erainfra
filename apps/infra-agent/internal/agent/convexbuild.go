@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -11,10 +12,16 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/rename"
+	"github.com/klauspost/compress/gzip"
 )
 
 // The build steps of the deploy pipeline when Convex coordinates it (connect-convex mode). They
@@ -80,57 +87,257 @@ func (b ConvexBuilder) checkout(ctx context.Context, r ShellRunner, dir string, 
 	}
 }
 
-func (b ConvexBuilder) fetchUpload(ctx context.Context, r ShellRunner, dir, raw string) error {
+var uploadHTTPClient = &http.Client{Timeout: 10 * time.Minute}
+
+var errUploadTooLarge = errors.New("upload is larger than the limit")
+
+var specCandidates = []string{"erainfra.yaml", "erainfra.yml", "portless.yaml", "portless.yml"}
+
+func (b ConvexBuilder) openUpload(ctx context.Context, raw string) (*http.Response, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil || u.Host == "" {
-		return errors.New("invalid upload URL")
+		return nil, errors.New("invalid upload URL")
 	}
 	loopback := false
 	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() {
 		loopback = true
 	}
 	if u.Scheme != "https" && (u.Scheme != "http" || !loopback || !b.AllowLoopbackHTTP) {
-		return errors.New("upload URL must be HTTPS")
+		return nil, errors.New("upload URL must be HTTPS")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return errors.New("invalid upload URL")
+		return nil, errors.New("invalid upload URL")
 	}
-	client := &http.Client{Timeout: 10 * time.Minute}
-	resp, err := client.Do(req)
+	resp, err := uploadHTTPClient.Do(req)
 	if err != nil {
 		// The URL is a capability; neither it nor an error quoting it leaves this function.
-		return errors.New("upload download failed")
+		return nil, errors.New("upload download failed")
 	}
-	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("upload download failed: status %d", resp.StatusCode)
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("upload download failed: status %d", resp.StatusCode)
 	}
-	archive := filepath.Join(dir, "source.tgz")
-	f, err := os.OpenFile(archive, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if resp.ContentLength > MaxUploadBytes {
+		_ = resp.Body.Close()
+		return nil, errUploadTooLarge
+	}
+	return resp, nil
+}
+
+type uploadLimitReader struct {
+	r           io.Reader
+	limit       int64
+	read        int64
+	tooLarge    atomic.Bool
+	downloadErr atomic.Bool
+	onTooLarge  func()
+}
+
+func (u *uploadLimitReader) Read(p []byte) (int, error) {
+	n, err := u.r.Read(p)
+	u.read += int64(n)
+	if u.read > u.limit {
+		u.tooLarge.Store(true)
+		if u.onTooLarge != nil {
+			u.onTooLarge()
+		}
+		return 0, errUploadTooLarge
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		u.downloadErr.Store(true)
+	}
+	return n, err
+}
+
+func (b ConvexBuilder) fetchUpload(ctx context.Context, r ShellRunner, dir, raw string) error {
+	resp, err := b.openUpload(ctx, raw)
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(f, io.LimitReader(resp.Body, MaxUploadBytes+1))
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return errors.New("upload download failed")
-	}
-	if n > MaxUploadBytes {
-		return errors.New("upload is larger than the limit")
-	}
+	defer func() { _ = resp.Body.Close() }()
 	tree := filepath.Join(dir, "src")
 	if err := os.Mkdir(tree, 0o700); err != nil {
 		return err
 	}
+	// Stream the upload straight into tar -xz without a source.tgz disk round-trip.
 	// tar refuses absolute and ..-escaping member names by default; --no-same-owner keeps a root
 	// agent from restoring the archive's owners.
-	if out, err := r.combinedOutput(exec.CommandContext(ctx, "tar", "-xzf", archive, "-C", tree, "--no-same-owner")); err != nil {
+	tarCtx, cancelTar := context.WithCancel(ctx)
+	defer cancelTar()
+	lr := &uploadLimitReader{
+		r:          resp.Body,
+		limit:      MaxUploadBytes,
+		onTooLarge: cancelTar,
+	}
+	cmd := exec.CommandContext(tarCtx, "tar", "-xzf", "-", "-C", tree, "--no-same-owner")
+	cmd.Stdin = lr
+	out, err := r.combinedOutput(cmd)
+	if lr.tooLarge.Load() {
+		return errUploadTooLarge
+	}
+	if lr.downloadErr.Load() {
+		return errors.New("upload download failed")
+	}
+	if err != nil {
 		return fmt.Errorf("extract upload: %w: %s", err, firstLine(out))
 	}
-	return os.Remove(archive)
+	return nil
+}
+
+func specCandidateIndex(name string) int {
+	// Reject absolute paths and path traversal segments explicitly.
+	if strings.HasPrefix(name, "/") {
+		return -1
+	}
+	clean := strings.TrimPrefix(name, "./")
+	if strings.Contains(clean, "/") || strings.Contains(clean, "\\") || clean == ".." {
+		return -1
+	}
+	for i, cand := range specCandidates {
+		if clean == cand {
+			return i
+		}
+	}
+	return -1
+}
+
+var specGzipReaderPool sync.Pool
+
+func acquireSpecGzipReader(r io.Reader) (*gzip.Reader, error) {
+	if v := specGzipReaderPool.Get(); v != nil {
+		gz := v.(*gzip.Reader)
+		if err := gz.Reset(r); err != nil {
+			return nil, err
+		}
+		return gz, nil
+	}
+	return gzip.NewReader(r)
+}
+
+func releaseSpecGzipReader(gz *gzip.Reader) {
+	if gz == nil {
+		return
+	}
+	_ = gz.Close()
+	specGzipReaderPool.Put(gz)
+}
+
+// readSpecFromUpload stream-scans a gzipped tar upload in memory to extract the highest-precedence
+// spec file without writing the archive or extracting the tree to disk. It preserves path
+// confinement, symlink escape rejection, candidate precedence, and portless.* deprecation warnings.
+func (b ConvexBuilder) readSpecFromUpload(ctx context.Context, r ShellRunner, src ConvexSource) (string, error) {
+	resp, err := b.openUpload(ctx, src.URL)
+	if err != nil {
+		return "", err
+	}
+	lr := &uploadLimitReader{r: resp.Body, limit: MaxUploadBytes}
+	gz, err := acquireSpecGzipReader(lr)
+	if err != nil {
+		_ = resp.Body.Close()
+		if lr.tooLarge.Load() {
+			return "", errUploadTooLarge
+		}
+		if lr.downloadErr.Load() {
+			return "", errors.New("upload download failed")
+		}
+		return "", fmt.Errorf("extract upload: %w", err)
+	}
+	tr := tar.NewReader(gz)
+
+	var found [4]string
+	var hasFound [4]bool
+	var hasInRepoSymlink [4]bool
+
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			releaseSpecGzipReader(gz)
+			_ = resp.Body.Close()
+			if lr.tooLarge.Load() {
+				return "", errUploadTooLarge
+			}
+			if lr.downloadErr.Load() {
+				return "", errors.New("upload download failed")
+			}
+			return "", fmt.Errorf("extract upload: %w", err)
+		}
+		idx := specCandidateIndex(hdr.Name)
+		if idx < 0 {
+			continue
+		}
+		switch hdr.Typeflag {
+		case tar.TypeReg:
+			// Cap any individual spec file read; Convex refuses specs > 64 KiB.
+			const maxReadSpec = 256 * 1024
+			data, err := io.ReadAll(io.LimitReader(tr, maxReadSpec+1))
+			if err != nil {
+				releaseSpecGzipReader(gz)
+				_ = resp.Body.Close()
+				if lr.tooLarge.Load() {
+					return "", errUploadTooLarge
+				}
+				if lr.downloadErr.Load() {
+					return "", errors.New("upload download failed")
+				}
+				return "", fmt.Errorf("extract upload: %w", err)
+			}
+			found[idx] = string(data)
+			hasFound[idx] = true
+			hasInRepoSymlink[idx] = false
+			if idx == 0 {
+				// Highest-precedence spec (erainfra.yaml) found; stop scanning early.
+				releaseSpecGzipReader(gz)
+				_ = resp.Body.Close()
+				return found[0], nil
+			}
+		case tar.TypeSymlink:
+			// Reject symlinks escaping the source root; remember valid in-repo symlinks so we can
+			// fall back to full confined extraction only if that symlink wins precedence.
+			target := path.Clean(hdr.Linkname)
+			if !strings.HasPrefix(hdr.Linkname, "/") && target != ".." && !strings.HasPrefix(target, "../") {
+				hasInRepoSymlink[idx] = true
+				hasFound[idx] = false
+			} else {
+				hasInRepoSymlink[idx] = false
+				hasFound[idx] = false
+			}
+		default:
+			hasFound[idx] = false
+			hasInRepoSymlink[idx] = false
+		}
+	}
+	releaseSpecGzipReader(gz)
+	_ = resp.Body.Close()
+	if lr.tooLarge.Load() {
+		return "", errUploadTooLarge
+	}
+
+	for i, name := range specCandidates {
+		if hasInRepoSymlink[i] {
+			// Rare case: winning candidate is a confined symlink inside the archive.
+			dir, err := os.MkdirTemp("", "erainfra-spec-")
+			if err != nil {
+				return "", err
+			}
+			defer removeSecretPath(dir)
+			if err := b.fetchUpload(ctx, r, dir, src.URL); err != nil {
+				return "", err
+			}
+			return specFromCheckout(filepath.Join(dir, "src")), nil
+		}
+		if hasFound[i] {
+			if name == "portless.yaml" || name == "portless.yml" {
+				rename.Warn(name, "erainfra"+name[len("portless"):],
+					"Rename it whenever you like; both are read and will be for at least one more release.")
+			}
+			return found[i], nil
+		}
+	}
+	return "", nil
 }
 
 func (b ConvexBuilder) fetchRepository(ctx context.Context, r ShellRunner, dir string, src ConvexSource) error {
@@ -185,6 +392,9 @@ func firstLine(out []byte) string {
 // ReadConvexSpec fetches a source and returns its spec file ("" when it has none), for the
 // pipeline's spec step. It has no effect on the Node beyond a temporary directory.
 func (b ConvexBuilder) ReadConvexSpec(ctx context.Context, r ShellRunner, src ConvexSource) (string, error) {
+	if src.Kind == "upload" {
+		return b.readSpecFromUpload(ctx, r, src)
+	}
 	dir, err := os.MkdirTemp("", "erainfra-spec-")
 	if err != nil {
 		return "", err
@@ -202,6 +412,20 @@ func (b ConvexBuilder) BuildConvexImage(ctx context.Context, r ShellRunner, src 
 	if err := ValidateImageRef(image); err != nil {
 		return "", err
 	}
+	// Probe the registry concurrently with checkout so reachability latency overlaps download and
+	// extraction while preserving checkout/context/Dockerfile validation error order.
+	type probeResult struct{ err error }
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	probeCh := make(chan probeResult, 1)
+	go func() { probeCh <- probeResult{err: b.probeRegistry(probeCtx, image)} }()
+	probeDrained := false
+	defer func() {
+		cancelProbe()
+		if !probeDrained {
+			<-probeCh
+		}
+	}()
+
 	dir, err := os.MkdirTemp("", "erainfra-build-")
 	if err != nil {
 		return "", err
@@ -227,9 +451,12 @@ func (b ConvexBuilder) BuildConvexImage(ctx context.Context, r ShellRunner, src 
 		}
 		build = exec.CommandContext(ctx, nixpacks, "build", buildDir, "--name", image)
 	}
-	// A registry that cannot be reached fails the push only after the whole build. Find out first.
-	if err := b.probeRegistry(ctx, image); err != nil {
-		return "", err
+	// A registry that cannot be reached fails the push only after the whole build. Check the
+	// concurrent probe result before starting the build.
+	probeRes := <-probeCh
+	probeDrained = true
+	if probeRes.err != nil {
+		return "", probeRes.err
 	}
 	o, err := r.combinedOutput(build)
 	out.Write(o)

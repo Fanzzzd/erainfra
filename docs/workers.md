@@ -176,6 +176,12 @@ Useful flags: `--file-backed-pool GIB` (32 minimum) backs the thin-pool with spa
 evaluation only (never in production: a full backing filesystem then fails every running job at
 once), and `--pool-dir PATH` puts those files on a data filesystem when the root filesystem is
 nearly full;
+`--hugepages-gib GIB` reserves static 2 MiB HugePages (capped at 80% of host MemTotal) through
+`/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages` via `runner-center-host-tune.service` and
+sets `RC_HUGEPAGES=auto` in `runtime.env`;
+`--transparent-hugepages always|madvise` sets the host's transparent huge page mode;
+`--cpu-governor performance|schedutil|powersave` sets the cpufreq governor on hosts that expose
+`/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`;
 `--force-network-reload` provisions even with Firecracker VMs running, which the script otherwise
 refuses because reloading the table strips their per-guest sets and restarting the runtime ends
 them;
@@ -183,6 +189,42 @@ them;
 override for every guest on this Worker, on top of each Profile's own egress (see
 [Egress policy](job-isolation.md#egress-policy)); `--network-subnet` moves the guest range if it collides with the
 host's.
+
+### Host tuning
+
+`deploy/provision-firecracker-host.sh` applies standard Linux KVM host settings in separate files
+that `--uninstall` removes:
+
+- **Kernel sysctls (`/etc/sysctl.d/99-runner-center.conf` and `/etc/sysctl.d/99-runner-center-tuning.conf`)**:
+  enables mandatory IPv4 forwarding in `99-runner-center.conf` while leaving host IPv6 untouched,
+  and applies optional host tuning in `99-runner-center-tuning.conf` (TCP/socket buffers and listen
+  backlogs with `rmem_max`/`wmem_max` at 32 MiB, `somaxconn`/`tcp_max_syn_backlog` at 8192,
+  `netdev_max_backlog` at 16384, TCP Fast Open, `tcp_tw_reuse`, `tcp_slow_start_after_idle=0`,
+  `sched_autogroup_enabled=0`, `vm.vfs_cache_pressure=50`, `vm.max_map_count=262144`,
+  `fs.inotify.max_user_watches=655360`, and `fs.inotify.max_user_instances=1280`). Each optional
+  key is written only when its `/proc/sys` entry exists and is dropped if the kernel rejects it.
+  When `tcp_bbr` loads and appears in `tcp_available_congestion_control`, it enables `bbr` (and
+  `fq` when `sch_fq` is available) and persists the loaded module names in
+  `/etc/modules-load.d/runner-center.conf`. When conntrack is loaded, it raises
+  `net.netfilter.nf_conntrack_max` to 262144. The buffers, backlogs and limits above are floors: a
+  host that already allows more keeps its own value.
+- **Huge pages and CPU governor (`runner-center-host-tune.service`)**: applies
+  `--transparent-hugepages`, `--hugepages-gib` (`GIB * 512` pages in
+  `/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages`, independent of `default_hugepagesz`)
+  and `--cpu-governor` at boot and on provisioning. Each stays as the host has it when its flag is
+  unset. Firecracker does not ask for huge pages itself, so guest memory gets transparent huge pages
+  only in `always` mode, which applies to every process on the host. Static huge pages need
+  contiguous free memory: a host that has run for a while often cannot allocate them until a reboot.
+- **Dedicated thin-pool block queues (`/etc/udev/rules.d/60-runner-center-storage.rules`)**: for
+  `--data-device` and `--meta-device` (skipped for `--file-backed-pool`), resolves the backing
+  block disks and sets `queue/scheduler` to `none` on NVMe or `mq-deadline` on non-rotational
+  SATA/SCSI SSDs, `rq_affinity=2`, `add_random=0`, `read_ahead_kb=256`, and `nr_requests=1024`
+  where the device accepts it. A higher `read_ahead_kb` or `nr_requests` the host already has stays.
+- **Services and devmapper**: `runner-center-runtime.service` and `runner-center-containerd.service`
+  run with `LimitMEMLOCK=infinity` (for `io_uring` and HugePages/KVM memory pinning) and
+  `IOSchedulingClass=best-effort` (`IOSchedulingPriority=0`). `containerd.toml` enables
+  `async_remove = true` so snapshot teardown does not hold the snapshotter lock during `dmsetup`
+  removal while keeping `discard_blocks = false`.
 
 Log out and back in after the group change, then run `rc doctor`. The user-owned release binary is
 only a socket client; the systemd service never executes files from `~/.runner-center`. Two operator
@@ -195,10 +237,36 @@ sudo /usr/local/lib/runner-center/runner-center-runtime verify-network
 /usr/local/lib/runner-center/runner-center-runtime preflight
 ```
 
+### Update the runtime
+
+```bash
+curl -fsSL https://<deployment>.convex.site/install | sudo bash -s -- --role worker-host --update --worker-user <account>
+```
+
+It replaces the runtime binary, its systemd unit, the CNI configuration and the job network policy,
+and keeps every setting the host already has, drop-ins included. In order, it:
+
+1. Renders the new policy and checks that this host's kernel and nftables can load it. A policy
+   they refuse stops the update before anything changes.
+2. Stops the account's Action Runner Agent, which waits for its running jobs. When that Agent is
+   already stopped, it refuses while any Firecracker VM runs. Without a Worker account it refuses
+   unless the runtime is stopped too, since it cannot tell whether an Agent is still claiming jobs.
+3. Copies the installed files to `/usr/local/lib/runner-center/previous`, swaps in the new ones and
+   restarts the runtime.
+4. Runs `preflight`. If the runtime is not ready, it puts the previous files back.
+5. Starts the Agent again, after a rollback too, and fails if the Agent does not come up. Only when
+   the previous files cannot be put back do the runtime and the Agent stay stopped. The next
+   `--update` for the account starts the Agent again.
+
+From step 2 on, everything it prints also goes to `/run/runner-center-update.log`. A lost terminal
+does not lose the report.
+
+It does not change the thin-pool, containerd, Firecracker, the guest kernel or the host tuning.
+Re-provision for those.
+
 ### Re-provision a live Worker
 
-Re-running the `worker-host` role or the provisioner on a live Worker, to move the runtime to a
-newer release or to apply a `runtime.env` change, refuses while any Firecracker VM runs on the
+Re-running the `worker-host` role without `--update`, or the provisioner, on a live Worker refuses while any Firecracker VM runs on the
 host. That includes the idle warm VMs the runtime keeps parked for the next job, so a Worker with no
 jobs still refuses. Provisioning reloads the job network policy and restarts the runtime, which
 would end those VMs. Drain first, as the refusal lists:

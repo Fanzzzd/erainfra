@@ -19,7 +19,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,13 +75,19 @@ type Index struct {
 	// than a race with the wall clock.
 	Now           func() time.Time
 	MaxCandidates int
+	// ExactCacheTTL bounds how long a positive exact-key index resolution is
+	// kept before re-listing the store. Zero or negative disables it.
+	ExactCacheTTL time.Duration
 	// Retention is the eviction policy. A zero field takes its default.
 	Retention Retention
 
-	access    accessLog
-	memo      metadataMemo
-	names     nameMemo
-	nameLocks nameLocks
+	access       accessLog
+	memo         metadataMemo
+	exact        exactIndexCache
+	entryFlights flightGroup[string, entryLoadResult]
+	exactFlights flightGroup[exactFlightKey, exactFlightResult]
+	names        nameMemo
+	nameLocks    nameLocks
 	// staleSaves counts saves refused because the name belongs to a newer
 	// repository (see claimName).
 	staleSaves atomic.Int64
@@ -96,7 +101,12 @@ func New(store objectstore.Store, logger *slog.Logger) *Index {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Index{store: store, logger: logger, MaxCandidates: defaultMaxCandidates}
+	return &Index{
+		store:         store,
+		logger:        logger,
+		MaxCandidates: defaultMaxCandidates,
+		ExactCacheTTL: DefaultExactCacheTTL,
+	}
 }
 
 func (i *Index) now() time.Time {
@@ -113,206 +123,11 @@ func (i *Index) maxCandidates() int {
 	return defaultMaxCandidates
 }
 
-// Lookup resolves a restore. keys arrive in the client's order: v1 sends them
-// comma-separated in `keys`, v2 sends `key` followed by `restore_keys`.
-//
-// The ordering is key-major and scope-minor, and both halves are decisions
-// rather than measurements. The capture establishes only that a key is
-// prefix-matched — L072 answers a request for `index-D1-1-f921bd05` with
-// `index-D1-1-f921bd05#1` — and it contains no multi-entry restore_keys case
-// and no ref other than refs/heads/main (ADR 0007, "What this did not
-// measure"). So:
-//
-//   - key-major: a more specific key wins over a nearer scope, because the
-//     client ordered the keys and did not order the scopes. A restore that
-//     preferred a stale own-branch prefix match over an exact match on the
-//     default branch would restore the wrong lockfile's store.
-//   - exact before prefix, within a key.
-//   - scopes in the order the token fixes: own ref, base ref, default branch.
-//     A sibling branch is not in that list, so no request can reach one.
-//
-// A miss is (nil, nil): every caller turns it into the protocol's own miss
-// shape, which is never a 404 (capture L001, L007).
-func (i *Index) Lookup(ctx context.Context, claims cachetoken.Claims, keys []string, version string) (*Entry, error) {
-	scopes := claims.ReadScopes()
-	if len(scopes) == 0 {
-		return nil, nil
-	}
-	versionSegment := versionSegment(version)
-
-	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		exact := func(saved string) bool { return saved == key }
-		// Exact first. The metadata object's name is the key's name followed by
-		// a dot, and a key name never contains a dot, so this prefix cannot
-		// reach a longer key by accident.
-		for _, ref := range scopes {
-			entry, err := i.newest(ctx, claims, ref, versionSegment, keyName(key)+".", version, exact)
-			if err != nil {
-				return nil, err
-			}
-			if entry != nil {
-				i.recordAccess(entry.Object)
-				return entry, nil
-			}
-		}
-		// Then prefix. A key name is a byte-for-byte encoding of the key's first
-		// keyPrefixBytes, so the store's own prefix listing does the prefix
-		// match; past those bytes the listing narrows and the saved key decides.
-		prefix := key
-		startsWith := func(saved string) bool { return strings.HasPrefix(saved, prefix) }
-		for _, ref := range scopes {
-			entry, err := i.newest(ctx, claims, ref, versionSegment, keyPrefixName(key), version, startsWith)
-			if err != nil {
-				return nil, err
-			}
-			if entry != nil {
-				i.recordAccess(entry.Object)
-				return entry, nil
-			}
-		}
-	}
-	return nil, nil
-}
-
-// LookupExact resolves one key with no prefix match, in the same scope order as
-// Lookup: own ref, base ref, default branch. The build-system caches use it
-// because their keys are content hashes, and a hash that merely starts with
-// the one asked for names a different build's output.
-func (i *Index) LookupExact(ctx context.Context, claims cachetoken.Claims, key, version string) (*Entry, error) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return nil, nil
-	}
-	versionSegment := versionSegment(version)
-	exact := func(saved string) bool { return saved == key }
-	for _, ref := range claims.ReadScopes() {
-		entry, err := i.newest(ctx, claims, ref, versionSegment, keyName(key)+".", version, exact)
-		if err != nil {
-			return nil, err
-		}
-		if entry != nil {
-			i.recordAccess(entry.Object)
-			return entry, nil
-		}
-	}
-	return nil, nil
-}
-
-// newest lists one scope and returns the most recently created match that the
-// token's repository saved. Another repository's entry under the same name is
-// read past, as if it were not there: a token never restores an entry saved
-// under a different GitHub repository ID, or without one. A token without an
-// ID restores nothing.
-func (i *Index) newest(ctx context.Context, claims cachetoken.Claims, ref, versionSegment, encodedKey, version string, matches func(savedKey string) bool) (*Entry, error) {
-	if claims.RepositoryID <= 0 {
-		return nil, nil
-	}
-	repository := claims.Repository
-	prefix := scopePrefix(repository, ref, versionSegment) + encodedKey
-	objects, truncated, err := i.store.List(ctx, prefix, i.maxCandidates())
-	if err != nil {
-		return nil, err
-	}
-	if truncated {
-		i.logger.Warn("cache key prefix has more entries than one listing page",
-			"repository", repository, "ref", ref, "candidates", len(objects))
-	}
-
-	// The stamp is the creation time subtracted from the largest int64 and
-	// printed at a fixed width, so the smallest stamp is the newest entry and a
-	// plain string comparison orders them.
-	candidates := make([]string, 0, len(objects))
-	for _, object := range objects {
-		if recencyStamp(object.Key) != "" {
-			candidates = append(candidates, object.Key)
-		}
-	}
-	sort.Slice(candidates, func(a, b int) bool {
-		return recencyStamp(candidates[a]) < recencyStamp(candidates[b])
-	})
-
-	passed := 0
-	for _, object := range candidates {
-		entry, err := i.candidate(ctx, object, repository, ref, version)
-		if err != nil {
-			return nil, err
-		}
-		if entry != nil && !matches(entry.Key) {
-			entry = nil // a longer key that shares the listed name; not this lookup's
-		}
-		if entry != nil {
-			if ownedBy(claims, entry) {
-				return i.servable(ctx, entry, repository)
-			}
-			i.logger.Info("cache lookup read past an entry another repository saved, or one without a repository ID",
-				"repository", repository, "repositoryId", claims.RepositoryID,
-				"savedBy", entry.RepositoryID, "ref", ref, "key", entry.Key)
-		}
-		// The newest candidate is the answer almost every time. A lookup reads
-		// past it only for one that raced an eviction, one that does not parse,
-		// or one another repository saved before the name changed hands, and
-		// the first save under the new ID removes those.
-		passed++
-		if passed >= maxPassedCandidates {
-			break
-		}
-	}
-	return nil, nil
-}
-
-// candidate reads one listed entry document. One that has gone or cannot be
-// trusted is nil with no error.
-func (i *Index) candidate(ctx context.Context, object, repository, ref, version string) (*Entry, error) {
-	body, err := i.store.GetBytes(ctx, object, maxEntryMetadataBytes)
-	if err != nil {
-		if errors.Is(err, objectstore.ErrNotFound) {
-			// Raced with an eviction.
-			return nil, nil
-		}
-		return nil, err
-	}
-	var entry Entry
-	if err := json.Unmarshal(body, &entry); err != nil {
-		i.logger.Warn("cache entry metadata does not parse", "object", object, "error", err)
-		return nil, nil
-	}
-	// Defence in depth: the listing already narrowed by repository, ref and
-	// version, so a document that disagrees means the layout and the reader
-	// have drifted apart. Refuse it rather than serve another scope's bytes.
-	if !strings.EqualFold(entry.Repository, repository) || entry.Ref != ref || entry.Version != version {
-		i.logger.Error("cache entry metadata contradicts its own location",
-			"object", object, "repository", entry.Repository, "ref", entry.Ref)
-		return nil, nil
-	}
-	entry.Object = object
-	return &entry, nil
-}
-
-// servable answers an entry as a hit only if its bytes are there.
-//
-// Eviction deletes the metadata before the blob and keeps the blob readable for
-// a grace period, so this service never produces a dangling entry; but the
-// bucket's lifecycle rule, an operator with the store's own tools, or a store
-// that lost an object can. Answering such an entry would hand the job a URL that
-// 404s, which some clients survive as a warning and BuildKit does not. One HEAD
-// per hit turns every one of those into a miss.
-func (i *Index) servable(ctx context.Context, entry *Entry, repository string) (*Entry, error) {
-	if _, err := i.store.Stat(ctx, entry.Blob); err != nil {
-		if errors.Is(err, objectstore.ErrNotFound) {
-			i.logger.Warn("cache entry names a blob that is gone; answering a miss",
-				"object", entry.Object, "blob", entry.Blob)
-			// The next quota tick sweeps this repository, which removes the
-			// entry so the key can be saved again.
-			i.markDirty(repository)
-			return nil, nil
-		}
-		return nil, err
-	}
-	return entry, nil
+// MarkDirty schedules repository for the next quota/dangling-entry sweep and
+// invalidates its cached exact-key index entries.
+func (i *Index) MarkDirty(repository string) {
+	i.exact.deleteRepo(repository)
+	i.scheduleDirty(repository)
 }
 
 // Exists reports whether the given key and version already have an entry in
@@ -402,9 +217,12 @@ func (i *Index) Commit(ctx context.Context, entry Entry) error {
 	if err := i.store.PutBytes(ctx, object, "application/json", body); err != nil {
 		return err
 	}
+	// Invalidate any cached exact-key resolution for this key so subsequent
+	// lookups see the newly published entry immediately.
+	i.exact.deleteKey(entry.Repository, entry.Version, entry.Key)
 	// The repository just grew. The next quota pass looks at it rather than
 	// waiting for the full sweep.
-	i.markDirty(entry.Repository)
+	i.scheduleDirty(entry.Repository)
 	return nil
 }
 
@@ -417,7 +235,11 @@ func (i *Index) PresignBlob(ctx context.Context, blob string, ttl time.Duration)
 // OpenBlob streams an entry's bytes through this service, for deployments
 // whose store is not reachable from the jobs themselves.
 func (i *Index) OpenBlob(ctx context.Context, blob string) (io.ReadCloser, int64, error) {
-	return i.store.Open(ctx, blob)
+	body, size, err := i.store.Open(ctx, blob)
+	if errors.Is(err, objectstore.ErrNotFound) {
+		i.exact.deleteBlob(blob)
+	}
+	return body, size, err
 }
 
 // scopePrefix is where one repository's entries for one ref and one version

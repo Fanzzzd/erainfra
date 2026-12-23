@@ -9,8 +9,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,10 +21,17 @@ import (
 // every part but the last must be at least 5 MiB, and one object is at most
 // 10000 parts.
 const (
-	minPartBytes     = 5 << 20
-	defaultPartBytes = 32 << 20
-	maxParts         = 10000
+	minPartBytes          = 5 << 20
+	defaultPartBytes      = 32 << 20
+	maxParts              = 10000
+	uploadPartConcurrency = 6
 )
+
+// SliceReader is an io.Reader that can produce independent concurrent readers
+// over non-overlapping byte ranges without sharing a read cursor.
+type SliceReader interface {
+	Slice(offset, length int64) io.Reader
+}
 
 // S3Config is ADR 0007's store contract, verbatim, plus the knobs an operator
 // needs to point it at a store on their own LAN.
@@ -48,10 +58,11 @@ type S3Config struct {
 
 // S3 talks to one bucket on one S3-compatible endpoint.
 type S3 struct {
-	config S3Config
-	creds  credentials
-	base   *url.URL
-	client *http.Client
+	config       S3Config
+	creds        credentials
+	signingCache atomic.Pointer[cachedSigningKey]
+	base         *url.URL
+	client       *http.Client
 }
 
 // NewS3 validates the store contract and resolves the endpoint once, so a
@@ -86,7 +97,13 @@ func NewS3(config S3Config) (*S3, error) {
 		// No client-level timeout: every request carries its own deadline in
 		// its context, and a single ceiling here would either cut a 200 MiB
 		// upload short or be too loose to bound a lookup.
-		client = &http.Client{}
+		// Size the idle pool for concurrent build-cache lookups and parallel
+		// multipart uploads instead of http.DefaultTransport's 2-conn cap.
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.MaxIdleConns = 256
+		transport.MaxIdleConnsPerHost = 128
+		transport.IdleConnTimeout = 90 * time.Second
+		client = &http.Client{Transport: transport}
 	}
 	return &S3{
 		config: config,
@@ -156,7 +173,8 @@ func (s *S3) do(ctx context.Context, method string, target *url.URL, query url.V
 	if size >= 0 {
 		req.ContentLength = size
 	}
-	signRequest(req, s.creds, payloadHash, s.now())
+	now := s.now()
+	signRequestWithKey(req, s.creds, signingKeyCached(s.creds, &s.signingCache, now), payloadHash, now)
 	return s.client.Do(req)
 }
 
@@ -321,7 +339,8 @@ func (s *S3) PresignGet(_ context.Context, key string, ttl time.Duration) (strin
 	if ttl <= 0 {
 		return "", errors.New("presigned URL lifetime must be positive")
 	}
-	return presignGet(s.objectURL(key), s.creds, ttl, s.now()), nil
+	now := s.now()
+	return presignGetWithKey(s.objectURL(key), s.creds, signingKeyCached(s.creds, &s.signingCache, now), ttl, now), nil
 }
 
 func (s *S3) NewUpload(_ context.Context, key string) (Upload, error) {
@@ -329,8 +348,9 @@ func (s *S3) NewUpload(_ context.Context, key string) (Upload, error) {
 }
 
 type pendingPart struct {
-	body io.Reader
-	size int64
+	body   io.Reader
+	offset int64
+	size   int64
 }
 
 type completedPart struct {
@@ -338,26 +358,87 @@ type completedPart struct {
 	ETag   string `xml:"ETag"`
 }
 
+// multiReadCloser pairs an io.MultiReader with any closers owned by its slices,
+// so closing a multipart part body releases its file descriptors immediately.
+// Close is synchronized with sync.Once because net/http's writeLoop and the
+// part worker's deferred cleanup can close the body concurrently on early error
+// or cancellation.
+type multiReadCloser struct {
+	io.Reader
+	closeOnce sync.Once
+	closeErr  error
+	closers   []io.Closer
+}
+
+func (m *multiReadCloser) Close() error {
+	m.closeOnce.Do(func() {
+		for _, closer := range m.closers {
+			if err := closer.Close(); err != nil && m.closeErr == nil {
+				m.closeErr = err
+			}
+		}
+		m.closers = nil
+	})
+	return m.closeErr
+}
+
 // s3Upload maps a stream of arbitrary-sized appends onto S3 multipart parts.
 //
 // The coalescing is the point. BuildKit stages 1 MiB Azure blocks (capture
 // L081-L084) and S3 refuses any part under 5 MiB that is not the last one, so
 // one-block-one-part would fail every BuildKit upload. Bytes are held as
-// readers rather than copied: the caller's readers are spool files, so a part
-// flush streams straight from disk.
+// readers rather than copied when the caller supplies independent slices
+// (*io.SectionReader or SliceReader), so parallel part uploads stream straight
+// from disk with no extra memory copy.
 type s3Upload struct {
 	store    *S3
 	key      string
 	pending  []pendingPart
 	buffered int64
 	uploadID string
-	parts    []completedPart
+	nextPart int
 	done     bool
+
+	sem          chan struct{}
+	uploadCtx    context.Context
+	uploadCancel context.CancelFunc
+	wg           sync.WaitGroup
+
+	partMu    sync.Mutex
+	parts     []completedPart
+	uploadErr error
+}
+
+func (u *s3Upload) firstErr() error {
+	u.partMu.Lock()
+	defer u.partMu.Unlock()
+	return u.uploadErr
+}
+
+func (u *s3Upload) recordErr(err error) {
+	u.partMu.Lock()
+	if u.uploadErr == nil {
+		u.uploadErr = err
+	}
+	u.partMu.Unlock()
+	if u.uploadCancel != nil {
+		u.uploadCancel()
+	}
+}
+
+func (u *s3Upload) waitAndCancel() {
+	if u.uploadCancel != nil {
+		u.uploadCancel()
+	}
+	u.wg.Wait()
 }
 
 func (u *s3Upload) AddPart(ctx context.Context, body io.Reader, size int64) error {
 	if size <= 0 {
 		return nil
+	}
+	if err := u.firstErr(); err != nil {
+		return err
 	}
 	u.pending = append(u.pending, pendingPart{body: body, size: size})
 	u.buffered += size
@@ -375,48 +456,131 @@ func (u *s3Upload) AddPart(ctx context.Context, body io.Reader, size int64) erro
 	return nil
 }
 
-// flush uploads exactly n bytes as the next part, leaving any buffered remainder
-// for the next part. n must be <= u.buffered.
+// flush schedules exactly n bytes as the next multipart part, leaving any
+// buffered remainder for the next part. n must be <= u.buffered.
 func (u *s3Upload) flush(ctx context.Context, n int64) error {
 	if n <= 0 {
 		return nil
+	}
+	if err := u.firstErr(); err != nil {
+		return err
 	}
 	if u.uploadID == "" {
 		if err := u.begin(ctx); err != nil {
 			return err
 		}
 	}
-	if len(u.parts) >= maxParts {
+	if u.nextPart >= maxParts {
 		return fmt.Errorf("cache entry needs more than %d parts", maxParts)
 	}
 
-	number := len(u.parts) + 1
-	query := url.Values{}
-	query.Set("partNumber", strconv.Itoa(number))
-	query.Set("uploadId", u.uploadID)
-
-	resp, err := u.store.do(ctx, http.MethodPut, u.store.objectURL(u.key), query, nil,
-		u.takeReaders(n), n, unsignedPayload)
-	if err != nil {
+	// Acquire a worker slot before taking the part so streaming callers face
+	// bounded memory backpressure if the object store is slower than the client.
+	select {
+	case u.sem <- struct{}{}:
+	case <-u.uploadCtx.Done():
+		if err := u.firstErr(); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return u.uploadCtx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := u.firstErr(); err != nil {
+		<-u.sem
 		return err
 	}
-	if resp.StatusCode/100 != 2 {
-		return statusError(resp)
+
+	body, err := u.takePart(n)
+	if err != nil {
+		<-u.sem
+		return err
 	}
-	etag := resp.Header.Get("ETag")
-	drain(resp)
-	if etag == "" {
-		return fmt.Errorf("object store returned no ETag for part %d", number)
-	}
-	u.parts = append(u.parts, completedPart{Number: number, ETag: etag})
+
+	u.nextPart++
+	number := u.nextPart
+	u.wg.Add(1)
+	go func() {
+		defer u.wg.Done()
+		defer func() { <-u.sem }()
+		defer body.Close() //nolint:errcheck // read-only part reader; a close error loses nothing
+
+		query := url.Values{}
+		query.Set("partNumber", strconv.Itoa(number))
+		query.Set("uploadId", u.uploadID)
+
+		resp, err := u.store.do(u.uploadCtx, http.MethodPut, u.store.objectURL(u.key), query, nil,
+			body, n, unsignedPayload)
+		if err != nil {
+			u.recordErr(err)
+			return
+		}
+		if resp.StatusCode/100 != 2 {
+			u.recordErr(statusError(resp))
+			return
+		}
+		etag := resp.Header.Get("ETag")
+		drain(resp)
+		if etag == "" {
+			u.recordErr(fmt.Errorf("object store returned no ETag for part %d", number))
+			return
+		}
+		u.partMu.Lock()
+		u.parts = append(u.parts, completedPart{Number: number, ETag: etag})
+		u.partMu.Unlock()
+	}()
 	return nil
 }
 
-// takeReaders removes exactly n bytes from the front of the pending queue and
-// returns a reader over them, leaving the remainder as the new head. A part that
-// straddles the boundary is split: its first bytes go now and its underlying
-// reader stays as the remainder, so the caller must read the returned reader to
-// completion before the next takeReaders. n must be <= u.buffered.
+// takePart removes exactly n bytes from the front of the pending queue and
+// returns an independent io.ReadCloser safe for concurrent upload. Disk-backed
+// readers (*io.SectionReader and SliceReader) are sliced with zero copying;
+// sequential readers are read synchronously before returning so subsequent
+// parts never race on the caller's stream. n must be <= u.buffered.
+func (u *s3Upload) takePart(n int64) (io.ReadCloser, error) {
+	readers := make([]io.Reader, 0, len(u.pending))
+	var closers []io.Closer
+	var taken int64
+	i := 0
+	for i < len(u.pending) && taken < n {
+		part := u.pending[i]
+		take := min(part.size, n-taken)
+		switch r := part.body.(type) {
+		case *io.SectionReader:
+			readers = append(readers, io.NewSectionReader(r, part.offset, take))
+		case SliceReader:
+			slice := r.Slice(part.offset, take)
+			readers = append(readers, slice)
+			if closer, ok := slice.(io.Closer); ok {
+				closers = append(closers, closer)
+			}
+		default:
+			buf := make([]byte, take)
+			if _, err := io.ReadFull(part.body, buf); err != nil {
+				for _, closer := range closers {
+					_ = closer.Close()
+				}
+				return nil, err
+			}
+			readers = append(readers, bytes.NewReader(buf))
+		}
+		taken += take
+		if take == part.size {
+			i++
+		} else {
+			u.pending[i] = pendingPart{body: part.body, offset: part.offset + take, size: part.size - take}
+		}
+	}
+	u.pending = u.pending[i:]
+	u.buffered -= n
+	return &multiReadCloser{Reader: io.MultiReader(readers...), closers: closers}, nil
+}
+
+// takeReaders removes exactly n bytes from the front of the pending queue for
+// the single-PUT fast path (no concurrent reader sharing). n must be <= u.buffered.
 func (u *s3Upload) takeReaders(n int64) io.Reader {
 	readers := make([]io.Reader, 0, len(u.pending))
 	var taken int64
@@ -460,6 +624,8 @@ func (u *s3Upload) begin(ctx context.Context) error {
 		return errors.New("object store started a multipart upload with no upload id")
 	}
 	u.uploadID = parsed.UploadID
+	u.sem = make(chan struct{}, uploadPartConcurrency)
+	u.uploadCtx, u.uploadCancel = context.WithCancel(ctx)
 	return nil
 }
 
@@ -488,8 +654,24 @@ func (u *s3Upload) Complete(ctx context.Context) error {
 	// uniform-size rule both exempt it). It can also be zero when the stream ended
 	// on a PartBytes boundary, in which case the parts already uploaded stand.
 	if err := u.flush(ctx, u.buffered); err != nil {
+		u.waitAndCancel()
 		return err
 	}
+	stop := context.AfterFunc(ctx, u.uploadCancel)
+	defer stop()
+	u.wg.Wait()
+	if u.uploadCancel != nil {
+		u.uploadCancel()
+	}
+	if err := u.firstErr(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sort.Slice(u.parts, func(i, j int) bool {
+		return u.parts[i].Number < u.parts[j].Number
+	})
 
 	body, err := xml.Marshal(struct {
 		XMLName xml.Name        `xml:"CompleteMultipartUpload"`
@@ -521,6 +703,7 @@ func (u *s3Upload) Complete(ctx context.Context) error {
 }
 
 func (u *s3Upload) Abort(ctx context.Context) error {
+	u.waitAndCancel()
 	u.pending, u.buffered = nil, 0
 	if u.uploadID == "" || u.done {
 		return nil

@@ -27,16 +27,19 @@ import (
 type Sidecar struct {
 	Socket string
 
-	mu        sync.Mutex
-	key       ed25519.PrivateKey
-	relays    []string
-	direct    []string
-	fleet     []meshclient.Peer
-	relayCfg  meshclient.Relays
-	exposures map[string]meshclient.Exposure
-	links     map[string]meshclient.Link
-	ops       map[string]int
-	signed    []string
+	mu               sync.Mutex
+	key              ed25519.PrivateKey
+	relays           []string
+	direct           []string
+	fleet            []meshclient.Peer
+	relayCfg         meshclient.Relays
+	exposures        map[string]meshclient.Exposure
+	links            map[string]meshclient.Link
+	ops              map[string]int
+	signed           []string
+	disableReconcile bool
+	failLinks        map[string]bool
+	lastReconcile    meshclient.ReconcileRequest
 }
 
 // Start serves a fake sidecar on a socket in a fresh short private directory (macOS caps socket
@@ -57,7 +60,7 @@ func Start(t *testing.T) *Sidecar {
 // StartAt serves a fake sidecar on socket, whose directory must already exist and be private.
 func StartAt(t *testing.T, socket string) *Sidecar {
 	t.Helper()
-	s := &Sidecar{Socket: socket, direct: []string{"127.0.0.1:41641"}, exposures: map[string]meshclient.Exposure{}, links: map[string]meshclient.Link{}, ops: map[string]int{}}
+	s := &Sidecar{Socket: socket, direct: []string{"127.0.0.1:41641"}, exposures: map[string]meshclient.Exposure{}, links: map[string]meshclient.Link{}, ops: map[string]int{}, failLinks: map[string]bool{}}
 	s.Rekey()
 	l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", socket)
 	if err != nil {
@@ -152,29 +155,75 @@ func (s *Sidecar) Forget() {
 	s.links = map[string]meshclient.Link{}
 }
 
-func (s *Sidecar) serve(conn net.Conn) {
-	defer func() { _ = conn.Close() }()
-	line, err := bufio.NewReader(conn).ReadBytes('\n')
-	if err != nil {
-		return
-	}
-	var req map[string]json.RawMessage
-	if json.Unmarshal(line, &req) != nil {
-		return
-	}
-	var op string
-	_ = json.Unmarshal(req["op"], &op)
-	result, code := s.handle(op, line)
-	reply := map[string]any{"v": 1, "id": req["id"], "ok": code == ""}
-	if code == "" {
-		reply["result"] = result
-	} else {
-		reply["error"] = map[string]string{"code": code, "message": "refused by the fake sidecar"}
-	}
-	_ = json.NewEncoder(conn).Encode(reply)
+// ForgetAll drops fleet, relays, exposures and links, as a clean daemon restart without state.
+func (s *Sidecar) ForgetAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fleet = nil
+	s.relayCfg = meshclient.Relays{}
+	s.exposures = map[string]meshclient.Exposure{}
+	s.links = map[string]meshclient.Link{}
 }
 
-func (s *Sidecar) handle(op string, line []byte) (any, string) {
+// SetFailLink makes link/reconcile fail when binding name (after fleet and exposure revocations
+// have already been applied, matching apps/mesh/src/daemon.rs).
+func (s *Sidecar) SetFailLink(name string, fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fail {
+		s.failLinks[name] = true
+	} else {
+		delete(s.failLinks, name)
+	}
+}
+
+// LastReconcile returns the most recent batch reconcile request received by the sidecar.
+func (s *Sidecar) LastReconcile() meshclient.ReconcileRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastReconcile
+}
+
+// SetDisableReconcile makes the fake sidecar reject op="reconcile" with the same error an older
+// erainfra-mesh daemon returns, so tests can exercise automatic v1 fallback over a real socket.
+func (s *Sidecar) SetDisableReconcile(disable bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.disableReconcile = disable
+}
+
+func (s *Sidecar) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	br := bufio.NewReader(conn)
+	enc := json.NewEncoder(conn)
+	for {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req map[string]json.RawMessage
+		if json.Unmarshal(line, &req) != nil {
+			return
+		}
+		var op string
+		_ = json.Unmarshal(req["op"], &op)
+		result, code, msg := s.handle(op, line)
+		reply := map[string]any{"v": 1, "id": req["id"], "ok": code == ""}
+		if code == "" {
+			reply["result"] = result
+		} else {
+			if msg == "" {
+				msg = "refused by the fake sidecar"
+			}
+			reply["error"] = map[string]string{"code": code, "message": msg}
+		}
+		if enc.Encode(reply) != nil {
+			return
+		}
+	}
+}
+
+func (s *Sidecar) handle(op string, line []byte) (any, string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ops[op]++
@@ -197,39 +246,39 @@ func (s *Sidecar) handle(op string, line []byte) (any, string) {
 		if direct == nil {
 			direct = []string{}
 		}
-		return map[string]any{"endpoint_id": id, "addr": meshclient.Peer{ID: id, RelayURLs: relays, DirectAddrs: direct}, "exposures": exposures, "links": links, "relay": map[string]any{}}, ""
+		return map[string]any{"endpoint_id": id, "addr": meshclient.Peer{ID: id, RelayURLs: relays, DirectAddrs: direct}, "exposures": exposures, "links": links, "relay": map[string]any{}}, "", ""
 	case "sign_challenge":
 		var r struct {
 			Message string `json:"message"`
 		}
 		if json.Unmarshal(line, &r) != nil || len(r.Message) > 4096 || !strings.HasPrefix(r.Message, "erainfra/node-endpoint/v1\n") {
-			return nil, "bad_request"
+			return nil, "bad_request", ""
 		}
 		s.signed = append(s.signed, r.Message)
-		return meshclient.Signature{EndpointID: id, Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(s.key, []byte(r.Message)))}, ""
+		return meshclient.Signature{EndpointID: id, Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(s.key, []byte(r.Message)))}, "", ""
 	case "set_fleet":
 		var r struct {
 			Peers []meshclient.Peer `json:"peers"`
 		}
 		if json.Unmarshal(line, &r) != nil {
-			return nil, "bad_request"
+			return nil, "bad_request", ""
 		}
 		for _, p := range r.Peers {
 			if p.ID == id {
-				return nil, "bad_request"
+				return nil, "bad_request", ""
 			}
 		}
 		s.fleet = r.Peers
 	case "set_relays":
 		var r meshclient.Relays
 		if json.Unmarshal(line, &r) != nil {
-			return nil, "bad_request"
+			return nil, "bad_request", ""
 		}
 		s.relayCfg = r
 	case "expose":
 		var e meshclient.Exposure
 		if json.Unmarshal(line, &e) != nil {
-			return nil, "bad_request"
+			return nil, "bad_request", ""
 		}
 		s.exposures[e.Name] = e
 	case "unexpose", "unlink":
@@ -237,7 +286,7 @@ func (s *Sidecar) handle(op string, line []byte) (any, string) {
 			Name string `json:"name"`
 		}
 		if json.Unmarshal(line, &r) != nil {
-			return nil, "bad_request"
+			return nil, "bad_request", ""
 		}
 		if op == "unexpose" {
 			delete(s.exposures, r.Name)
@@ -247,14 +296,79 @@ func (s *Sidecar) handle(op string, line []byte) (any, string) {
 	case "link":
 		var l meshclient.Link
 		if json.Unmarshal(line, &l) != nil {
-			return nil, "bad_request"
+			return nil, "bad_request", ""
+		}
+		if s.failLinks[l.Name] {
+			return nil, "bind_failed", "address already in use"
 		}
 		s.links[l.Name] = l
-		return map[string]string{"listen": l.Listen}, ""
+		return map[string]string{"listen": l.Listen}, "", ""
+	case "reconcile":
+		if s.disableReconcile {
+			return nil, "bad_request", "unknown variant `reconcile`, expected one of `status`, `sign_challenge`, `set_fleet`, `set_relays`, `expose`, `unexpose`, `link`, `unlink`"
+		}
+		var r meshclient.ReconcileRequest
+		if json.Unmarshal(line, &r) != nil {
+			return nil, "bad_request", ""
+		}
+		s.lastReconcile = r
+		if r.Fleet != nil {
+			for _, p := range *r.Fleet {
+				if p.ID == id {
+					return nil, "bad_request", ""
+				}
+			}
+		}
+		changed := false
+		relaysChanged := false
+		fleetChanged := false
+		exposuresChanged := 0
+		linksChanged := 0
+		if r.Relays != nil {
+			s.relayCfg = *r.Relays
+			relaysChanged = true
+			changed = true
+		}
+		if r.Fleet != nil {
+			s.fleet = *r.Fleet
+			fleetChanged = true
+			changed = true
+		}
+		if r.Exposures != nil {
+			next := make(map[string]meshclient.Exposure, len(*r.Exposures))
+			for _, e := range *r.Exposures {
+				next[e.Name] = e
+			}
+			exposuresChanged = len(s.exposures) + len(next)
+			s.exposures = next
+			changed = true
+		}
+		boundLinks := map[string]string{}
+		if r.Links != nil {
+			next := make(map[string]meshclient.Link, len(*r.Links))
+			for _, l := range *r.Links {
+				if s.failLinks[l.Name] {
+					return nil, "bind_failed", "address already in use"
+				}
+				next[l.Name] = l
+				boundLinks[l.Name] = l.Listen
+			}
+			linksChanged = len(s.links) + len(next)
+			s.links = next
+			changed = true
+		}
+		return meshclient.ReconcileResult{
+			Changed:          changed,
+			RelaysChanged:    relaysChanged,
+			FleetChanged:     fleetChanged,
+			ExposuresChanged: exposuresChanged,
+			LinksChanged:     linksChanged,
+			Links:            boundLinks,
+		}, "", ""
 	default:
-		return nil, "bad_request"
+		return nil, "bad_request", ""
 	}
-	return map[string]bool{"changed": true}, ""
+	return map[string]bool{"changed": true}, "", ""
 }
 
 func sortedKeys[V any](m map[string]V) []string {

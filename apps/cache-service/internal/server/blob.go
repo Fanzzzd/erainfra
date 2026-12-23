@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/objectstore"
@@ -220,7 +221,7 @@ func (s *Server) commitBlockList(ctx context.Context, w http.ResponseWriter, r *
 	readers := make([]*blockReader, 0, len(blocks))
 	defer func() {
 		for _, reader := range readers {
-			reader.close()
+			_ = reader.Close()
 		}
 	}()
 	for _, block := range blocks {
@@ -262,24 +263,51 @@ func (s *Server) streamParts(ctx context.Context, upload objectstore.Upload, spo
 	return nil
 }
 
-// blockReader streams one staged block, opening the file on the first read and
-// closing it on the last, so that io.MultiReader over a whole block list holds
-// exactly one descriptor at a time.
+// blockReader streams one staged block (or a slice of it), opening the file on
+// the first read and closing it on EOF or Close. Implementing Slice lets
+// objectstore.S3 upload multiple multipart parts concurrently straight from
+// staged block files without copying them into memory.
 type blockReader struct {
+	mu        sync.Mutex
 	path      string
 	file      *os.File
+	offset    int64
 	remaining int64
+	closed    bool
+}
+
+func (b *blockReader) Slice(offset, length int64) io.Reader {
+	b.mu.Lock()
+	path := b.path
+	baseOffset := b.offset
+	b.mu.Unlock()
+	return &blockReader{
+		path:      path,
+		offset:    baseOffset + offset,
+		remaining: length,
+	}
 }
 
 func (b *blockReader) Read(buffer []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return 0, os.ErrClosed
+	}
 	if b.remaining <= 0 {
-		b.close()
+		b.closeLocked()
 		return 0, io.EOF
 	}
 	if b.file == nil {
 		file, err := os.Open(b.path)
 		if err != nil {
 			return 0, err
+		}
+		if b.offset > 0 {
+			if _, err := file.Seek(b.offset, io.SeekStart); err != nil {
+				_ = file.Close()
+				return 0, err
+			}
 		}
 		b.file = file
 	}
@@ -289,32 +317,43 @@ func (b *blockReader) Read(buffer []byte) (int, error) {
 	read, err := b.file.Read(buffer)
 	b.remaining -= int64(read)
 	if err != nil || b.remaining <= 0 {
-		b.close()
+		b.closeLocked()
 	}
 	return read, err
 }
 
-func (b *blockReader) close() {
+func (b *blockReader) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	b.closeLocked()
+	return nil
+}
+
+func (b *blockReader) closeLocked() {
 	if b.file != nil {
 		_ = b.file.Close()
 		b.file = nil
 	}
 }
 
+// writeSpoolFile writes an upload chunk to a session-local spool file. Sessions
+// live only in process memory and are discarded on restart, so fsyncing each
+// staged block provides no durability and only stalls uploads on disk flush.
 func writeSpoolFile(path string, body io.Reader, limit int64) (int64, error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return 0, err
 	}
-	defer file.Close() //nolint:errcheck // file.Sync below reports write failures; close after fsync loses nothing
-	written, err := io.Copy(file, io.LimitReader(body, limit+1))
+	written, err := copyBuffered(file, io.LimitReader(body, limit+1))
+	closeErr := file.Close()
 	if err != nil {
 		return written, err
 	}
 	if written > limit {
 		return written, ErrEntryTooLarge
 	}
-	return written, file.Sync()
+	return written, closeErr
 }
 
 func (s *Server) blobWriteFailed(w http.ResponseWriter, r *http.Request, cause error) {

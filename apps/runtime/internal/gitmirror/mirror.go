@@ -88,17 +88,21 @@ func (m *mirror) create(ctx context.Context) error {
 	if err := m.run(ctx, nil, "init", "--quiet", "--bare"); err != nil {
 		return err
 	}
-	for _, setting := range [][2]string{
-		{"uploadpack.allowAnySHA1InWant", "true"},
-		{"uploadpack.allowFilter", "true"},
-		{"gc.auto", "0"},
-		{"core.logAllRefUpdates", "false"},
-	} {
-		if err := m.run(ctx, nil, "config", setting[0], setting[1]); err != nil {
-			return err
-		}
+	// Write the mirror settings directly to the bare repo config instead of
+	// spawning four sequential `git config` subprocesses.
+	configFile, err := os.OpenFile(filepath.Join(m.dir, "config"), os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
 	}
-	return nil
+	_, writeErr := io.WriteString(configFile,
+		"\n[uploadpack]\n\tallowAnySHA1InWant = true\n\tallowFilter = true\n"+
+			"[gc]\n\tauto = 0\n"+
+			"[core]\n\tlogAllRefUpdates = false\n")
+	closeErr := configFile.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 // restore imports a seed bundle. Fetching from a bundle runs index-pack, which

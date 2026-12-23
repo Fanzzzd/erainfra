@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // repositoryPath matches a smart HTTP upload-pack request:
@@ -134,32 +135,79 @@ func (s *Service) serveFromMirror(
 	// object the mirror already holds, so for those GitHub is asked here. A
 	// depth-limited fetch names every want to GitHub, which refuses one it no
 	// longer serves.
-	var held []string
+	var (
+		held      []string
+		absent    []string
+		needFetch = true
+	)
 	if request.depth == 0 {
-		absent, err := s.mirror.missing(ctx, request.wants)
+		var err error
+		absent, err = s.mirror.missing(ctx, request.wants)
 		if err != nil {
 			s.logf("git mirror: could not read the mirror of %s, fetching from GitHub directly: %v", repository, err)
 			return false
 		}
 		held = without(request.wants, absent)
+		needFetch = len(absent) > 0 || s.mirror.shallow()
 	}
-	if err := s.mirror.fetchObjects(ctx, s.upstream(repository), authorization, request.wants, request.depth); err != nil {
-		s.logf("git mirror: GitHub did not give the mirror %s's wanted objects, fetching from GitHub directly: %v", repository, err)
-		return false
-	}
-	if len(held) > 0 {
-		if err := s.confirmServed(ctx, repository, authorization, held); err != nil {
-			s.logf("git mirror: GitHub does not serve every object this fetch of %s wants, fetching from GitHub directly: %v", repository, err)
+	if needFetch && len(held) > 0 {
+		// Fetch missing objects and confirm already-held objects with GitHub in
+		// parallel while keeping cancellation scoped to this request.
+		checkCtx, cancelChecks := context.WithCancel(ctx)
+		var (
+			fetchErr   error
+			confirmErr error
+			wg         sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := s.mirror.fetchObjects(checkCtx, s.upstream(repository), authorization, request.wants, request.depth); err != nil {
+				fetchErr = err
+				cancelChecks()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := s.confirmServed(checkCtx, repository, authorization, held); err != nil {
+				confirmErr = err
+				cancelChecks()
+			}
+		}()
+		wg.Wait()
+		cancelChecks()
+		if fetchErr != nil {
+			s.logf("git mirror: GitHub did not give the mirror %s's wanted objects, fetching from GitHub directly: %v", repository, fetchErr)
 			return false
+		}
+		if confirmErr != nil {
+			s.logf("git mirror: GitHub does not serve every object this fetch of %s wants, fetching from GitHub directly: %v", repository, confirmErr)
+			return false
+		}
+	} else {
+		if needFetch {
+			if err := s.mirror.fetchObjects(ctx, s.upstream(repository), authorization, request.wants, request.depth); err != nil {
+				s.logf("git mirror: GitHub did not give the mirror %s's wanted objects, fetching from GitHub directly: %v", repository, err)
+				return false
+			}
+		}
+		if len(held) > 0 {
+			if err := s.confirmServed(ctx, repository, authorization, held); err != nil {
+				s.logf("git mirror: GitHub does not serve every object this fetch of %s wants, fetching from GitHub directly: %v", repository, err)
+				return false
+			}
 		}
 	}
 	// The client's shallow commits as well as its wants: upload-pack ignores a
 	// shallow commit it does not hold, and would then leave the client's
-	// boundary where it was.
-	needed := append(append([]string(nil), request.wants...), request.shallows...)
-	if missing, err := s.mirror.missing(ctx, needed); err != nil || len(missing) > 0 {
-		s.logf("git mirror: the mirror lacks %d wanted or shallow objects of %s, fetching from GitHub directly", len(missing), repository)
-		return false
+	// boundary where it was. When depth == 0 already verified all wants are
+	// present and there are no shallow commits, skip the redundant cat-file.
+	if needFetch || len(request.shallows) > 0 {
+		needed := append(append([]string(nil), request.wants...), request.shallows...)
+		if missing, err := s.mirror.missing(ctx, needed); err != nil || len(missing) > 0 {
+			s.logf("git mirror: the mirror lacks %d wanted or shallow objects of %s, fetching from GitHub directly", len(missing), repository)
+			return false
+		}
 	}
 	if request.includeTag {
 		if s.mirror.shallow() {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,163 +11,21 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/agent"
 	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/oplog"
 )
 
 const maxWireBytes = 256 * 1024
 
-var appNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-var imagePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,511}$`)
-var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var credentialPattern = regexp.MustCompile(`^erainfra_node_[0-9a-f]{64}$`)
 
 type Config struct {
 	URL, Credential, StateDir, Version string
 	AllowHTTPForTests                  bool
-}
-
-// Payload is a claimed command's work, built by Convex from its own rows. Spec and build payloads
-// come from the deploy pipeline (packages/backend/convex/infra/pipeline.ts): a source to fetch, a
-// build context inside it and the image to push. None of them carries argv.
-type Payload struct {
-	Kind      string             `json:"kind"`
-	Operation agent.Operation    `json:"operation"`
-	App       string             `json:"app"`
-	Services  []agent.Service    `json:"services"`
-	Service   string             `json:"service"`
-	Source    agent.ConvexSource `json:"source"`
-	Dir       string             `json:"dir"`
-	Image     string             `json:"image"`
-	// Adopt names unlabelled containers this deploy replaces on the operator's word (erainfra deploy
-	// --adopt). Convex sends only names this Node's services derive; DeployAppAdopting checks again.
-	Adopt []string `json:"adopt"`
-}
-type Executor interface {
-	Execute(context.Context, Payload) string
-}
-
-// SpecReader is the spec step. It is separate from Execute because it is the one step that
-// returns data, and because it has no effect on the Node, a re-delivered spec command is read
-// again rather than replayed from the journal.
-type SpecReader interface {
-	ReadSpec(context.Context, Payload) (string, error)
-}
-
-// LogReader is the log-tail step. Like SpecReader it returns data and has no effect on the Node,
-// so it is not journaled; a re-delivered logs command reads the logs again.
-type LogReader interface {
-	ReadLogs(context.Context, Payload) (output []byte, truncated bool, err error)
-}
-
-// MaxLogBytes is how much of a log tail's output is kept, from the end. It matches the control
-// plane's MAX_LOG_BYTES (packages/backend/convex/infra/logs.ts), which refuses anything larger.
-const MaxLogBytes = 128 * 1024
-
-// LocalExecutor reuses the existing Go allowlist and deployment implementation. Outputs are
-// deliberately discarded: logs/child errors may contain secrets and are not command results. The
-// one exception is ReadLogs, whose output goes to a row only the requesting operator can read.
-type LocalExecutor struct {
-	Runner  agent.ShellRunner
-	Builder agent.ConvexBuilder
-}
-
-var buildDirPattern = regexp.MustCompile(`^[A-Za-z0-9._/-]{0,255}$`)
-
-func validSource(s agent.ConvexSource) bool {
-	return (s.Kind == "upload" && s.URL != "") || (s.Kind == "git" && s.Repo != "" && s.Ref != "")
-}
-
-func (e LocalExecutor) ReadSpec(ctx context.Context, p Payload) (string, error) {
-	if p.Kind != "spec" || !validSource(p.Source) {
-		return "", errors.New("invalid spec payload")
-	}
-	e.Runner.OutputLimit = 16 * 1024
-	spec, err := e.Builder.ReadConvexSpec(ctx, e.Runner, p.Source)
-	if err != nil {
-		// The error names the step, never the source URL or token.
-		fmt.Fprintf(os.Stderr, "[erainfra] reading the spec failed: %v\n", err)
-	}
-	return spec, err
-}
-
-// ReadLogs runs the allowlisted `container.logs` or `service.logs` operation and keeps the last
-// MaxLogBytes of its output. No other operation can reach this path.
-func (e LocalExecutor) ReadLogs(ctx context.Context, p Payload) ([]byte, bool, error) {
-	if p.Kind != "logs" || (p.Operation.Name != "container.logs" && p.Operation.Name != "service.logs") {
-		return nil, false, errors.New("invalid logs payload")
-	}
-	cmd, err := agent.Resolve(p.Operation)
-	if err != nil {
-		return nil, false, err
-	}
-	return e.Runner.ExecuteTail(ctx, cmd, MaxLogBytes)
-}
-
-func (e LocalExecutor) Execute(ctx context.Context, p Payload) string {
-	e.Runner.OutputLimit = 16 * 1024
-	var err error
-	switch p.Kind {
-	case "build":
-		if !appNamePattern.MatchString(p.App) || !appNamePattern.MatchString(p.Service) || !validSource(p.Source) ||
-			!buildDirPattern.MatchString(p.Dir) || strings.HasPrefix(p.Dir, "/") || strings.Contains(p.Dir, "..") ||
-			agent.ValidateImageRef(p.Image) != nil {
-			return "failure"
-		}
-		var out string
-		out, err = e.Builder.BuildConvexImage(ctx, e.Runner, p.Source, p.Dir, p.Image)
-		if err != nil {
-			// Build output is the repository's own; it stays in this Node's log and is never
-			// uploaded. Bounded by OutputLimit.
-			fmt.Fprintf(os.Stderr, "[erainfra] build %s/%s failed: %v\n%s\n", p.App, p.Service, err, out)
-		}
-	case "operate":
-		var cmd agent.Command
-		cmd, err = agent.Resolve(p.Operation)
-		if err == nil {
-			_, err = e.Runner.Execute(ctx, cmd)
-		}
-	case "deploy":
-		if !appNamePattern.MatchString(p.App) || len(p.Services) == 0 || len(p.Services) > 32 {
-			return "failure"
-		}
-		for _, s := range p.Services {
-			if !appNamePattern.MatchString(s.Name) || !imagePattern.MatchString(s.Image) {
-				return "failure"
-			}
-			for key, value := range s.Env {
-				if !envNamePattern.MatchString(key) || len(value) > 65536 || strings.ContainsAny(value, "\r\n\x00") {
-					return "failure"
-				}
-			}
-		}
-		if len(p.Adopt) > len(p.Services) {
-			return "failure"
-		}
-		_, err = e.Runner.DeployAppAdopting(ctx, p.App, p.Services, p.Adopt)
-		if err != nil {
-			// Only the outcome goes to Convex, so this log is where an operator reads why, such as
-			// an ownership refusal. The error names the step and Docker objects, never env values:
-			// those reach Docker through a 0600 env file, and command output is not in the error.
-			fmt.Fprintf(os.Stderr, "[erainfra] deploy %s failed: %v\n", p.App, err)
-		}
-	default:
-		return "failure"
-	}
-	if ctx.Err() != nil {
-		return "unknown"
-	}
-	if err != nil {
-		return "failure"
-	}
-	return "success"
 }
 
 type Client struct {
@@ -181,6 +38,8 @@ type Client struct {
 	lastHeartbeat  time.Time
 	// RenewInterval is shorter in in-memory server tests. Production uses 10 seconds.
 	RenewInterval time.Duration
+	// HeartbeatInterval paces independent heartbeats in Run and Step. Zero means 15 seconds.
+	HeartbeatInterval time.Duration
 	// Mesh, when set before Run, publishes this Node's endpoint and applies Convex's mesh snapshot
 	// to the local sidecar in a loop of its own, so a mesh failure never delays a command.
 	Mesh *MeshOptions
@@ -192,14 +51,38 @@ type Client struct {
 	regMu      sync.Mutex
 	registered registration
 
-	// blocked is why the last command step failed, as a fixed code the heartbeat carries; ""
-	// after a step that succeeded. sentBlocked is what the last heartbeat said.
-	blocked, sentBlocked string
+	// stateMu guards nodeID, lastHeartbeat, blocked, pollBlocked, workerBlocked, sentBlocked and
+	// legacyHeartbeat so the independent heartbeat ticker and concurrent command workers never race.
+	stateMu sync.Mutex
+	// hbOpMu serializes heartbeat HTTP exchanges.
+	hbOpMu sync.Mutex
+	// sweepMu guards lastSweep, lastForcedSweep and serializes journal sweeps.
+	sweepMu sync.Mutex
+	// stepLogMu guards stepLog and workerLog updates in Run.
+	stepLogMu sync.Mutex
+
+	// blocked is the effective reason commands are blocked, derived from pollBlocked,
+	// workerBlocked, and journal fullness; sentBlocked is what the last heartbeat said.
+	blocked, pollBlocked, workerBlocked, sentBlocked string
 	// legacyHeartbeat is set when Convex predates the heartbeat's command health fields.
 	legacyHeartbeat bool
 	// lastSweep and lastForcedSweep pace the journal status sweep (sweepJournal).
 	lastSweep, lastForcedSweep time.Time
-	stepLog                    stepLog
+	stepLog, workerLog         stepLog
+
+	// Per-App serialization locks for mutating commands; non-mutating spec/logs bypass this.
+	appLocksMu sync.Mutex
+	appLocks   map[string]chan struct{}
+
+	// Async command tracking used by Run so long builds never block heartbeats or distinct-App work.
+	inFlightMu    sync.Mutex
+	inFlight      map[string]struct{}
+	activeClaims  int
+	nodeLeaseBusy bool
+	wakePoll      chan struct{}
+	readSlots     chan struct{}
+	workSlots     chan struct{}
+	wg            sync.WaitGroup
 }
 
 // registration is the Node's EndpointId as the last heartbeat reported it.
@@ -245,7 +128,33 @@ func New(cfg Config, executor Executor) (*Client, error) {
 		return nil, err
 	}
 	cfg.URL = u.Scheme + "://" + u.Host
-	c := &Client{cfg: cfg, http: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, journal: j, exec: executor, owner: hex.EncodeToString(nonce), RenewInterval: 10 * time.Second, now: time.Now}
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
+	c := &Client{
+		cfg: cfg,
+		http: &http.Client{
+			Transport:     transport,
+			Timeout:       15 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		journal:       j,
+		exec:          executor,
+		owner:         hex.EncodeToString(nonce),
+		RenewInterval: 10 * time.Second,
+		now:           time.Now,
+		appLocks:      make(map[string]chan struct{}),
+		inFlight:      make(map[string]struct{}),
+		wakePoll:      make(chan struct{}, 1),
+		readSlots:     make(chan struct{}, 8),
+		workSlots:     make(chan struct{}, 4),
+	}
 	// A journal that is full at startup is reported by the first heartbeat, before any command
 	// has had to be refused.
 	c.blocked = c.commandsBlocked(nil)
@@ -340,13 +249,71 @@ type commandClaim struct {
 // dashboard, /metrics and the node-commands-blocked alert, rather than as a healthy Node whose
 // work times out.
 func (c *Client) Step(ctx context.Context) (bool, error) {
-	busy, err := c.step(ctx)
+	busy, err := c.step(ctx, false)
 	var hb heartbeatError
 	// A failed heartbeat says nothing about commands; Convex sees that Node go silent instead.
 	if ctx.Err() == nil && !errors.As(err, &hb) {
-		c.blocked = c.commandsBlocked(err)
+		c.setBlocked(c.commandsBlocked(err))
 	}
 	return busy, err
+}
+
+func (c *Client) setBlocked(reason string) {
+	c.stateMu.Lock()
+	c.pollBlocked = reason
+	c.workerBlocked = ""
+	c.blocked = reason
+	c.stateMu.Unlock()
+}
+
+func (c *Client) setPollBlocked(reason string) {
+	c.stateMu.Lock()
+	c.pollBlocked = reason
+	c.syncBlockedLocked()
+	c.stateMu.Unlock()
+}
+
+func (c *Client) setWorkerBlocked(reason string) {
+	c.stateMu.Lock()
+	c.workerBlocked = reason
+	c.syncBlockedLocked()
+	c.stateMu.Unlock()
+}
+
+func (c *Client) syncBlockedLocked() {
+	if c.workerBlocked == blockedJournalFull && !c.journal.full() {
+		c.workerBlocked = ""
+	}
+	switch {
+	case c.pollBlocked != "":
+		c.blocked = c.pollBlocked
+	case c.workerBlocked != "":
+		c.blocked = c.workerBlocked
+	case c.journal.full():
+		c.blocked = blockedJournalFull
+	default:
+		c.blocked = ""
+	}
+}
+
+func (c *Client) heartbeatInterval() time.Duration {
+	if c.HeartbeatInterval > 0 {
+		return c.HeartbeatInterval
+	}
+	return 15 * time.Second
+}
+
+func (c *Client) shouldHeartbeat() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	since := c.now().Sub(c.lastHeartbeat)
+	return c.nodeID == "" || since >= c.heartbeatInterval() || (c.blocked != c.sentBlocked && since >= 2*time.Second)
+}
+
+func (c *Client) currentNodeID() string {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.nodeID
 }
 
 // commandsBlocked is the reason the heartbeat gives after a step that ended with err. A step that
@@ -397,28 +364,36 @@ func (e heartbeatError) Error() string { return e.err.Error() }
 func (e heartbeatError) Unwrap() error { return e.err }
 
 func (c *Client) heartbeat(ctx context.Context) error {
+	c.hbOpMu.Lock()
+	defer c.hbOpMu.Unlock()
 	var hb struct {
 		NodeID     string  `json:"nodeId"`
 		EndpointID *string `json:"endpointId"`
 	}
 	sent := c.now()
+	c.stateMu.Lock()
 	blocked := c.blocked
+	legacy := c.legacyHeartbeat
+	c.stateMu.Unlock()
 	body := map[string]any{"version": c.cfg.Version, "journalKeys": c.journal.keys(), "journalKeyLimit": maxJournalKeys}
 	if blocked != "" {
 		body["commandsBlocked"] = blocked
 	}
 	err := errors.New("legacy heartbeat")
-	if !c.legacyHeartbeat {
+	if !legacy {
 		err = c.request(ctx, "POST", "heartbeat", body, &hb)
 		var status apiStatusError
 		if errors.As(err, &status) && status.status == http.StatusBadRequest && status.code == "unknown_field" {
 			// A control plane older than this agent refuses the new fields. Keep heartbeating
 			// with the version alone; the blocked state is still logged here.
+			legacy = true
+			c.stateMu.Lock()
 			c.legacyHeartbeat = true
+			c.stateMu.Unlock()
 			c.logf("connect-convex: WARNING: Convex does not accept command health in the heartbeat; deploy the control plane to show a blocked Node on the dashboard")
 		}
 	}
-	if c.legacyHeartbeat {
+	if legacy {
 		err = c.request(ctx, "POST", "heartbeat", map[string]string{"version": c.cfg.Version}, &hb)
 	}
 	if err != nil {
@@ -435,15 +410,45 @@ func (c *Client) heartbeat(ctx context.Context) error {
 			return err
 		}
 	}
+	c.stateMu.Lock()
 	c.nodeID = hb.NodeID
 	c.lastHeartbeat = c.now()
 	c.sentBlocked = blocked
+	c.stateMu.Unlock()
 	registered := ""
 	if hb.EndpointID != nil {
 		registered = *hb.EndpointID
 	}
 	c.setRegistered(registered, sent)
 	return nil
+}
+
+func (c *Client) ensureHeartbeat(ctx context.Context) error {
+	if !c.shouldHeartbeat() {
+		return nil
+	}
+	return c.heartbeat(ctx)
+}
+
+// runHeartbeats keeps Convex's Node liveness fresh independently of command execution, so long
+// builds (>2m20s) never starve heartbeats or trigger false offline failover.
+func (c *Client) runHeartbeats(ctx context.Context) {
+	tick := c.heartbeatInterval()
+	if tick > 2*time.Second {
+		tick = 2 * time.Second
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if c.shouldHeartbeat() {
+				_ = c.heartbeat(ctx)
+			}
+		}
+	}
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -454,18 +459,33 @@ func (c *Client) logf(format string, args ...any) {
 	oplog.Printf(format, args...)
 }
 
-func (c *Client) step(ctx context.Context) (bool, error) {
+func (c *Client) isNodeLeaseBusy() bool {
+	c.inFlightMu.Lock()
+	defer c.inFlightMu.Unlock()
+	return c.nodeLeaseBusy && c.activeClaims > 0
+}
+
+func (c *Client) step(ctx context.Context, async bool) (bool, error) {
 	// A change in the blocked state is reported on the next poll, not up to 15 seconds later.
-	since := c.now().Sub(c.lastHeartbeat)
-	if c.nodeID == "" || since >= 15*time.Second || (c.blocked != c.sentBlocked && since >= 2*time.Second) {
-		if err := c.heartbeat(ctx); err != nil {
-			return false, heartbeatError{err}
-		}
+	if err := c.ensureHeartbeat(ctx); err != nil {
+		return false, heartbeatError{err}
 	}
 	// A full journal is swept at the forced pace even with no command waiting, so its keys are
 	// freed, and the blocked state cleared, as soon as Convex finishes their commands.
 	if err := c.sweepJournal(ctx, c.journal.full()); err != nil {
 		c.logf("connect-convex: journal status sweep failed: %v", err)
+	}
+	if async {
+		select {
+		case <-c.wakePoll:
+		default:
+		}
+		// Convex enforces one active command lease per Node (nodeCommands.ts). Once a concurrent
+		// claim is rejected with 409 while this Node holds an active lease, skip redundant polls
+		// until the active command finishes and signals wakePoll.
+		if c.isNodeLeaseBusy() {
+			return false, nil
+		}
 	}
 	// The mesh snapshot is not fetched here: a bad link or an unavailable mesh state must not
 	// stop this Node from running its commands (see RunMesh).
@@ -483,24 +503,85 @@ func (c *Client) step(ctx context.Context) (bool, error) {
 	if page.Cursor != nil {
 		c.cursor = *page.Cursor
 	}
-	progressed := false
-	var full error
-	for _, cmd := range page.Commands {
-		if err := c.execute(ctx, cmd); err != nil {
-			var status apiStatusError
-			// A stale App lease, competing claim or cancellation must not starve the other Apps
-			// on this Node. Keep these queued for operator/coordinator disposition; do not spin.
-			if errors.As(err, &status) && status.status == http.StatusConflict {
-				continue
-			}
-			// A full journal refuses only journaled work; spec reads and log tails still run.
-			if errors.Is(err, ErrJournalFull) {
-				full = err
-				continue
-			}
+	if async {
+		claimed, err := c.dispatchAsync(ctx, page.Commands)
+		if c.isNodeLeaseBusy() {
+			c.cursor = ""
 			return false, err
 		}
-		progressed = true
+		return claimed || c.cursor != "", err
+	}
+	if len(page.Commands) <= 1 {
+		progressed := false
+		var full error
+		for _, cmd := range page.Commands {
+			if err := c.execute(ctx, cmd); err != nil {
+				var status apiStatusError
+				// A stale App lease, competing claim or cancellation must not starve the other Apps
+				// on this Node. Keep these queued for operator/coordinator disposition; do not spin.
+				if errors.As(err, &status) && status.status == http.StatusConflict {
+					continue
+				}
+				// A full journal refuses only journaled work; spec reads and log tails still run.
+				if errors.Is(err, ErrJournalFull) {
+					full = err
+					continue
+				}
+				return false, err
+			}
+			progressed = true
+		}
+		if full != nil {
+			return progressed, full
+		}
+		return progressed || c.cursor != "", nil
+	}
+	// Run page commands concurrently (bounded): non-mutating spec/logs and distinct-App commands
+	// run in parallel while mutating commands for the same App serialize on c.acquireLock.
+	type cmdResult struct {
+		err error
+	}
+	results := make([]cmdResult, len(page.Commands))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, cmd := range page.Commands {
+		wg.Add(1)
+		go func(idx int, cmd pendingCommand) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = cmdResult{err: ctx.Err()}
+				return
+			}
+			results[idx] = cmdResult{err: c.execute(ctx, cmd)}
+		}(i, cmd)
+	}
+	wg.Wait()
+	progressed := false
+	var full, firstErr error
+	for _, r := range results {
+		if r.err == nil {
+			progressed = true
+			continue
+		}
+		var status apiStatusError
+		if errors.As(r.err, &status) && status.status == http.StatusConflict {
+			continue
+		}
+		if errors.Is(r.err, ErrJournalFull) {
+			if full == nil {
+				full = r.err
+			}
+			continue
+		}
+		if firstErr == nil {
+			firstErr = r.err
+		}
+	}
+	if firstErr != nil {
+		return false, firstErr
 	}
 	if full != nil {
 		return progressed, full
@@ -531,6 +612,8 @@ var terminalStatus = map[string]bool{"success": true, "failure": true, "unknown"
 // Convex cannot know it. A command Convex does not know keeps its key for an operator and is not
 // asked about again.
 func (c *Client) sweepJournal(ctx context.Context, forced bool) error {
+	c.sweepMu.Lock()
+	defer c.sweepMu.Unlock()
 	candidates := c.journal.sweepCandidates()
 	if len(candidates) == 0 {
 		return nil
@@ -576,7 +659,7 @@ func (c *Client) sweepJournal(ctx context.Context, forced bool) error {
 				done = append(done, r.Key)
 			case s == "missing":
 				// Nothing confirms it cannot be delivered again.
-				c.journal.review[r.Key] = true
+				c.journal.markReview(r.Key)
 			default:
 				// Pending, running, not answered, or a status this agent does not know: the
 				// command may be delivered again, so the key stays.
@@ -592,233 +675,50 @@ func (c *Client) sweepJournal(ctx context.Context, forced bool) error {
 	}
 	return nil
 }
-func (c *Client) execute(ctx context.Context, cmd pendingCommand) error {
-	journaled := cmd.Kind != "spec" && cmd.Kind != "logs"
-	// The journal is what makes a Node-side effect happen at most once per idempotency key. Convex
-	// leases fence only Convex writes; a command can be re-delivered after a lost result or a
-	// restart, and its deterministic key (deployment, step, Node for pipeline steps) finds the
-	// outcome recorded here, which is reported again instead of building or deploying twice.
-	key := c.nodeID + ":" + cmd.Key
-	if journaled {
-		if _, exists, _ := c.journal.lookup(key, cmd.ID); !exists && c.journal.full() {
-			// Make room from keys Convex has already acknowledged before refusing. The command is
-			// not claimed, so it holds no lease and the Node's other work is not held up behind it.
-			if err := c.sweepJournal(ctx, true); err != nil {
-				c.logf("connect-convex: journal status sweep failed: %v", err)
-			}
-			if c.journal.full() {
-				return c.journal.fullError()
-			}
-		}
-	}
-	var lease struct {
-		Epoch      int   `json:"epoch"`
-		LeaseUntil int64 `json:"leaseUntil"`
-	}
-	if err := c.request(ctx, "POST", "commands/claim", map[string]string{"commandId": cmd.ID, "owner": c.owner}, &lease); err != nil {
-		return err
-	}
-	claim := commandClaim{CommandID: cmd.ID, Owner: c.owner, Epoch: lease.Epoch}
-	if cmd.Kind == "spec" {
-		return c.executeSpec(ctx, cmd, claim)
-	}
-	if cmd.Kind == "logs" {
-		return c.executeLogs(ctx, cmd, claim)
-	}
-	outcome, exists, err := c.journal.lookup(key, cmd.ID)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		var payload Payload
-		if err = c.request(ctx, "POST", "commands/payload", claim, &payload); err != nil {
-			return err
-		}
-		if payload.Kind != cmd.Kind {
-			return errors.New("command kind mismatch")
-		}
-		if err = c.journal.append(key, cmd.ID, "accepted"); err != nil {
-			return err
-		}
-		outcome = c.withClaim(ctx, claim, executionLimit(cmd.Kind), func(execution context.Context) string {
-			return c.exec.Execute(execution, payload)
-		})
-		if err = c.journal.append(key, cmd.ID, outcome); err != nil {
-			return err
-		}
-	}
-	if outcome == outcomeAccepted {
-		outcome = outcomeUnknown
-	}
-	if err = c.request(ctx, "POST", "commands/result", struct {
-		commandClaim
-		Outcome string `json:"outcome"`
-	}{claim, outcome}, nil); err != nil {
-		return err
-	}
-	// The report committed: the command is terminal with this outcome, and Convex refuses to
-	// claim a terminal command, so it is never delivered again and its key has nothing left to
-	// replay. An unknown outcome is settled too: Convex now shows it on the command and fails the
-	// deploy run with "inspect the Node", which is where an operator acts on it.
-	if outcome == outcomeUnknown {
-		c.logf("connect-convex: command %s (key %s) ended with an unknown outcome: it was interrupted, so its effect may or may not have happened; Convex records it as unknown and it will not run again", cmd.ID, key)
-	}
-	_, err = c.journal.settle(key, cmd.ID)
-	return err
-}
-
-// executionLimit bounds one command's run. A build gets 15 minutes; everything else keeps the 10
-// minutes this transport has always allowed.
-func executionLimit(kind string) time.Duration {
-	switch kind {
-	case "build":
-		return 15 * time.Minute
-	case "spec":
-		return 2 * time.Minute
-	case "logs":
-		return time.Minute
-	default:
-		return 10 * time.Minute
-	}
-}
-
-// withClaim runs fn while renewing the claim, and cancels it the moment a renewal is refused (a
-// cancelled command, a lost App lease or a stale claim). An interrupted run is "unknown".
-func (c *Client) withClaim(ctx context.Context, claim commandClaim, limit time.Duration, fn func(context.Context) string) string {
-	execution, cancel := context.WithTimeout(ctx, limit)
-	stopped := make(chan struct{})
-	go func() {
-		defer close(stopped)
-		ticker := time.NewTicker(c.RenewInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-execution.Done():
-				return
-			case <-ticker.C:
-				if err := c.request(execution, "POST", "commands/renew", claim, nil); err != nil {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-	outcome := fn(execution)
-	if execution.Err() != nil {
-		outcome = "unknown"
-	}
-	cancel()
-	<-stopped
-	if outcome != "success" && outcome != "failure" {
-		outcome = "unknown"
-	}
-	return outcome
-}
-
-// executeSpec reads the spec file out of a run's source. Reading has no effect on the Node, so it
-// is not journaled: a re-delivered spec command reads the source again, which is also the only way
-// to report the text, since the journal never stores command data.
-func (c *Client) executeSpec(ctx context.Context, cmd pendingCommand, claim commandClaim) error {
-	var payload Payload
-	if err := c.request(ctx, "POST", "commands/payload", claim, &payload); err != nil {
-		return err
-	}
-	if payload.Kind != cmd.Kind {
-		return errors.New("command kind mismatch")
-	}
-	reader, ok := c.exec.(SpecReader)
-	var spec string
-	outcome := "failure"
-	if ok {
-		outcome = c.withClaim(ctx, claim, executionLimit("spec"), func(execution context.Context) string {
-			text, err := reader.ReadSpec(execution, payload)
-			if err != nil {
-				return "failure"
-			}
-			spec = text
-			return "success"
-		})
-	}
-	result := map[string]any{"commandId": claim.CommandID, "owner": claim.Owner, "epoch": claim.Epoch, "outcome": outcome}
-	if outcome == "success" && spec != "" {
-		if len(spec) > maxSpecBytes {
-			result["outcome"] = "failure"
-		} else {
-			result["spec"] = spec
-		}
-	}
-	return c.request(ctx, "POST", "commands/result", result, nil)
-}
-
-// executeLogs reads a log tail an operator asked for and uploads it with the result. It is not
-// journaled: reading logs has no effect, and the journal never stores command data, so a
-// re-delivered logs command reads the logs again.
-func (c *Client) executeLogs(ctx context.Context, cmd pendingCommand, claim commandClaim) error {
-	var payload Payload
-	if err := c.request(ctx, "POST", "commands/payload", claim, &payload); err != nil {
-		return err
-	}
-	if payload.Kind != cmd.Kind {
-		return errors.New("command kind mismatch")
-	}
-	reader, ok := c.exec.(LogReader)
-	var output []byte
-	var truncated bool
-	outcome := "failure"
-	if ok {
-		outcome = c.withClaim(ctx, claim, executionLimit("logs"), func(execution context.Context) string {
-			out, cut, err := reader.ReadLogs(execution, payload)
-			if err != nil {
-				return "failure"
-			}
-			output, truncated = out, cut
-			return "success"
-		})
-	}
-	result := map[string]any{"commandId": claim.CommandID, "owner": claim.Owner, "epoch": claim.Epoch, "outcome": outcome}
-	if outcome == "success" {
-		if len(output) > MaxLogBytes {
-			output, truncated = output[len(output)-MaxLogBytes:], true
-		}
-		result["output"] = base64.StdEncoding.EncodeToString(output)
-		result["truncated"] = truncated
-	}
-	return c.request(ctx, "POST", "commands/result", result, nil)
-}
-
-// maxSpecBytes matches the control plane's spec limit (spec.MAX_SPEC_BYTES).
-const maxSpecBytes = 64 * 1024
 
 func idleDelay(previous time.Duration, busy bool) time.Duration {
 	if busy {
-		return time.Second
+		return 0
 	}
-	if previous < 2*time.Second {
-		return 2 * time.Second
+	if previous < 250*time.Millisecond {
+		return 250 * time.Millisecond
 	}
 	next := previous * 2
-	if next > 30*time.Second {
-		next = 30 * time.Second
+	if next > 5*time.Second {
+		next = 5 * time.Second
 	}
 	return next
 }
 func (c *Client) Run(ctx context.Context) error {
+	hbDone := make(chan struct{})
+	go func() { defer close(hbDone); c.runHeartbeats(ctx) }()
+	defer func() { <-hbDone }()
 	if c.Mesh != nil {
 		mesh := make(chan struct{})
 		go func() { defer close(mesh); c.RunMesh(ctx, *c.Mesh) }()
 		defer func() { <-mesh }()
 	}
+	defer c.wg.Wait()
 	var delay time.Duration
 	for {
-		busy, err := c.Step(ctx)
+		busy, err := c.step(ctx, true)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		var hb heartbeatError
+		if !errors.As(err, &hb) {
+			c.setPollBlocked(blockedReason(err))
 		}
 		// Errors never carry response bodies or payloads, so they are safe to log. Cached journal
 		// outcomes survive a control network outage; reclaiming a command only uploads that
 		// result, it does not repeat the effect.
+		c.stepLogMu.Lock()
 		c.stepLog.observe(c.now(), err, c.logf)
+		c.stepLogMu.Unlock()
 		delay = idleDelay(delay, busy && err == nil)
+		if delay == 0 {
+			continue
+		}
 		b := make([]byte, 1)
 		if _, err := rand.Read(b); err != nil {
 			return err
@@ -829,6 +729,9 @@ func (c *Client) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-c.wakePoll:
+			timer.Stop()
+			delay = 0
 		case <-timer.C:
 		}
 	}

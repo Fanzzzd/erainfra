@@ -61,6 +61,7 @@ func (s *sessionScaler) Scale(ctx context.Context, message *scaleset.RunnerScale
 	// A message is handled to the end once it is taken, even if the
 	// controller is stopping: its jobs were already offered to this scale set.
 	ctx = context.WithoutCancel(ctx)
+	var recordDone chan struct{}
 	if len(message.JobAvailableMessages) > 0 {
 		ids := make([]int64, 0, len(message.JobAvailableMessages))
 		for _, job := range message.JobAvailableMessages {
@@ -72,17 +73,30 @@ func (s *sessionScaler) Scale(ctx context.Context, message *scaleset.RunnerScale
 			return fmt.Errorf("acquire jobs: %w", err)
 		}
 		s.logger.Info("jobs acquired", "count", len(acquired))
-		s.scaler.recordAcquired(ctx, message.JobAvailableMessages, acquired, s.logger)
-	}
-	for _, job := range message.JobStartedMessages {
-		if err := s.scaler.HandleJobStarted(ctx, job); err != nil {
-			return fmt.Errorf("handle job started: %w", err)
+		if acquiredOverlapsLifecycle(acquired, message.JobStartedMessages, message.JobCompletedMessages) {
+			// Record acquired jobs before any lifecycle call for the same
+			// RunnerRequestID so a fast MarkJobStarted/MarkJobCompleted cannot
+			// settle before RecordJobsAcquired writes a waiting row.
+			s.scaler.recordAcquired(ctx, message.JobAvailableMessages, acquired, s.logger)
+		} else {
+			// Overlap best-effort acquired-job reporting with disjoint
+			// lifecycle messages and convergence, then wait before returning so
+			// no write outlives the message pass.
+			recordDone = make(chan struct{})
+			go func() {
+				defer close(recordDone)
+				s.scaler.recordAcquired(ctx, message.JobAvailableMessages, acquired, s.logger)
+			}()
 		}
 	}
-	for _, job := range message.JobCompletedMessages {
-		if err := s.scaler.HandleJobCompleted(ctx, job); err != nil {
-			return fmt.Errorf("handle job completed: %w", err)
-		}
+	if recordDone != nil {
+		defer func() { <-recordDone }()
+	}
+	if err := dispatchBounded(ctx, maxDispatchConcurrency, message.JobStartedMessages, s.scaler.HandleJobStarted); err != nil {
+		return fmt.Errorf("handle job started: %w", err)
+	}
+	if err := dispatchBounded(ctx, maxDispatchConcurrency, message.JobCompletedMessages, s.scaler.HandleJobCompleted); err != nil {
+		return fmt.Errorf("handle job completed: %w", err)
 	}
 	return s.converge(ctx)
 }
@@ -117,6 +131,37 @@ func (s *Scaler) recordAcquired(
 	if err := recorder.RecordJobsAcquired(ctx, s.config.Profile, jobs); err != nil {
 		logger.Warn("record acquired jobs", "count", len(jobs), "error", err)
 	}
+}
+
+// acquiredOverlapsLifecycle reports whether any acquired RunnerRequestID also
+// appears in the same message's JobStarted or JobCompleted lists.
+func acquiredOverlapsLifecycle(
+	acquired []int64,
+	started []*scaleset.JobStarted,
+	completed []*scaleset.JobCompleted,
+) bool {
+	if len(acquired) == 0 || (len(started) == 0 && len(completed) == 0) {
+		return false
+	}
+	confirmed := make(map[int64]struct{}, len(acquired))
+	for _, id := range acquired {
+		confirmed[id] = struct{}{}
+	}
+	for _, job := range started {
+		if job != nil {
+			if _, ok := confirmed[job.RunnerRequestID]; ok {
+				return true
+			}
+		}
+	}
+	for _, job := range completed {
+		if job != nil {
+			if _, ok := confirmed[job.RunnerRequestID]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // acquiredJobs returns the offered jobs GitHub confirmed as acquired.

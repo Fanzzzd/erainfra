@@ -136,23 +136,25 @@ const (
 
 // Gate admits Attempts in arrival order within a Budget.
 type Gate struct {
-	budget   Budget
-	pressure Pressure
-	now      func() time.Time
-	sleep    func(context.Context, time.Duration) error
-	poll     time.Duration
+	budget      Budget
+	pressure    Pressure
+	now         func() time.Time
+	sleep       func(context.Context, time.Duration) error
+	customSleep bool
+	poll        time.Duration
 
 	mu       sync.Mutex
 	nextID   uint64
-	waiting  []uint64    // arrival order; only the first may start
-	starting []time.Time // when each Attempt still inside its start window was admitted
-	window   int         // how many may be starting at once; between 1 and MaxStarting
-	cut      time.Time   // when congestion last halved the window; zero before the first time
-	seen     time.Time   // when congestion was last observed; zero before the first time
-	reading  PSI         // the reading the next share is measured against
-	readAt   time.Time   // zero before the first reading
-	share    float64     // the last measured stall percentage
-	known    bool        // whether the last read succeeded
+	waiting  []uint64      // arrival order; only the first may start
+	notify   chan struct{} // closed and replaced whenever the head of waiting changes
+	starting []time.Time   // when each Attempt still inside its start window was admitted
+	window   int           // how many may be starting at once; between 1 and MaxStarting
+	cut      time.Time     // when congestion last halved the window; zero before the first time
+	seen     time.Time     // when congestion was last observed; zero before the first time
+	reading  PSI           // the reading the next share is measured against
+	readAt   time.Time     // zero before the first reading
+	share    float64       // the last measured stall percentage
+	known    bool          // whether the last read succeeded
 }
 
 // New returns a Gate for budget. pressure may be nil, which means pressure is unknown.
@@ -161,8 +163,9 @@ func New(budget Budget, pressure Pressure, options Options) (*Gate, error) {
 		return nil, err
 	}
 	gate := &Gate{
-		budget: budget, pressure: pressure, now: options.Now, sleep: options.Sleep, poll: options.Poll,
-		window: budget.MaxStarting,
+		budget: budget, pressure: pressure, now: options.Now, sleep: options.Sleep,
+		customSleep: options.Sleep != nil, poll: options.Poll,
+		notify: make(chan struct{}), window: budget.MaxStarting,
 	}
 	if gate.now == nil {
 		gate.now = time.Now
@@ -202,11 +205,55 @@ func (g *Gate) Admit(ctx context.Context) (Decision, error) {
 			return Decision{Held: held, Reason: reason}, nil
 		}
 		reason = blocked
+		wait := g.waitDurationLocked(blocked, arrived, now)
+		notify := g.notify
 		g.mu.Unlock()
-		if err := g.sleep(ctx, g.poll); err != nil {
+		if err := g.waitStep(ctx, wait, notify); err != nil {
 			return Decision{}, err
 		}
 	}
+}
+
+func (g *Gate) waitDurationLocked(blocked string, arrived, now time.Time) time.Duration {
+	wait := g.poll
+	if blocked == ReasonStarting && len(g.starting) > 0 {
+		oldest := g.starting[0]
+		for _, admitted := range g.starting[1:] {
+			if admitted.Before(oldest) {
+				oldest = admitted
+			}
+		}
+		if untilOpen := oldest.Add(g.budget.StartWindow).Sub(now); untilOpen > 0 && untilOpen < wait {
+			wait = untilOpen
+		}
+	}
+	if blocked != ReasonQueued && g.budget.MaxHold > 0 {
+		if untilForce := arrived.Add(g.budget.MaxHold).Sub(now); untilForce > 0 && untilForce < wait {
+			wait = untilForce
+		}
+	}
+	return wait
+}
+
+func (g *Gate) waitStep(ctx context.Context, d time.Duration, notify <-chan struct{}) error {
+	if g.customSleep {
+		return g.sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-notify:
+		return nil
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (g *Gate) notifyLocked() {
+	close(g.notify)
+	g.notify = make(chan struct{})
 }
 
 // State reports the Gate's view now.
@@ -310,12 +357,17 @@ func (g *Gate) admitLocked(id uint64, now time.Time) {
 	if g.budget.MaxStarting > 0 {
 		g.starting = append(g.starting, now)
 	}
+	g.notifyLocked()
 }
 
 func (g *Gate) leave(id uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	before := len(g.waiting)
 	g.waiting = slices.DeleteFunc(g.waiting, func(waiting uint64) bool { return waiting == id })
+	if len(g.waiting) != before {
+		g.notifyLocked()
+	}
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

@@ -9,7 +9,7 @@ import { pinDetail } from "./hostLabels";
 import { hasLiveCredential } from "./infra/nodes";
 import { isNodeLive } from "./infra/policy";
 import { readinessAdmissionError } from "./isolation";
-import { READINESS_STATES, type ReadinessState } from "./readinessStates";
+import { type ReadinessState } from "./readinessStates";
 import {
   compareRunnerVersions,
   runnerVersionFromImageRelease,
@@ -190,109 +190,224 @@ export async function loadFleetObservation(
   now: number,
   options: { recentWindowMs: number; profile?: string },
 ): Promise<FleetObservation> {
-  const [activeProfiles, pausedProfiles, machineRows] = await Promise.all([
-    ctx.db
-      .query("profiles")
-      .withIndex("by_state", (q) => q.eq("state", "active"))
-      .take(OBSERVATION_DIMENSION_LIMIT),
-    ctx.db
-      .query("profiles")
-      .withIndex("by_state", (q) => q.eq("state", "paused"))
-      .take(OBSERVATION_DIMENSION_LIMIT),
-    ctx.db
-      .query("machines")
-      .withIndex("by_lastSeen")
-      .order("desc")
-      .take(OBSERVATION_DIMENSION_LIMIT),
-  ]);
+  const [activeProfiles, pausedProfiles, machineRows, nodeRows, runnerReleases] = await Promise.all(
+    [
+      ctx.db
+        .query("profiles")
+        .withIndex("by_state", (q) => q.eq("state", "active"))
+        .take(OBSERVATION_DIMENSION_LIMIT),
+      ctx.db
+        .query("profiles")
+        .withIndex("by_state", (q) => q.eq("state", "paused"))
+        .take(OBSERVATION_DIMENSION_LIMIT),
+      ctx.db
+        .query("machines")
+        .withIndex("by_lastSeen")
+        .order("desc")
+        .take(OBSERVATION_DIMENSION_LIMIT),
+      ctx.db.query("nodes").take(OBSERVATION_DIMENSION_LIMIT),
+      loadRunnerReleases(ctx),
+    ],
+  );
   let dimensionsTruncated =
     activeProfiles.length === OBSERVATION_DIMENSION_LIMIT ||
     pausedProfiles.length === OBSERVATION_DIMENSION_LIMIT ||
-    machineRows.length === OBSERVATION_DIMENSION_LIMIT;
+    machineRows.length === OBSERVATION_DIMENSION_LIMIT ||
+    nodeRows.length === OBSERVATION_DIMENSION_LIMIT;
   const profileRows = [...activeProfiles, ...pausedProfiles]
     .filter((profile) => options.profile === undefined || profile.name === options.profile)
     .toSorted((left, right) => left.name.localeCompare(right.name));
   const machineById = new Map(machineRows.map((machine) => [machine._id, machine]));
 
-  const profiles = await Promise.all(
-    profileRows.map(async (profile): Promise<ObservedProfile> => {
-      const [readinessByState, liveByState, recent, controllers] = await Promise.all([
-        Promise.all(
-          READINESS_STATES.map((state) =>
-            ctx.db
-              .query("workerReadiness")
-              .withIndex("by_profile_state", (q) =>
-                q.eq("profile", profile.name).eq("state", state),
-              )
-              .take(OBSERVATION_DIMENSION_LIMIT),
-          ),
-        ),
-        Promise.all(
-          ACTIVE_ATTEMPT_STATES.map((state) =>
-            ctx.db
-              .query("attempts")
-              .withIndex("by_profile_state", (q) =>
-                q.eq("profile", profile.name).eq("state", state),
-              )
-              .take(LIVE_ATTEMPT_LIMIT),
-          ),
-        ),
+  // When observing multiple Profiles, read each active Attempt state once across the fleet
+  // instead of P * 4 per-Profile scans. If a global state range hits LIVE_ATTEMPT_LIMIT, fall
+  // back to per-Profile reads for that state so per-Profile truncation stays exact.
+  const useFleetLiveScan = options.profile === undefined && profileRows.length > 1;
+  const fleetLiveByState = new Map<ActiveAttemptState, Map<string, Doc<"attempts">[]>>();
+  const perProfileLiveStates: ActiveAttemptState[] = [];
+  if (useFleetLiveScan) {
+    const fleetRanges = await Promise.all(
+      ACTIVE_ATTEMPT_STATES.map((state) =>
         ctx.db
           .query("attempts")
-          .withIndex("by_profile", (q) => q.eq("profile", profile.name))
-          .order("desc")
-          .take(RECENT_ATTEMPT_SAMPLE),
-        ctx.db
-          .query("controllerHeartbeats")
-          .withIndex("by_profile_hostname", (q) => q.eq("profile", profile.name))
-          .take(CONTROLLER_ROW_LIMIT),
-      ]);
-      if (readinessByState.some((rows) => rows.length === OBSERVATION_DIMENSION_LIMIT)) {
-        dimensionsTruncated = true;
+          .withIndex("by_state", (q) => q.eq("state", state))
+          .take(LIVE_ATTEMPT_LIMIT),
+      ),
+    );
+    for (const [index, state] of ACTIVE_ATTEMPT_STATES.entries()) {
+      const rows = fleetRanges[index] ?? [];
+      if (rows.length === LIVE_ATTEMPT_LIMIT) {
+        perProfileLiveStates.push(state);
+        continue;
       }
+      const byProfile = new Map<string, Doc<"attempts">[]>();
+      for (const attempt of rows) {
+        const list = byProfile.get(attempt.profile) ?? [];
+        list.push(attempt);
+        byProfile.set(attempt.profile, list);
+      }
+      fleetLiveByState.set(state, byProfile);
+    }
+  } else {
+    perProfileLiveStates.push(...ACTIVE_ATTEMPT_STATES);
+  }
 
-      const readiness = readinessByState
-        .flat()
-        .filter(
+  const [perProfileData, nodes] = await Promise.all([
+    Promise.all(
+      profileRows.map(async (profile) => {
+        const [readinessRows, fallbackLive, recent, controllers] = await Promise.all([
+          ctx.db
+            .query("workerReadiness")
+            .withIndex("by_profile_state", (q) => q.eq("profile", profile.name))
+            .take(OBSERVATION_DIMENSION_LIMIT),
+          Promise.all(
+            perProfileLiveStates.map((state) =>
+              ctx.db
+                .query("attempts")
+                .withIndex("by_profile_state", (q) =>
+                  q.eq("profile", profile.name).eq("state", state),
+                )
+                .take(LIVE_ATTEMPT_LIMIT),
+            ),
+          ),
+          ctx.db
+            .query("attempts")
+            .withIndex("by_profile", (q) => q.eq("profile", profile.name))
+            .order("desc")
+            .take(RECENT_ATTEMPT_SAMPLE),
+          ctx.db
+            .query("controllerHeartbeats")
+            .withIndex("by_profile_hostname", (q) => q.eq("profile", profile.name))
+            .take(CONTROLLER_ROW_LIMIT),
+        ]);
+        if (readinessRows.length === OBSERVATION_DIMENSION_LIMIT) {
+          dimensionsTruncated = true;
+        }
+        const readiness = readinessRows.filter(
           (row) => row.executor === profile.executor && row.imageRelease === profile.imageRelease,
         );
-      const evidence = await Promise.all(
-        readiness.map((row) =>
-          ctx.db
-            .query("readinessEvidence")
-            .withIndex("by_machine_profile", (q) =>
-              q.eq("machineId", row.machineId).eq("profile", row.profile),
-            )
-            .unique(),
-        ),
+        const fallbackByState = new Map<ActiveAttemptState, Doc<"attempts">[]>();
+        for (const [index, state] of perProfileLiveStates.entries()) {
+          fallbackByState.set(state, fallbackLive[index] ?? []);
+        }
+        const liveByState = ACTIVE_ATTEMPT_STATES.map(
+          (state) =>
+            fleetLiveByState.get(state)?.get(profile.name) ?? fallbackByState.get(state) ?? [],
+        );
+        return { profile, readiness, liveByState, recent, controllers };
+      }),
+    ),
+    Promise.all(
+      nodeRows.map(async (node): Promise<ObservedNode[]> => {
+        const lastSeenAt = node.lastSeenAt;
+        if (lastSeenAt === undefined || !(await hasLiveCredential(ctx, node._id))) return [];
+        return [
+          {
+            name: node.name,
+            online: isNodeLive(lastSeenAt, now),
+            lastSeenAt,
+            ...(node.commandsBlocked === undefined
+              ? {}
+              : {
+                  commandsBlocked: node.commandsBlocked,
+                  commandsBlockedSince: node.commandsBlockedSince ?? lastSeenAt,
+                }),
+            ...(node.journalKeys === undefined ? {} : { journalKeys: node.journalKeys }),
+            ...(node.journalKeyLimit === undefined
+              ? {}
+              : { journalKeyLimit: node.journalKeyLimit }),
+          },
+        ];
+      }),
+    ).then((rows) => rows.flat().toSorted((left, right) => left.name.localeCompare(right.name))),
+  ]);
+
+  // Batch readinessEvidence per machine (one prefix scan per machine across all its Profiles)
+  // instead of P * W individual point queries.
+  const neededProfilesByMachine = new Map<Id<"machines">, Set<string>>();
+  for (const { readiness } of perProfileData) {
+    for (const row of readiness) {
+      let set = neededProfilesByMachine.get(row.machineId);
+      if (set === undefined) {
+        set = new Set<string>();
+        neededProfilesByMachine.set(row.machineId, set);
+      }
+      set.add(row.profile);
+    }
+  }
+  const evidenceByMachineProfile = new Map<string, Doc<"readinessEvidence">>();
+  await Promise.all(
+    [...neededProfilesByMachine.entries()].map(async ([machineId, profileNames]) => {
+      if (profileNames.size === 1) {
+        const [onlyProfile] = profileNames;
+        if (onlyProfile === undefined) return;
+        const row = await ctx.db
+          .query("readinessEvidence")
+          .withIndex("by_machine_profile", (q) =>
+            q.eq("machineId", machineId).eq("profile", onlyProfile),
+          )
+          .unique();
+        if (row !== null) {
+          evidenceByMachineProfile.set(`${row.machineId}:${row.profile}`, row);
+        }
+        return;
+      }
+      const rows = await ctx.db
+        .query("readinessEvidence")
+        .withIndex("by_machine_profile", (q) => q.eq("machineId", machineId))
+        .take(OBSERVATION_DIMENSION_LIMIT);
+      for (const row of rows) {
+        evidenceByMachineProfile.set(`${row.machineId}:${row.profile}`, row);
+      }
+      if (rows.length === OBSERVATION_DIMENSION_LIMIT) {
+        const missing = [...profileNames].filter(
+          (name) => !evidenceByMachineProfile.has(`${machineId}:${name}`),
+        );
+        const fetched = await Promise.all(
+          missing.map((name) =>
+            ctx.db
+              .query("readinessEvidence")
+              .withIndex("by_machine_profile", (q) =>
+                q.eq("machineId", machineId).eq("profile", name),
+              )
+              .unique(),
+          ),
+        );
+        for (const row of fetched) {
+          if (row !== null) {
+            evidenceByMachineProfile.set(`${row.machineId}:${row.profile}`, row);
+          }
+        }
+      }
+    }),
+  );
+
+  const profiles = perProfileData.map(
+    ({ profile, readiness, liveByState, recent, controllers }): ObservedProfile => {
+      const profileEgress = profileEgressOf(profile);
+      const evidence = readiness.map((row) =>
+        evidenceByMachineProfile.get(`${row.machineId}:${row.profile}`),
       );
       const workers = readiness.flatMap((row, index): ObservedWorker[] => {
         const machine = machineById.get(row.machineId);
         if (machine === undefined) return [];
-        const rowEvidence = evidence[index] ?? undefined;
+        const rowEvidence = evidence[index];
         const currentEvidence = rowEvidence?.checkedAt === row.checkedAt ? rowEvidence : undefined;
         // The same order the Profile list uses: a missing pin label outranks anything the Worker
         // itself reported, because it is why the row does not count.
         const detail =
           pinDetail(profile.workerLabels, machine.labels) ??
           currentEvidence?.lastError ??
-          readinessAdmissionError(row, rowEvidence, profileEgressOf(profile)) ??
+          readinessAdmissionError(row, rowEvidence, profileEgress) ??
           currentEvidence?.statusDetail;
         return [
           {
             machineId: row.machineId,
             machineName: machine.name,
-            state: effectiveReadinessState(row, rowEvidence, profileEgressOf(profile)),
+            state: effectiveReadinessState(row, rowEvidence, profileEgress),
             schedulable:
               profile.state === "active" &&
-              isSchedulableReadiness(
-                row,
-                rowEvidence,
-                machine,
-                profile,
-                profileEgressOf(profile),
-                now,
-              ),
+              isSchedulableReadiness(row, rowEvidence, machine, profile, profileEgress, now),
             ...(detail === undefined ? {} : { detail }),
           },
         ];
@@ -371,7 +486,7 @@ export async function loadFleetObservation(
         controller: controllerLiveness(controllers, now),
         ...(runnerVersion === undefined ? {} : { runnerVersion }),
       };
-    }),
+    },
   );
 
   const machines = machineRows
@@ -400,37 +515,6 @@ export async function loadFleetObservation(
     })
     .toSorted((left, right) => left.name.localeCompare(right.name));
 
-  const nodeRows = await ctx.db.query("nodes").take(OBSERVATION_DIMENSION_LIMIT);
-  if (nodeRows.length === OBSERVATION_DIMENSION_LIMIT) dimensionsTruncated = true;
-  const nodes = (
-    await Promise.all(
-      nodeRows.map(async (node): Promise<ObservedNode[]> => {
-        const lastSeenAt = node.lastSeenAt;
-        if (lastSeenAt === undefined || !(await hasLiveCredential(ctx, node._id))) return [];
-        return [
-          {
-            name: node.name,
-            online: isNodeLive(lastSeenAt, now),
-            lastSeenAt,
-            ...(node.commandsBlocked === undefined
-              ? {}
-              : {
-                  commandsBlocked: node.commandsBlocked,
-                  commandsBlockedSince: node.commandsBlockedSince ?? lastSeenAt,
-                }),
-            ...(node.journalKeys === undefined ? {} : { journalKeys: node.journalKeys }),
-            ...(node.journalKeyLimit === undefined
-              ? {}
-              : { journalKeyLimit: node.journalKeyLimit }),
-          },
-        ];
-      }),
-    )
-  )
-    .flat()
-    .toSorted((left, right) => left.name.localeCompare(right.name));
-
-  const runnerReleases = await loadRunnerReleases(ctx);
   return {
     now,
     recentWindowMs: options.recentWindowMs,

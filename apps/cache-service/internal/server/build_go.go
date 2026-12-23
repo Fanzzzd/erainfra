@@ -32,7 +32,7 @@ func (s *Server) serveGo(w http.ResponseWriter, r *http.Request, rest, arch stri
 		if !ok {
 			return
 		}
-		entry, err := s.findBuildEntry(w, r, claims, key, version)
+		entry, err := s.findBuildEntryForGet(w, r, claims, key, version)
 		// An entry without an output ID cannot be handed to cmd/go. Only an
 		// actions/cache save filed under this key and version could make one,
 		// and a miss is the safe answer to it.

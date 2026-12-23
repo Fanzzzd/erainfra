@@ -64,6 +64,56 @@ pub enum Request {
     Unlink {
         name: String,
     },
+    /// Replaces relays, fleet, exposures and links in one call, persisting state at most once.
+    /// Omitted sections are left untouched; an empty list clears that section. Revocations run
+    /// before grants.
+    Reconcile {
+        #[serde(default)]
+        relays: Option<ReconcileRelays>,
+        #[serde(default)]
+        fleet: Option<Vec<PeerSpec>>,
+        #[serde(default)]
+        exposures: Option<Vec<ReconcileExpose>>,
+        #[serde(default)]
+        links: Option<Vec<ReconcileLink>>,
+    },
+}
+
+/// Relay configuration inside a batch `reconcile` request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileRelays {
+    #[serde(default)]
+    pub relays: Vec<RelayEntry>,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default)]
+    pub n0_fallback: bool,
+}
+
+/// Exposure specification inside a batch `reconcile` request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileExpose {
+    pub name: String,
+    pub target: String,
+    /// Explicit service grants. Missing and empty lists both deny everyone.
+    #[serde(default)]
+    pub allowed_peers: Vec<String>,
+    #[serde(default)]
+    pub max_connections: Option<u32>,
+}
+
+/// Link specification inside a batch `reconcile` request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileLink {
+    pub name: String,
+    pub peer: String,
+    pub service: String,
+    pub listen: String,
+    #[serde(default)]
+    pub max_connections: Option<u32>,
 }
 
 /// A fleet member as the agent supplies it: its EndpointId and the addresses to dial it on.

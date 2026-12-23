@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/executor"
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/jobmetrics"
@@ -35,6 +36,7 @@ type warmPoolState struct {
 	idle     map[uint64]warmSlot
 	claimed  map[uint64]warmSlot
 	attempts map[uint64]string
+	inFlight int
 	lastErr  error
 	// exitsToReplace counts parked guests that exited and have no replacement
 	// yet. replacesExit holds the parked replacements for those guests until one
@@ -69,16 +71,19 @@ func (s *warmPoolState) booted() {
 	}
 }
 
+const maxConcurrentWarmBoots = 8
+
 // warmPoolManager owns resident VMs independently of the agent process. Its
 // target is total pool-owned capacity (parked + claimed), which prevents a
 // claim from transiently exceeding the host's configured capacity.
 type warmPoolManager struct {
-	mu          sync.Mutex
-	reconcileMu sync.Mutex
-	profiles    map[string]*warmPoolState
-	factory     warmSlotFactory
-	nextID      uint64
-	closed      bool
+	mu         sync.Mutex
+	inFlightWG sync.WaitGroup
+	bootSem    chan struct{}
+	profiles   map[string]*warmPoolState
+	factory    warmSlotFactory
+	nextID     uint64
+	closed     bool
 	// changed is closed and replaced whenever a Profile's pool gains a parked
 	// guest, records a failure or changes its target, which wakes the claims
 	// waiting for a replacement.
@@ -90,9 +95,30 @@ type warmPoolManager struct {
 func newWarmPoolManager(factory warmSlotFactory) *warmPoolManager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &warmPoolManager{
+		bootSem:  make(chan struct{}, maxConcurrentWarmBoots),
 		profiles: make(map[string]*warmPoolState), factory: factory, ctx: ctx, cancel: cancel,
 		changed: make(chan struct{}),
 	}
+}
+
+func closeSlotsParallel(ctx context.Context, slots []warmSlot) error {
+	if len(slots) == 0 {
+		return nil
+	}
+	if len(slots) == 1 {
+		return slots[0].Close(ctx)
+	}
+	errs := make([]error, len(slots))
+	var wg sync.WaitGroup
+	for i, slot := range slots {
+		wg.Add(1)
+		go func(idx int, target warmSlot) {
+			defer wg.Done()
+			errs[idx] = target.Close(ctx)
+		}(i, slot)
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // changedLocked wakes every waiting claim so it rereads the pool. The caller
@@ -167,17 +193,15 @@ func (p *warmPoolManager) Configure(
 	state.lastErr = nil
 	p.changedLocked()
 	p.mu.Unlock()
-	for _, slot := range obsolete {
-		if err := slot.Close(context.WithoutCancel(ctx)); err != nil {
-			err = fmt.Errorf("replace stale parked microVM: %w", err)
-			p.mu.Lock()
-			if current := p.profiles[profile.Name]; current != nil {
-				current.lastErr = err
-			}
-			p.changedLocked()
-			p.mu.Unlock()
-			return p.Status(profile.Name), err
+	if err := closeSlotsParallel(context.WithoutCancel(ctx), obsolete); err != nil {
+		err = fmt.Errorf("replace stale parked microVM: %w", err)
+		p.mu.Lock()
+		if current := p.profiles[profile.Name]; current != nil {
+			current.lastErr = err
 		}
+		p.changedLocked()
+		p.mu.Unlock()
+		return p.Status(profile.Name), err
 	}
 
 	if err := p.reconcile(ctx, profile.Name); err != nil {
@@ -206,9 +230,6 @@ func sameEgress(left, right netpolicy.ProfileEgress) bool {
 }
 
 func (p *warmPoolManager) reconcile(ctx context.Context, profileName string) error {
-	p.reconcileMu.Lock()
-	defer p.reconcileMu.Unlock()
-
 	for {
 		p.mu.Lock()
 		state := p.profiles[profileName]
@@ -224,65 +245,180 @@ func (p *warmPoolManager) reconcile(ctx context.Context, profileName string) err
 			return nil
 		}
 		if owned > target {
-			var id uint64
-			var slot warmSlot
-			for id, slot = range state.idle {
-				break
-			}
+			excess := min(owned-target, len(state.idle))
 			// Every guest is claimed: a target lowered below the claimed count.
 			// That is a planned drain. Each release reconciles again and shrinks
 			// the pool toward the target, and meanwhile a claim is a miss.
-			if slot == nil {
+			if excess == 0 {
 				p.mu.Unlock()
 				return nil
 			}
-			delete(state.idle, id)
-			delete(state.replacesExit, id)
+			toClose := make([]warmSlot, 0, excess)
+			for id, slot := range state.idle {
+				delete(state.idle, id)
+				delete(state.replacesExit, id)
+				toClose = append(toClose, slot)
+				if len(toClose) == excess {
+					break
+				}
+			}
+			p.changedLocked()
 			p.mu.Unlock()
-			if err := slot.Close(ctx); err != nil {
+			if err := closeSlotsParallel(ctx, toClose); err != nil {
 				return fmt.Errorf("drain parked microVM: %w", err)
 			}
 			continue
 		}
 
+		// Reserve every slot still missing up to target, counting inFlight so
+		// concurrent reconciles never over-provision past target.
+		needed := target - (owned + state.inFlight)
+		if needed <= 0 {
+			// Another reconcile already owns the in-flight boot(s); wait until
+			// they land, fail, or ctx/shutdown cancels. errParkedExitRepeated
+			// stays recorded on Status while the pool finishes refilling.
+			if state.lastErr != nil && !errors.Is(state.lastErr, errParkedExitRepeated) {
+				err := state.lastErr
+				p.mu.Unlock()
+				return err
+			}
+			changed := p.changed
+			p.mu.Unlock()
+			select {
+			case <-changed:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-p.ctx.Done():
+				return errWarmPoolShutdown
+			}
+		}
+
+		originState := state
 		profile := state.profile
-		p.nextID++
-		id := p.nextID
+		ids := make([]uint64, needed)
+		for i := range needed {
+			p.nextID++
+			ids[i] = p.nextID
+		}
+		originState.inFlight += needed
+		p.inFlightWG.Add(needed)
 		p.mu.Unlock()
 
-		factoryContext, cancelFactory := context.WithCancel(ctx)
-		stopShutdownCancel := context.AfterFunc(p.ctx, cancelFactory)
-		slot, err := p.factory(factoryContext, profile, id)
-		stopShutdownCancel()
-		cancelFactory()
-		if err != nil {
-			p.mu.Lock()
-			if current := p.profiles[profileName]; current != nil {
-				current.lastErr = fmt.Errorf("create parked microVM: %w", err)
-			}
-			p.changedLocked()
-			p.mu.Unlock()
-			return fmt.Errorf("create parked microVM: %w", err)
-		}
+		var (
+			batchWG     sync.WaitGroup
+			batchFailed atomic.Bool
+			errMu       sync.Mutex
+			firstErr    error
+		)
+		for _, id := range ids {
+			batchWG.Add(1)
+			go func(slotID uint64) {
+				defer batchWG.Done()
+				defer p.inFlightWG.Done()
 
-		p.mu.Lock()
-		state = p.profiles[profileName]
-		if state == nil || p.closed || !sameWarmProfile(state.profile, profile) ||
-			len(state.idle)+len(state.claimed) >= state.profile.WarmPool {
+				err := p.bootWarmSlot(ctx, profileName, originState, profile, slotID, &batchFailed)
+				if err != nil {
+					batchFailed.Store(true)
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+				}
+			}(id)
+		}
+		batchWG.Wait()
+		if firstErr != nil {
+			p.mu.Lock()
+			if current := p.profiles[profileName]; current == originState &&
+				!p.closed && sameWarmProfile(current.profile, profile) &&
+				!errors.Is(current.lastErr, errParkedExitRepeated) {
+				current.lastErr = firstErr
+				p.changedLocked()
+			}
 			p.mu.Unlock()
-			_ = slot.Close(context.WithoutCancel(ctx))
-			continue
+			return firstErr
 		}
-		state.idle[id] = slot
-		if state.exitsToReplace > 0 {
-			state.exitsToReplace--
-			state.replacesExit[id] = struct{}{}
+	}
+}
+
+func (p *warmPoolManager) bootWarmSlot(
+	ctx context.Context,
+	profileName string,
+	originState *warmPoolState,
+	profile executor.Profile,
+	id uint64,
+	batchFailed *atomic.Bool,
+) error {
+	releaseInFlight := func() {
+		p.mu.Lock()
+		if originState.inFlight > 0 {
+			originState.inFlight--
 		}
-		state.booted()
 		p.changedLocked()
 		p.mu.Unlock()
-		go p.watchIdle(profileName, id, slot)
 	}
+
+	select {
+	case p.bootSem <- struct{}{}:
+		defer func() { <-p.bootSem }()
+	case <-ctx.Done():
+		batchFailed.Store(true)
+		releaseInFlight()
+		return fmt.Errorf("create parked microVM: %w", ctx.Err())
+	case <-p.ctx.Done():
+		batchFailed.Store(true)
+		releaseInFlight()
+		return errWarmPoolShutdown
+	}
+
+	factoryContext, cancelFactory := context.WithCancel(ctx)
+	stopShutdownCancel := context.AfterFunc(p.ctx, cancelFactory)
+	slot, err := p.factory(factoryContext, profile, id)
+	stopShutdownCancel()
+	cancelFactory()
+	if err != nil {
+		batchFailed.Store(true)
+		wrapped := fmt.Errorf("create parked microVM: %w", err)
+		p.mu.Lock()
+		if originState.inFlight > 0 {
+			originState.inFlight--
+		}
+		if current := p.profiles[profileName]; current == originState &&
+			!p.closed && sameWarmProfile(current.profile, profile) &&
+			!errors.Is(current.lastErr, errParkedExitRepeated) {
+			current.lastErr = wrapped
+		}
+		p.changedLocked()
+		p.mu.Unlock()
+		return wrapped
+	}
+
+	p.mu.Lock()
+	if originState.inFlight > 0 {
+		originState.inFlight--
+	}
+	state := p.profiles[profileName]
+	if state != originState || p.closed || !sameWarmProfile(state.profile, profile) ||
+		len(state.idle)+len(state.claimed) >= state.profile.WarmPool {
+		p.changedLocked()
+		p.mu.Unlock()
+		_ = slot.Close(context.WithoutCancel(ctx))
+		return nil
+	}
+	state.idle[id] = slot
+	if state.exitsToReplace > 0 {
+		state.exitsToReplace--
+		state.replacesExit[id] = struct{}{}
+	}
+	if !batchFailed.Load() {
+		state.booted()
+	}
+	p.changedLocked()
+	p.mu.Unlock()
+	go p.watchIdle(profileName, id, slot)
+	return nil
 }
 
 func (p *warmPoolManager) watchIdle(profileName string, id uint64, slot warmSlot) {
@@ -457,15 +593,21 @@ func (p *warmPoolManager) RecoverOrphans(ctx context.Context, liveAttemptIDs []s
 		}
 	}
 	p.mu.Unlock()
-	var cleanupErrors []error
-	for _, orphan := range orphans {
-		if err := orphan.slot.Close(ctx); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
-			continue
-		}
-		p.release(orphan.profile, orphan.id, orphan.slot)
+	errs := make([]error, len(orphans))
+	var wg sync.WaitGroup
+	for i, item := range orphans {
+		wg.Add(1)
+		go func(idx int, target orphan) {
+			defer wg.Done()
+			if err := target.slot.Close(ctx); err != nil {
+				errs[idx] = err
+				return
+			}
+			p.release(target.profile, target.id, target.slot)
+		}(i, item)
 	}
-	return errors.Join(cleanupErrors...)
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func (p *warmPoolManager) Status(profileName string) executor.WarmPoolStatus {
@@ -555,13 +697,7 @@ func (p *warmPoolManager) Remove(ctx context.Context, profileName string) error 
 	}
 	p.changedLocked()
 	p.mu.Unlock()
-	var cleanupErrors []error
-	for _, slot := range slots {
-		if err := slot.Close(ctx); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
-		}
-	}
-	return errors.Join(cleanupErrors...)
+	return closeSlotsParallel(ctx, slots)
 }
 
 func (p *warmPoolManager) Shutdown(ctx context.Context) error {
@@ -582,19 +718,13 @@ func (p *warmPoolManager) Shutdown(ctx context.Context) error {
 		}
 	}
 	p.profiles = make(map[string]*warmPoolState)
+	p.changedLocked()
 	p.mu.Unlock()
 	// A factory may have been between reserving an ID and publishing its slot.
 	// Cancellation makes it unwind; waiting here prevents a late VM from
 	// appearing after shutdown has already returned.
-	p.reconcileMu.Lock()
-	p.reconcileMu.Unlock() //nolint:staticcheck // SA2001: an empty critical section is the point; it waits out an in-flight reconcile
-	var cleanupErrors []error
-	for _, slot := range slots {
-		if err := slot.Close(ctx); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
-		}
-	}
-	return errors.Join(cleanupErrors...)
+	p.inFlightWG.Wait()
+	return closeSlotsParallel(ctx, slots)
 }
 
 type warmPoolLease struct {

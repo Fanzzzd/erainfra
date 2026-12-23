@@ -2,7 +2,11 @@ import { v } from "convex/values";
 
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx, type QueryCtx } from "./_generated/server";
-import { ASSIGNED_ATTEMPT_STATES, ASSIGNED_EXPERIMENT_STATES } from "./attemptStates";
+import {
+  type ActiveAttemptState,
+  ASSIGNED_ATTEMPT_STATES,
+  ASSIGNED_EXPERIMENT_STATES,
+} from "./attemptStates";
 import { benchmarkScore, type FitPolicy } from "./benchmark";
 import { profileEgressOf, type ProfileEgress } from "./egress";
 import { carriesHostLabels } from "./hostLabels";
@@ -84,15 +88,37 @@ export type SchedulerSnapshot = {
   machineById: Map<Id<"machines">, Doc<"machines">>;
   readyByProfile: Map<string, Doc<"workerReadiness">[]>;
   evidenceByMachineProfile: Map<string, Doc<"readinessEvidence">>;
+  liveAttemptsByProfile: Map<string, Record<ActiveAttemptState, number>>;
   reservedByMachine: Map<string, Reservation>;
   idleWarmByMachineProfile: Map<string, number>;
   usedSlotsByMachine: Map<Id<"machines">, number>;
 };
 
+export type SchedulerSnapshotOptions = {
+  /**
+   * Extra Profiles whose readiness and evidence must be loaded even if they have no unassigned
+   * work (e.g. a hypothetical `/runs-on` probe target). When omitted alongside `pending`, only
+   * Profiles with unassigned work (plus warm-pool reservations) are loaded.
+   */
+  extraTargetProfiles?: ReadonlySet<string>;
+  /**
+   * Restrict readiness and evidence loading to these Profiles (and skip warm-pool lookups for
+   * others). Only safe for callers that check `schedulableWorkers` without calling `placeInOrder`.
+   */
+  onlyProfiles?: ReadonlySet<string>;
+  /** Already-fetched `"ready"` `workerReadiness` rows keyed by Profile name. */
+  preloadedReady?: ReadonlyMap<string, Doc<"workerReadiness">[]>;
+  /** Already-fetched `readinessEvidence` rows keyed by `${machineId}:${profile}`. */
+  preloadedEvidence?: ReadonlyMap<string, Doc<"readinessEvidence">>;
+};
+
+const NON_READY_STATES = READINESS_STATES.filter((state) => state !== "ready");
+
 export async function loadSchedulerSnapshot(
   ctx: QueryCtx,
   now: number,
   pending?: { attempts: Doc<"attempts">[]; experiments: Doc<"experiments">[] },
+  options?: SchedulerSnapshotOptions,
 ): Promise<SchedulerSnapshot> {
   const [pendingAttempts, queuedExperiments] =
     pending === undefined
@@ -133,38 +159,112 @@ export async function loadSchedulerSnapshot(
       .withIndex("by_state", (query) => query.eq("state", "active"))
       .collect(),
   ]);
-  const allReadiness = (
-    await Promise.all(
-      profiles.flatMap((profile) =>
-        READINESS_STATES.map((state) =>
-          ctx.db
-            .query("workerReadiness")
-            .withIndex("by_profile_state", (query) =>
-              query.eq("profile", profile.name).eq("state", state),
-            )
-            .collect(),
-        ),
-      ),
-    )
-  ).flat();
-  const evidenceRows = (
-    await Promise.all(
-      allReadiness
-        .filter((readiness) => readiness.state === "ready")
-        .map((readiness) =>
-          ctx.db
-            .query("readinessEvidence")
-            .withIndex("by_machine_profile", (query) =>
-              query.eq("machineId", readiness.machineId).eq("profile", readiness.profile),
-            )
-            .unique(),
-        ),
-    )
-  ).filter((evidence): evidence is NonNullable<typeof evidence> => evidence !== null);
-  const attempts = [...pendingAttempts, ...attemptRanges.flat()];
-  const experiments = [...queuedExperiments, ...experimentRanges.flat()];
   const activeProfileByName = new Map(profiles.map((profile) => [profile.name, profile]));
   const machineById = new Map(machines.map((machine) => [machine._id, machine]));
+
+  const targetProfiles = new Set<string>();
+  if (options?.onlyProfiles !== undefined) {
+    for (const name of options.onlyProfiles) targetProfiles.add(name);
+  } else if (pending !== undefined || options?.extraTargetProfiles !== undefined) {
+    for (const attempt of pendingAttempts) {
+      if (attempt.machineId === undefined) targetProfiles.add(attempt.profile);
+    }
+    for (const experiment of queuedExperiments) {
+      if (experiment.machineId === undefined) targetProfiles.add(experiment.profile);
+    }
+    if (options?.extraTargetProfiles !== undefined) {
+      for (const name of options.extraTargetProfiles) targetProfiles.add(name);
+    }
+  } else {
+    for (const profile of profiles) targetProfiles.add(profile.name);
+  }
+
+  const preloadedReady = options?.preloadedReady;
+  const preloadedEvidence = options?.preloadedEvidence;
+  const allReadiness: Doc<"workerReadiness">[] = [];
+  if (machineById.size > 0) {
+    const readinessQueries: Promise<Doc<"workerReadiness">[]>[] = [];
+    for (const profile of profiles) {
+      const isTarget = targetProfiles.has(profile.name);
+      const hasWarmPool = (profile.warmPool ?? 0) > 0 && options?.onlyProfiles === undefined;
+      if (!isTarget && !hasWarmPool) continue;
+      const preloaded = preloadedReady?.get(profile.name);
+      if (preloaded !== undefined) {
+        allReadiness.push(...preloaded);
+        if (hasWarmPool) {
+          for (const state of NON_READY_STATES) {
+            readinessQueries.push(
+              ctx.db
+                .query("workerReadiness")
+                .withIndex("by_profile_state", (query) =>
+                  query.eq("profile", profile.name).eq("state", state),
+                )
+                .collect(),
+            );
+          }
+        }
+      } else {
+        const statesToLoad = hasWarmPool ? READINESS_STATES : (["ready"] as const);
+        for (const state of statesToLoad) {
+          readinessQueries.push(
+            ctx.db
+              .query("workerReadiness")
+              .withIndex("by_profile_state", (query) =>
+                query.eq("profile", profile.name).eq("state", state),
+              )
+              .collect(),
+          );
+        }
+      }
+    }
+    if (readinessQueries.length > 0) {
+      for (const rows of await Promise.all(readinessQueries)) {
+        allReadiness.push(...rows);
+      }
+    }
+  }
+
+  const evidenceByMachineProfile = new Map<string, Doc<"readinessEvidence">>();
+  if (preloadedEvidence !== undefined) {
+    for (const [key, value] of preloadedEvidence) evidenceByMachineProfile.set(key, value);
+  }
+  // Only Firecracker readiness rows on online, label-matching, contract-matching, non-stale
+  // Workers of target Profiles need readinessEvidence for admission.
+  const evidenceCandidates = allReadiness.filter((readiness) => {
+    if (readiness.state !== "ready" || readiness.executor !== "firecracker") return false;
+    if (!targetProfiles.has(readiness.profile)) return false;
+    const key = `${readiness.machineId}:${readiness.profile}`;
+    if (evidenceByMachineProfile.has(key)) return false;
+    const profile = activeProfileByName.get(readiness.profile);
+    const machine = machineById.get(readiness.machineId);
+    return (
+      profile !== undefined &&
+      machine !== undefined &&
+      carriesHostLabels(profile.workerLabels, machine.labels) &&
+      readiness.executor === profile.executor &&
+      readiness.imageRelease === profile.imageRelease &&
+      now - readiness.checkedAt < READINESS_STALE_AFTER_MS
+    );
+  });
+  if (evidenceCandidates.length > 0) {
+    const evidenceRows = await Promise.all(
+      evidenceCandidates.map((readiness) =>
+        ctx.db
+          .query("readinessEvidence")
+          .withIndex("by_machine_profile", (query) =>
+            query.eq("machineId", readiness.machineId).eq("profile", readiness.profile),
+          )
+          .unique(),
+      ),
+    );
+    for (const evidence of evidenceRows) {
+      if (evidence !== null) {
+        evidenceByMachineProfile.set(`${evidence.machineId}:${evidence.profile}`, evidence);
+      }
+    }
+  }
+  const attempts = [...pendingAttempts, ...attemptRanges.flat()];
+  const experiments = [...queuedExperiments, ...experimentRanges.flat()];
   const readyByProfile = new Map<string, Doc<"workerReadiness">[]>();
   for (const readiness of allReadiness) {
     if (readiness.state !== "ready") continue;
@@ -172,9 +272,23 @@ export async function loadSchedulerSnapshot(
     rows.push(readiness);
     readyByProfile.set(readiness.profile, rows);
   }
-  const evidenceByMachineProfile = new Map(
-    evidenceRows.map((evidence) => [`${evidence.machineId}:${evidence.profile}`, evidence]),
-  );
+  const liveAttemptsByProfile = new Map<string, Record<ActiveAttemptState, number>>();
+  for (const attempt of attempts) {
+    if (
+      attempt.state !== "pending" &&
+      attempt.state !== "preparing" &&
+      attempt.state !== "ready" &&
+      attempt.state !== "running"
+    ) {
+      continue;
+    }
+    let counts = liveAttemptsByProfile.get(attempt.profile);
+    if (counts === undefined) {
+      counts = { pending: 0, preparing: 0, ready: 0, running: 0 };
+      liveAttemptsByProfile.set(attempt.profile, counts);
+    }
+    counts[attempt.state] += 1;
+  }
   const activeByMachineProfile = new Map<string, number>();
   const idleWarmByMachineProfile = new Map<string, number>();
   // `count` is what disk admission needs: copy-on-write growth is per running
@@ -236,6 +350,7 @@ export async function loadSchedulerSnapshot(
     machineById,
     readyByProfile,
     evidenceByMachineProfile,
+    liveAttemptsByProfile,
     reservedByMachine,
     idleWarmByMachineProfile,
     usedSlotsByMachine: new Map(machines.map((machine) => [machine._id, machine.usedSlots])),

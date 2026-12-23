@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.19
 
-FROM docker.io/library/golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS guest
+FROM docker.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS guest
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -19,7 +19,7 @@ ARG RUNNER_VERSION=2.338.2
 ARG NODE_VERSION=22.23.4
 ARG NODE_24_VERSION=24.22.2
 ARG PNPM_VERSION=11.21.0
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 ARG GH_VERSION=2.103.3
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -298,8 +298,8 @@ RUN case "$TARGETARCH" in \
 # file, so the Go that compiles runner-center-guest and the Go a workflow gets
 # are one version rather than two that drift apart unwatched.
 RUN case "$TARGETARCH" in \
-      amd64) go_arch=x64; go_dist=amd64; go_sha=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 ;; \
-      arm64) go_arch=arm64; go_dist=arm64; go_sha=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92 ;; \
+      amd64) go_arch=x64; go_dist=amd64; go_sha=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;; \
+      arm64) go_arch=arm64; go_dist=arm64; go_sha=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && go_dir="/opt/hostedtoolcache/go/${GO_VERSION}/${go_arch}" \

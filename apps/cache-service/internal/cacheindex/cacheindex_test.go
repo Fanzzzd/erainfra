@@ -3,6 +3,7 @@ package cacheindex
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -334,4 +335,97 @@ func TestARefTooLongForOneSegmentIsHashed(t *testing.T) {
 	if refSegment(long+"b") == segment {
 		t.Fatal("two long refs share a segment")
 	}
+}
+
+func TestLookupPrefixUncheckedAndRemoveMatching(t *testing.T) {
+	index, store, advance := newTestIndex(t)
+	ctx := context.Background()
+	pr := cachetoken.Claims{
+		Repository:    "Fanzzzd/erainfra",
+		RepositoryID:  testRepositoryID,
+		Ref:           "refs/pull/7/merge",
+		BaseRef:       "refs/heads/release",
+		DefaultBranch: "refs/heads/main",
+	}
+	store.Overwrite("blobs/seed-main", []byte("seed-main"))
+	store.Overwrite("blobs/seed-rel", []byte("seed-rel"))
+	store.Overwrite("blobs/go-obj", []byte("go-obj"))
+
+	advance(time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC))
+	if err := index.Commit(ctx, Entry{
+		Key: "erainfra-git-seed/1", Version: "seed-v1", Repository: pr.Repository,
+		RepositoryID: testRepositoryID, Ref: "refs/heads/main", Blob: "blobs/seed-main", Size: 9,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Commit(ctx, Entry{
+		Key: "go/abc", Version: "go-v1", Repository: pr.Repository,
+		RepositoryID: testRepositoryID, Ref: "refs/heads/main", Blob: "blobs/go-obj", Size: 6,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	advance(time.Date(2026, 8, 18, 12, 1, 0, 0, time.UTC))
+	if err := index.Commit(ctx, Entry{
+		Key: "erainfra-git-seed/2", Version: "seed-v1", Repository: pr.Repository,
+		RepositoryID: testRepositoryID, Ref: "refs/heads/release", Blob: "blobs/seed-rel", Size: 8,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Base ref (release) outranks default branch (main) in ReadScopes order.
+	entry, err := index.LookupPrefixUnchecked(ctx, pr, "erainfra-git-seed/", "seed-v1")
+	if err != nil || entry == nil || entry.Blob != "blobs/seed-rel" {
+		t.Fatalf("LookupPrefixUnchecked = %+v, %v; want blobs/seed-rel", entry, err)
+	}
+
+	// RemoveMatching scoped to main + erainfra-git-seed/ leaves both the release
+	// seed and the main go/ build-cache entry intact.
+	removed, err := index.RemoveMatching(ctx, pr.Repository, Match{
+		Prefix: "erainfra-git-seed/",
+		Ref:    "refs/heads/main",
+	}, nil)
+	if err != nil || len(removed) != 1 || removed[0].Blob != "blobs/seed-main" {
+		t.Fatalf("RemoveMatching = %+v, %v; want [blobs/seed-main]", removed, err)
+	}
+	if entry, err := index.LookupExactUnchecked(ctx, pr, "go/abc", "go-v1"); err != nil || entry == nil {
+		t.Fatalf("go/abc was unexpectedly removed: entry=%+v err=%v", entry, err)
+	}
+}
+
+func TestMetadataMemoIsBounded(t *testing.T) {
+	var memo metadataMemo
+	for n := range maxMetadataMemoEntries + 100 {
+		memo.put(fmt.Sprintf("entries/o/r/ref/ver/k.%016x", n), Entry{Key: "k"})
+	}
+	c := memo.ensure()
+	if got := c.Len(); got > maxMetadataMemoEntries {
+		t.Fatalf("metadataMemo grew to %d, want <= %d", got, maxMetadataMemoEntries)
+	}
+	assertSieveInvariants(t, c)
+}
+
+func TestMetadataMemoOrderBoundedUnderForgetChurn(t *testing.T) {
+	var memo metadataMemo
+	const keepLive = 1000
+	for n := range keepLive {
+		memo.put(fmt.Sprintf("entries/o/r/ref/ver/live.%016x", n), Entry{Key: "live"})
+	}
+	// Churn distinct keys with put+forget while live count stays well below
+	// maxMetadataMemoEntries.
+	for n := range maxMetadataMemoEntries * 3 {
+		key := fmt.Sprintf("entries/o/r/ref/ver/churn.%016x", n)
+		memo.put(key, Entry{Key: "churn"})
+		memo.forget(key)
+	}
+	// Also churn the exact same key repeatedly to ensure no tombstones remain.
+	for range maxMetadataMemoEntries * 3 {
+		memo.put("entries/o/r/ref/ver/same.0000000000000001", Entry{Key: "same"})
+		memo.forget("entries/o/r/ref/ver/same.0000000000000001")
+	}
+
+	c := memo.ensure()
+	if got := c.Len(); got != keepLive {
+		t.Fatalf("live entries = %d, want %d", got, keepLive)
+	}
+	assertSieveInvariants(t, c)
 }

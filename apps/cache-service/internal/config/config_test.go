@@ -41,6 +41,9 @@ func TestLoadDefaults(t *testing.T) {
 	if config.TransferTimeout != 30*time.Minute {
 		t.Errorf("transfer budget = %s", config.TransferTimeout)
 	}
+	if config.ExactCacheTTL != 5*time.Second {
+		t.Errorf("exact cache ttl = %s, want 5s", config.ExactCacheTTL)
+	}
 	if !config.Store.PathStyle {
 		t.Error("path-style addressing should be the default: it is what a store on an operator's own LAN speaks")
 	}
@@ -125,6 +128,8 @@ func TestLoadRefusesNonsense(t *testing.T) {
 		"negative duration":                        {"ERAINFRA_CACHE_LOOKUP_TIMEOUT": "-5s"},
 		"negative facts wait":                      {"ERAINFRA_CACHE_FACTS_WAIT": "-1s"},
 		"unparseable facts wait":                   {"ERAINFRA_CACHE_FACTS_WAIT": "a while"},
+		"negative exact cache ttl":                 {"ERAINFRA_CACHE_EXACT_CACHE_TTL": "-1s"},
+		"unparseable exact cache ttl":              {"ERAINFRA_CACHE_EXACT_CACHE_TTL": "forever"},
 		"unparseable size":                         {"ERAINFRA_CACHE_MAX_ENTRY_BYTES": "lots"},
 		"zero size":                                {"ERAINFRA_CACHE_MAX_ENTRY_BYTES": "0"},
 		"unknown log level":                        {"ERAINFRA_CACHE_LOG_LEVEL": "chatty"},
@@ -195,5 +200,21 @@ func TestFactsWaitCanBeTurnedOff(t *testing.T) {
 	t.Setenv("ERAINFRA_CACHE_FACTS_WAIT", "40s")
 	if config, err = Load(); err != nil || config.FactsWait != 40*time.Second {
 		t.Fatalf("facts wait = %s, %v", config.FactsWait, err)
+	}
+}
+
+func TestExactCacheTTLCanBeConfiguredAndDisabled(t *testing.T) {
+	setMinimum(t)
+	t.Setenv("ERAINFRA_CACHE_EXACT_CACHE_TTL", "0s")
+	config, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.ExactCacheTTL != 0 {
+		t.Fatalf("exact cache ttl = %s, want 0", config.ExactCacheTTL)
+	}
+	t.Setenv("ERAINFRA_CACHE_EXACT_CACHE_TTL", "2s")
+	if config, err = Load(); err != nil || config.ExactCacheTTL != 2*time.Second {
+		t.Fatalf("exact cache ttl = %s, %v", config.ExactCacheTTL, err)
 	}
 }

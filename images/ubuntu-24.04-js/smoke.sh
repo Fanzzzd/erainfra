@@ -98,11 +98,11 @@ done
 out_matches -Fx '11.21.0' pnpm --version
 # A tool answering is not the pinned tool shipping. go and gh are pinned in the
 # Dockerfile, so assert the pin rather than that something by that name exists.
-out_matches -E '^go version go1\.27\.4 ' go version
+out_matches -E '^go version go1\.27\.5 ' go version
 out_matches -E '^gh version 2\.103\.3( |$)' gh --version
 # actions/setup-go only skips its download if the marker beside the version
 # directory is there, which is the whole reason Go lives in the tool cache.
-ls /opt/hostedtoolcache/go/1.27.4/*.complete >/dev/null
+ls /opt/hostedtoolcache/go/1.27.5/*.complete >/dev/null
 # The C library answers ASCII unless a locale says otherwise, and each of these
 # is a different way a job can arrive: the image's own environment, the systemd
 # system manager, a PAM login shell, and the unit that runs every job.
@@ -118,6 +118,13 @@ grep -q 'LANG=C.UTF-8' /usr/local/bin/runner-center-guest
 # conformance job's to measure, the file that sets them is this image's to ship.
 grep -Fxq 'fs.inotify.max_user_watches=655360' /etc/sysctl.d/90-runner-center-hosted-parity.conf
 grep -Fxq 'fs.inotify.max_user_instances=1280' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.ipv4.tcp_slow_start_after_idle=0' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.ipv4.tcp_fastopen=3' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.core.somaxconn=4096' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.core.rmem_max=16777216' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.core.wmem_max=16777216' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.ipv4.tcp_rmem=4096 131072 16777216' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.ipv4.tcp_wmem=4096 65536 16777216' /etc/sysctl.d/90-runner-center-hosted-parity.conf
 grep -Fxq 'LimitNOFILE=65536' /etc/systemd/system/runner-center-guest.service
 grep -Fxq 'LimitSTACK=16777216:infinity' /etc/systemd/system/runner-center-guest.service
 # ubuntu-latest leaves LC_ALL unset; setting it here would be a new difference,

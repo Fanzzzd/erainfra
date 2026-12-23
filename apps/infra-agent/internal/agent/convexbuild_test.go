@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -248,6 +249,146 @@ func TestConvexBuildFetchesThePushedCommitWithoutStoringTheToken(t *testing.T) {
 	} {
 		if err := b.checkout(context.Background(), r, t.TempDir(), bad); err == nil {
 			t.Fatalf("accepted %+v", bad)
+		}
+	}
+}
+
+func tarballOrdered(t testing.TB, entries []tar.Header, bodies []string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(gz)
+	for i, hdr := range entries {
+		h := hdr
+		if h.Typeflag == 0 || h.Typeflag == tar.TypeReg {
+			h.Typeflag = tar.TypeReg
+			h.Mode = 0o644
+			h.Size = int64(len(bodies[i]))
+		} else if h.Mode == 0 {
+			h.Mode = 0o777
+		}
+		if err := tw.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			if _, err := tw.Write([]byte(bodies[i])); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestReadConvexSpecStreamPrecedenceAndConfinement(t *testing.T) {
+	b := ConvexBuilder{AllowLoopbackHTTP: true}
+	r := ShellRunner{OutputLimit: 16 * 1024}
+
+	// erainfra.yaml wins over portless.yaml even when portless.yaml appears earlier in the archive.
+	archive := tarballOrdered(t,
+		[]tar.Header{{Name: "portless.yaml"}, {Name: "./erainfra.yaml"}},
+		[]string{"services: {legacy: {}}\n", "services: {new: {}}\n"},
+	)
+	srv, _ := uploadServer(t, archive)
+	spec, err := b.ReadConvexSpec(context.Background(), r, ConvexSource{Kind: "upload", URL: srv.URL})
+	if err != nil || spec != "services: {new: {}}\n" {
+		t.Fatalf("precedence spec = %q, %v", spec, err)
+	}
+
+	// Escaping symlinks (absolute or ..) are rejected; valid lower-precedence file is used.
+	escapeArchive := tarballOrdered(t,
+		[]tar.Header{
+			{Name: "erainfra.yaml", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+			{Name: "erainfra.yml", Typeflag: tar.TypeSymlink, Linkname: "../secret.yaml"},
+			{Name: "portless.yaml"},
+		},
+		[]string{"", "", "services: {safe: {}}\n"},
+	)
+	srvEscape, _ := uploadServer(t, escapeArchive)
+	spec, err = b.ReadConvexSpec(context.Background(), r, ConvexSource{Kind: "upload", URL: srvEscape.URL})
+	if err != nil || spec != "services: {safe: {}}\n" {
+		t.Fatalf("escape rejection spec = %q, %v", spec, err)
+	}
+
+	// Valid in-repo symlink falls back to confined extraction and resolves inside the tree.
+	symlinkArchive := tarballOrdered(t,
+		[]tar.Header{
+			{Name: "config/spec.yaml"},
+			{Name: "erainfra.yaml", Typeflag: tar.TypeSymlink, Linkname: "config/spec.yaml"},
+		},
+		[]string{"services: {linked: {}}\n", ""},
+	)
+	srvLink, _ := uploadServer(t, symlinkArchive)
+	spec, err = b.ReadConvexSpec(context.Background(), r, ConvexSource{Kind: "upload", URL: srvLink.URL})
+	if err != nil || spec != "services: {linked: {}}\n" {
+		t.Fatalf("in-repo symlink spec = %q, %v", spec, err)
+	}
+}
+
+func BenchmarkReadConvexSpecUpload(b *testing.B) {
+	// 500 files (~16 MiB uncompressed) matching the Phase 1 baseline archive.
+	payload := strings.Repeat("0123456789abcdef", 2048) // 32 KiB per file
+	entries := make([]tar.Header, 0, 501)
+	bodies := make([]string, 0, 501)
+	entries = append(entries, tar.Header{Name: "erainfra.yaml"})
+	bodies = append(bodies, "services:\n  web:\n    port: 3000\n")
+	for i := range 500 {
+		entries = append(entries, tar.Header{Name: fmt.Sprintf("src/pkg-%02d/file-%03d.ts", i%20, i)})
+		bodies = append(bodies, payload)
+	}
+	archive := tarballOrdered(b, entries, bodies)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(archive)
+	}))
+	defer srv.Close()
+
+	builder := ConvexBuilder{AllowLoopbackHTTP: true}
+	runner := ShellRunner{OutputLimit: 16 * 1024}
+	src := ConvexSource{Kind: "upload", URL: srv.URL}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		spec, err := builder.ReadConvexSpec(context.Background(), runner, src)
+		if err != nil || !strings.Contains(spec, "port: 3000") {
+			b.Fatalf("spec = %q, %v", spec, err)
+		}
+	}
+}
+
+func BenchmarkReadConvexSpecUploadFullScan(b *testing.B) {
+	// 500 files (~16 MiB uncompressed) with erainfra.yaml at the end so the full archive is gunzipped.
+	payload := strings.Repeat("export const value = '0123456789abcdef';\n", 800) // ~32.8 KiB per file
+	entries := make([]tar.Header, 0, 501)
+	bodies := make([]string, 0, 501)
+	for i := range 500 {
+		entries = append(entries, tar.Header{Name: fmt.Sprintf("src/pkg-%02d/file-%03d.ts", i%20, i)})
+		bodies = append(bodies, payload)
+	}
+	entries = append(entries, tar.Header{Name: "erainfra.yaml"})
+	bodies = append(bodies, "services:\n  web:\n    port: 3000\n")
+	archive := tarballOrdered(b, entries, bodies)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(archive)
+	}))
+	defer srv.Close()
+
+	builder := ConvexBuilder{AllowLoopbackHTTP: true}
+	runner := ShellRunner{OutputLimit: 16 * 1024}
+	src := ConvexSource{Kind: "upload", URL: srv.URL}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		spec, err := builder.ReadConvexSpec(context.Background(), runner, src)
+		if err != nil || !strings.Contains(spec, "port: 3000") {
+			b.Fatalf("spec = %q, %v", spec, err)
 		}
 	}
 }

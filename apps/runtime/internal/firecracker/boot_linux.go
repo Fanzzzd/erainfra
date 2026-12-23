@@ -12,11 +12,11 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/executor"
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/netpolicy"
-	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	fc "github.com/firecracker-microvm/firecracker-go-sdk"
@@ -51,15 +51,10 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 		}
 	}()
 
-	client, err := containerd.New(r.config.ContainerdAddress)
+	client, err := r.containerdClient()
 	if err != nil {
 		return nil, fmt.Errorf("connect to containerd: %w", err)
 	}
-	defer func() {
-		if returnedError != nil {
-			_ = client.Close()
-		}
-	}()
 	containerdContext := namespaces.WithNamespace(context.Background(), r.config.ContainerdNamespace)
 	leaseContext, releaseLease, err := client.WithLease(containerdContext, leases.WithID(definition.leaseID))
 	if err != nil {
@@ -121,6 +116,31 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 		}
 	}()
 
+	hugePageRes, err := r.hugePages.Reserve(definition.profile.MemoryMiB)
+	if err != nil {
+		return nil, err
+	}
+
+	cpuRes := r.cpus.Reserve(int(definition.profile.VCPUs))
+	vmmExited := true
+	var waitVMMExit func() error
+	defer func() {
+		if returnedError == nil {
+			return
+		}
+		var releaseHuge, releaseCPU func()
+		if hugePageRes != nil {
+			releaseHuge = hugePageRes.Release
+		}
+		if cpuRes != nil {
+			releaseCPU = cpuRes.Release
+		}
+		if !vmmExited && (releaseHuge != nil || releaseCPU != nil) {
+			slog.Warn("deferring host hugepage/CPU release after failed boot until Firecracker VMM exits", "vm", definition.id)
+		}
+		releaseOnVMMExit(vmmExited, waitVMMExit, releaseHuge, releaseCPU)
+	}()
+
 	vmmContext, cancelVMM := context.WithCancel(context.Background())
 	command := fc.VMCommandBuilder{}.
 		WithBin(r.config.BinaryPath).
@@ -134,22 +154,30 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 	logger.SetOutput(io.Discard)
 	logger.SetLevel(logrus.PanicLevel)
 
+	machineCfg := models.MachineConfiguration{
+		VcpuCount:  fc.Int64(definition.profile.VCPUs),
+		MemSizeMib: fc.Int64(definition.profile.MemoryMiB),
+	}
+	if shouldEnableGuestSMT(goruntime.GOARCH, definition.profile.VCPUs, readHostSMTActive(defaultSysfsRoot)) {
+		machineCfg.Smt = fc.Bool(true)
+	}
+
 	ensureSDKRequestTimeout()
 	machine, err := fc.NewMachine(vmmContext, fc.Config{
 		VMID:            definition.id,
 		SocketPath:      filepath.Join(workDir, "firecracker.sock"),
 		KernelImagePath: r.config.KernelImagePath,
 		KernelArgs:      r.config.KernelArgs,
-		MachineCfg: models.MachineConfiguration{
-			VcpuCount:  fc.Int64(definition.profile.VCPUs),
-			MemSizeMib: fc.Int64(definition.profile.MemoryMiB),
-		},
+		MachineCfg:      machineCfg,
 		Drives: []models.Drive{{
 			DriveID:      fc.String("rootfs"),
 			PathOnHost:   fc.String(mounts[0].Source),
 			IsRootDevice: fc.Bool(true),
 			IsReadOnly:   fc.Bool(false),
-			IoEngine:     fc.String(r.rootfsIoEngine),
+			// Explicit Unsafe cache matches Firecracker's default and ADR 0002's
+			// disposable per-Attempt snapshot semantics.
+			CacheType: fc.String(models.DriveCacheTypeUnsafe),
+			IoEngine:  fc.String(r.rootfsIoEngine),
 		}},
 		NetworkInterfaces: []fc.NetworkInterface{{
 			AllowMMDS: true,
@@ -169,6 +197,58 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 		cancelVMM()
 		return nil, fmt.Errorf("create Firecracker VM: %w", err)
 	}
+	waitVMMExit = func() error { return machine.Wait(context.Background()) }
+	// Pin the Firecracker VMM process before InstanceStart so Linux first-touch
+	// allocation places guest RAM and hugepages on the chosen local NUMA node,
+	// and spawned fc_vcpu threads inherit the affinity mask.
+	cpuPinned := false
+	if cpuRes != nil {
+		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(fc.Handler{
+			Name: "erainfra.PinVMMCPUs",
+			Fn: func(_ context.Context, machine *fc.Machine) error {
+				pid, pidErr := machine.PID()
+				if pidErr != nil {
+					slog.Warn("could not read Firecracker PID for CPU pinning", "vm", definition.id, "error", pidErr)
+					cpuRes.Release()
+					return nil
+				}
+				if pinErr := pinProcessCPUs(pid, cpuRes.CPUs()); pinErr != nil {
+					slog.Warn("could not pin Firecracker VMM to CPUs; continuing unpinned",
+						"vm", definition.id, "pid", pid, "node", cpuRes.NodeID(), "cpus", cpuRes.CPUs(), "error", pinErr)
+					cpuRes.Release()
+					return nil
+				}
+				cpuPinned = true
+				return nil
+			},
+		})
+	}
+	if hugePageRes != nil {
+		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(fc.Handler{
+			Name: "erainfra.ConfigureHugePages",
+			Fn: func(handlerContext context.Context, machine *fc.Machine) error {
+				if pid, pidErr := machine.PID(); pidErr == nil {
+					hugePageRes.SetPID(pid)
+				}
+				return configureMachineHugePages(
+					handlerContext,
+					machine.Cfg.SocketPath,
+					r.hugePages.Mode(),
+					hugePageRes,
+					definition.id,
+				)
+			},
+		})
+	}
+	machine.Handlers.FcInit = machine.Handlers.FcInit.Append(fc.Handler{
+		Name: "erainfra.AttachEntropy",
+		Fn: func(handlerContext context.Context, machine *fc.Machine) error {
+			if entropyErr := putEntropyDevice(handlerContext, machine.Cfg.SocketPath); entropyErr != nil {
+				slog.Warn("could not attach VirtIO entropy device", "vm", definition.id, "error", entropyErr)
+			}
+			return nil
+		},
+	})
 	// The guest's address exists once CNI has run, which is the first FcInit
 	// handler, and the guest runs nothing until InstanceStart, which follows
 	// every FcInit handler. Registering here therefore puts the guest into its
@@ -210,24 +290,39 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 	if definition.metadata != nil {
 		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(fc.NewSetMetadataHandler(definition.metadata))
 	}
-	if err := startMachine(ctx, machine, vmmContext, cancelVMM); err != nil {
+	vmmExited, err = startMachine(ctx, machine, vmmContext, cancelVMM)
+	if err != nil {
 		return nil, err
 	}
+	if cpuPinned && cpuRes != nil {
+		if pid, pidErr := machine.PID(); pidErr == nil {
+			pinVCPUThreads(defaultProcRoot, pid, cpuRes.CPUs(), pinProcessCPUs)
+		}
+	}
 
+	var releaseHugePages func()
+	if hugePageRes != nil {
+		releaseHugePages = hugePageRes.Release
+	}
+	var releaseCPUs func()
+	if cpuRes != nil {
+		releaseCPUs = cpuRes.Release
+	}
 	lease := &machineLease{
-		machine:      machine,
-		client:       client,
-		namespace:    r.config.ContainerdNamespace,
-		releaseLease: releaseLease,
-		forgetRoot:   func() { r.roots.remove(snapshotKey) },
-		cancelVMM:    cancelVMM,
-		console:      console,
-		consolePath:  consolePath,
-		workDir:      workDir,
-		resultToken:  definition.resultToken,
-		egress:       r.egress,
-		guestAddress: guestAddress,
-		egressOwner:  definition.id,
+		machine:          machine,
+		namespace:        r.config.ContainerdNamespace,
+		releaseLease:     releaseLease,
+		forgetRoot:       func() { r.roots.remove(snapshotKey) },
+		releaseHugePages: releaseHugePages,
+		releaseCPUs:      releaseCPUs,
+		cancelVMM:        cancelVMM,
+		console:          console,
+		consolePath:      consolePath,
+		workDir:          workDir,
+		resultToken:      definition.resultToken,
+		egress:           r.egress,
+		guestAddress:     guestAddress,
+		egressOwner:      definition.id,
 	}
 	if definition.attemptID != "" {
 		lease.onCleanup = func() { r.forgetLease(definition.attemptID, lease) }
@@ -295,21 +390,31 @@ func startMachine(
 	machine *fc.Machine,
 	vmmContext context.Context,
 	cancelVMM context.CancelFunc,
-) error {
+) (bool, error) {
 	started := make(chan error, 1)
 	go func() { started <- machine.Start(vmmContext) }()
 	select {
 	case err := <-started:
 		if err != nil {
 			cancelVMM()
-			return fmt.Errorf("start Firecracker VM: %w", err)
+			return waitForVMMExit(machine), fmt.Errorf("start Firecracker VM: %w", err)
 		}
-		return nil
+		return false, nil
 	case <-ctx.Done():
 		cancelVMM()
 		// Wait for Start to return so no goroutine outlives the call.
 		<-started //nolint:errcheck // Start's error is the cancel just issued; the deadline is the cause
-
-		return fmt.Errorf("start Firecracker VM: %w", ctx.Err())
+		return waitForVMMExit(machine), fmt.Errorf("start Firecracker VM: %w", ctx.Err())
 	}
+}
+
+// waitForVMMExit waits for a started Firecracker process to exit after a failed
+// boot and reports whether the process is confirmed gone.
+func waitForVMMExit(machine *fc.Machine) bool {
+	if _, err := machine.PID(); err != nil {
+		return true
+	}
+	exitContext, cancel := context.WithTimeout(context.Background(), vmmExitTimeout)
+	defer cancel()
+	return !errors.Is(machine.Wait(exitContext), context.DeadlineExceeded)
 }

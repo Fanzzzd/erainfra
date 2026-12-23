@@ -3,10 +3,12 @@ package controller
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/actions/scaleset"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/cachefacts"
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/githubapi"
@@ -67,6 +69,7 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 		poll = defaultHintPoll
 	}
 	tried := map[string]time.Time{}
+	var flight singleflight.Group
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	for {
@@ -75,16 +78,28 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 			s.logger.Debug("could not list job hints", "error", err)
 		}
 		now := time.Now()
+		var groups map[runRunnersKey][]cachefacts.Hint
 		for _, hint := range hints {
 			if last, seen := tried[hint.Runner]; seen && now.Sub(last) < hintRetry {
 				continue
 			}
 			tried[hint.Runner] = now
+			owner, name, found := strings.Cut(hint.Repository, "/")
+			if !found || owner == "" || name == "" || hint.RunID <= 0 {
+				continue
+			}
+			if groups == nil {
+				groups = make(map[runRunnersKey][]cachefacts.Hint)
+			}
+			key := runRunnersKey{repo: strings.ToLower(hint.Repository), runID: hint.RunID}
+			groups[key] = append(groups[key], hint)
+		}
+		for key, grouped := range groups {
 			s.publishing.Add(1)
-			go func() {
+			go func(key runRunnersKey, grouped []cachefacts.Hint) {
 				defer s.publishing.Done()
-				s.resolveHint(ctx, lister, hint)
-			}()
+				s.resolveHintGroup(ctx, lister, &flight, key, grouped)
+			}(key, grouped)
 		}
 		for runner, last := range tried {
 			if now.Sub(last) > 15*time.Minute {
@@ -99,27 +114,79 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 	}
 }
 
-func (s *Scaler) resolveHint(ctx context.Context, lister RunRunners, hint cachefacts.Hint) {
-	owner, name, found := strings.Cut(hint.Repository, "/")
-	if !found || owner == "" || name == "" || hint.RunID <= 0 {
+type runRunnersKey struct {
+	repo  string
+	runID int64
+}
+
+func (k runRunnersKey) flightKey() string {
+	return k.repo + "\x00" + strconv.FormatInt(k.runID, 10)
+}
+
+func (s *Scaler) resolveHintGroup(
+	ctx context.Context,
+	lister RunRunners,
+	flight *singleflight.Group,
+	key runRunnersKey,
+	hints []cachefacts.Hint,
+) {
+	if len(hints) == 0 {
 		return
 	}
-	lookup, cancel := context.WithTimeout(ctx, s.cacheScopeBudget)
-	runners, err := lister.RunRunners(lookup, hint.Repository, hint.RunID)
-	cancel()
+	// Coalesce concurrent RunRunners lookups for the same (repository, runID)
+	// across overlapping poll ticks without caching completed results, so a
+	// runner GitHub assigns later is still picked up on retry.
+	ch := flight.DoChan(key.flightKey(), func() (any, error) {
+		lookup, cancel := context.WithTimeout(ctx, s.cacheScopeBudget)
+		defer cancel()
+		return lister.RunRunners(lookup, hints[0].Repository, key.runID)
+	})
+	var (
+		runners []string
+		err     error
+	)
+	select {
+	case res := <-ch:
+		err = res.Err
+		if err == nil {
+			runners, _ = res.Val.([]string)
+		}
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	if err != nil {
-		s.logger.Debug("could not check a job hint with GitHub; JobStarted will publish the facts",
-			"runner", hint.Runner, "repository", hint.Repository, "runID", hint.RunID, "error", err)
+		for _, hint := range hints {
+			s.logger.Debug("could not check a job hint with GitHub; JobStarted will publish the facts",
+				"runner", hint.Runner, "repository", hint.Repository, "runID", hint.RunID, "error", err)
+		}
 		return
 	}
-	if !slices.Contains(runners, hint.Runner) {
-		s.logger.Info("GitHub does not list this runner in the hinted run yet",
-			"runner", hint.Runner, "repository", hint.Repository, "runID", hint.RunID)
+	var confirmed []cachefacts.Hint
+	for _, hint := range hints {
+		if !slices.Contains(runners, hint.Runner) {
+			s.logger.Info("GitHub does not list this runner in the hinted run yet",
+				"runner", hint.Runner, "repository", hint.Repository, "runID", hint.RunID)
+			continue
+		}
+		confirmed = append(confirmed, hint)
+	}
+	if len(confirmed) == 1 {
+		owner, name, _ := strings.Cut(confirmed[0].Repository, "/")
+		s.publishEarlyFacts(ctx, scaleset.JobMessageBase{
+			OwnerName: owner, RepositoryName: name, WorkflowRunID: confirmed[0].RunID,
+		}, confirmed[0].Runner)
 		return
 	}
-	s.publishEarlyFacts(ctx, scaleset.JobMessageBase{
-		OwnerName: owner, RepositoryName: name, WorkflowRunID: hint.RunID,
-	}, hint.Runner)
+	for _, hint := range confirmed {
+		owner, name, _ := strings.Cut(hint.Repository, "/")
+		s.publishing.Add(1)
+		go func(hint cachefacts.Hint, owner, name string) {
+			defer s.publishing.Done()
+			s.publishEarlyFacts(ctx, scaleset.JobMessageBase{
+				OwnerName: owner, RepositoryName: name, WorkflowRunID: hint.RunID,
+			}, hint.Runner)
+		}(hint, owner, name)
+	}
 }
 
 // publishEarlyFacts publishes one runner's facts from its run. Facts it cannot

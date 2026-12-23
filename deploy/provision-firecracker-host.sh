@@ -18,6 +18,11 @@
 #     --data-device /dev/nvme1n1 --meta-device /dev/nvme2n1 \
 #     --worker-user "$USER"
 #
+# Later releases replace the runtime alone and keep the host's configuration:
+#
+#   sudo ./provision-firecracker-host.sh --update \
+#     --runtime-binary ./runner-center-runtime --worker-user "$USER"
+#
 # Rollback:
 #
 #   sudo ./provision-firecracker-host.sh --uninstall
@@ -54,7 +59,13 @@ RC_GROUP='runner-center'
 THIN_POOL='runner-center-thinpool'
 CONTAINERD_UNIT='runner-center-containerd.service'
 THINPOOL_UNIT='runner-center-thinpool.service'
+HOST_TUNE_UNIT='runner-center-host-tune.service'
 RUNTIME_UNIT='runner-center-runtime.service'
+SYSCTL_CONF='/etc/sysctl.d/99-runner-center.conf'
+SYSCTL_TUNING_CONF='/etc/sysctl.d/99-runner-center-tuning.conf'
+MODULES_CONF='/etc/modules-load.d/runner-center.conf'
+UDEV_STORAGE_RULES='/etc/udev/rules.d/60-runner-center-storage.rules'
+HOST_TUNE_SCRIPT="$RC_LIB_DIR/host-tune.sh"
 CONTAINERD_STATE='/run/runner-center-containerd'
 CONTAINERD_ROOT="$RC_STATE_DIR/containerd"
 CONTAINERD_SOCKET="$CONTAINERD_STATE/containerd.sock"
@@ -93,28 +104,79 @@ MIN_POOL_FREE_MIB=''
 # GB with RAMInBytes, so 96GB is 96 GiB. This only sizes NEW base snapshots;
 # reprovisioning never resizes an existing thin device or its filesystem.
 BASE_IMAGE_SIZE='96GB'
+HUGEPAGES_GIB=''
+CPU_GOVERNOR=''
+TRANSPARENT_HUGEPAGES=''
 RUNTIME_UNIT_FILE=''
 FORCE_NETWORK_RELOAD=0
 UNINSTALL=0
+UPDATE=0
+UPDATE_ARMED=0
+AGENT_STOPPED=0
+STAGED_RUNTIME=''
+AGENT_UNIT='runner-center-agent.service'
+RC_PREVIOUS_DIR="$RC_LIB_DIR/previous"
+# Present while an update is between its backup and its last readiness check. An
+# update that finds it was cut short, so the backup, not the install, is good.
+UPDATE_MARKER="$RC_PREVIOUS_DIR/update-in-progress"
+# Names the account whose Agent an update stopped and has not started again, so the
+# next update still owes it a start.
+STOPPED_AGENT_MARKER="$RC_PREVIOUS_DIR/stopped-agent"
+HOST_LOCK='/run/runner-center-provision.lock'
+UPDATE_LOG='/run/runner-center-update.log'
+OUTPUT_DETACHED=0
 TMP_DIR=''
 
+# printf for messages. A reader that went away must not change what this script does.
+# The subshell takes unwritten text with it; bash 3.2 would leak it into the next $(...).
+tell() {
+  (printf "$@") || true
+}
+
 fail() {
-  printf 'error: %s\n' "$1" >&2
+  tell 'error: %s\n' "$1" >&2
   exit 1
 }
 
 step() {
-  printf '\n==> %s\n' "$1"
+  tell '\n==> %s\n' "$1"
 }
 
 note() {
-  printf '    %s\n' "$1"
+  tell '    %s\n' "$1"
 }
 
+# Every way out of an update passes here, a signal and set -e included: an armed
+# update is undone, and an Action Runner Agent this script stopped starts again.
+# A Worker left without its Agent or runtime is a failure whatever came before.
 cleanup() {
+  local status=$?
+  # Neither a signal, a closed output pipe nor a failed message may cut this short.
+  trap '' HUP INT TERM PIPE
+  set +e
+  if [ "$UPDATE_ARMED" -eq 1 ]; then
+    UPDATE_ARMED=0
+    [ "$status" -ne 0 ] || status=1
+    if ! restore_previous_runtime; then
+      AGENT_STOPPED=0
+    fi
+  fi
+  if [ "$AGENT_STOPPED" -eq 1 ]; then
+    AGENT_STOPPED=0
+    if start_worker_agent; then
+      rm -f "$STOPPED_AGENT_MARKER"
+    else
+      tell 'error: %s of %s did not start; this Worker takes no jobs until it does\n' "$AGENT_UNIT" "$WORKER_USER" >&2
+      status=1
+    fi
+  fi
+  [ -z "$STAGED_RUNTIME" ] || rm -f "$STAGED_RUNTIME"
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
+  # The relay needs a moment to show the last lines.
+  [ "$OUTPUT_DETACHED" -eq 0 ] || sleep 1
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -131,10 +193,21 @@ Usage:
                                 [--nameservers IP[,IP...]]
                                 [--min-pool-free-mib N]
                                 [--base-image-size SIZE]
+                                [--hugepages-gib GIB]
+                                [--cpu-governor performance|schedutil|powersave]
+                                [--transparent-hugepages always|madvise]
                                 [--runtime-unit PATH]
                                 [--force-network-reload]
+  provision-firecracker-host.sh --update --runtime-binary PATH
+                                [--worker-user NAME] [--runtime-unit PATH]
   provision-firecracker-host.sh --uninstall
 
+  --update             Replace the runtime, its unit and its network policy on a
+                       provisioned host, and keep every other setting. It stops
+                       the Action Runner Agent of --worker-user first, which
+                       waits for running jobs, and starts it again at the end.
+                       Without --worker-user the runtime must already be
+                       stopped. A runtime that fails readiness is rolled back.
   --runtime-binary     runner-center-runtime for this host's architecture,
                        already verified against its published .sha256 sidecar.
   --data-device        Dedicated block device for thin-pool data.
@@ -152,6 +225,16 @@ Usage:
   --worker-user        Unprivileged account running the EraInfra Worker.
                        It is added to the runner-center group so it can reach
                        the runtime socket. Log out and back in afterwards.
+  --hugepages-gib      Reserve GIB GiB of static 2 MiB HugePages (at most 80%
+                       of host MemTotal) and write RC_HUGEPAGES=auto to
+                       runtime.env.
+  --transparent-hugepages
+                       Set the host's transparent huge page mode. 'always' lets
+                       guest memory use 2 MiB pages; it applies to every other
+                       process on the host too. Unset leaves the host's mode.
+  --cpu-governor       Optional CPU frequency governor to apply via
+                       runner-center-host-tune.service when cpufreq exists
+                       (performance, schedutil, or powersave).
   --force-network-reload
                        Provision even though Firecracker VMs are running.
                        Reloading the job network policy empties every running
@@ -175,9 +258,16 @@ while [ "$#" -gt 0 ]; do
     --nameservers) [ "$#" -ge 2 ] || fail "$1 requires a value"; NAMESERVERS=$2; shift 2 ;;
     --min-pool-free-mib) [ "$#" -ge 2 ] || fail "$1 requires a value"; MIN_POOL_FREE_MIB=$2; shift 2 ;;
     --base-image-size) [ "$#" -ge 2 ] || fail "$1 requires a value"; BASE_IMAGE_SIZE=$2; shift 2 ;;
+    --hugepages-gib) [ "$#" -ge 2 ] || fail "$1 requires a value"; HUGEPAGES_GIB=$2; shift 2 ;;
+    --cpu-governor) [ "$#" -ge 2 ] || fail "$1 requires a value"; CPU_GOVERNOR=$2; shift 2 ;;
+    --transparent-hugepages)
+      [ "$#" -ge 2 ] || fail "$1 requires a value"
+      case "$2" in always|madvise) ;; *) fail "$1 must be always or madvise (got: $2)" ;; esac
+      TRANSPARENT_HUGEPAGES=$2; shift 2 ;;
     --runtime-unit) [ "$#" -ge 2 ] || fail "$1 requires a value"; RUNTIME_UNIT_FILE=$2; shift 2 ;;
     --force-network-reload) FORCE_NETWORK_RELOAD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
+    --update) UPDATE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; fail "unknown option: $1" ;;
   esac
@@ -193,6 +283,350 @@ esac
 
 sha256_of() {
   sha256sum "$1" | cut -d ' ' -f 1
+}
+
+has_sysfs_token() {
+  local file=$1 token=$2 padded
+  [ -r "$file" ] || return 1
+  padded=" $(tr '\t\r\n' '   ' < "$file" | tr -d '[]') "
+  case "$padded" in
+    *" $token "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_hugepages_gib() {
+  local gib=$1 meminfo_path=${2:-/proc/meminfo} sys_root=${3:-/sys}
+  local mem_total_kib max_kib requested_kib hp2m_path
+  [ -n "$gib" ] || return 0
+  case "$gib" in
+    ''|0*|*[!0-9]*) fail '--hugepages-gib takes a positive whole number of GiB' ;;
+  esac
+  [ -r "$meminfo_path" ] || fail "cannot read $meminfo_path to validate --hugepages-gib"
+  mem_total_kib=$(awk '/^MemTotal:/ { print $2; exit }' "$meminfo_path")
+  case "$mem_total_kib" in
+    ''|*[!0-9]*) fail "could not parse MemTotal from $meminfo_path" ;;
+  esac
+  [ "$mem_total_kib" -gt 0 ] || fail "invalid MemTotal in $meminfo_path"
+  requested_kib=$((gib * 1024 * 1024))
+  max_kib=$((mem_total_kib * 80 / 100))
+  if [ "$requested_kib" -gt "$max_kib" ]; then
+    fail "$(
+      printf '%s GiB exceeds 80%% of host MemTotal (%d GiB total, %d GiB max for --hugepages-gib)' \
+        "$gib" "$((mem_total_kib / 1024 / 1024))" "$((max_kib / 1024 / 1024))"
+    )"
+  fi
+  hp2m_path="$sys_root/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages"
+  if [ ! -e "$hp2m_path" ]; then
+    fail "$hp2m_path is unavailable on this kernel; cannot configure --hugepages-gib"
+  fi
+}
+
+validate_cpu_governor() {
+  local mode=$1
+  [ -n "$mode" ] || return 0
+  case "$mode" in
+    performance|schedutil|powersave) ;;
+    *) fail "--cpu-governor must be performance, schedutil, or powersave (got: $mode)" ;;
+  esac
+}
+
+write_host_modules() {
+  local conf_path=$1 has_bbr=${2:-0} has_fq=${3:-0}
+  {
+    printf 'dm_thin_pool\n'
+    printf 'tun\n'
+    printf 'veth\n'
+    printf 'nf_tables\n'
+    if [ "$has_bbr" -eq 1 ]; then
+      printf 'tcp_bbr\n'
+    fi
+    if [ "$has_fq" -eq 1 ]; then
+      printf 'sch_fq\n'
+    fi
+  } > "$conf_path"
+}
+
+emit_sysctl_if_present() {
+  local key=$1 value=$2 proc_sys=${3:-/proc/sys}
+  local rel_path
+  rel_path=$(printf '%s' "$key" | tr '.' '/')
+  if [ -e "$proc_sys/$rel_path" ]; then
+    printf '%s = %s\n' "$key" "$value"
+  fi
+}
+
+# A limit is a floor: a host that already allows more keeps its own value, written
+# out so a rerun and a reboot keep it too. Each number of a triple such as
+# tcp_rmem is its own floor.
+raise_sysctl_if_present() {
+  local key=$1 value=$2 proc_sys=${3:-/proc/sys}
+  local path i
+  local -a wanted current
+  path="$proc_sys/$(printf '%s' "$key" | tr '.' '/')"
+  [ -r "$path" ] || return 0
+  read -r -a wanted <<< "$value"
+  read -r -a current <<< "$(tr -s '[:space:]' ' ' < "$path")"
+  for i in "${!wanted[@]}"; do
+    case "${current[$i]:-}" in
+      ''|*[!0-9]*) ;;
+      *) [ "${current[$i]}" -le "${wanted[$i]}" ] || wanted[i]=${current[$i]} ;;
+    esac
+  done
+  printf '%s = %s\n' "$key" "${wanted[*]}"
+}
+
+write_host_forwarding_sysctls() {
+  local conf_path=$1
+  cat > "$conf_path" <<'SYSCTL'
+# Guests reach the internet through the host, so forwarding is required. Every
+# private and host-bound destination is denied by the runner-center nftables
+# table, not by leaving forwarding off.
+#
+# IPv6 is deliberately left as the host has it. The runtime turns it off on the
+# host side of each guest link as the guest boots (net.ipv6.conf.<veth>), and
+# the table drops IPv6 arriving on those links. Setting it here for "all" or
+# "default" would take IPv6 from the host and from every Docker container.
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.forwarding = 1
+SYSCTL
+}
+
+write_host_tuning_sysctls() {
+  local conf_path=$1 has_bbr=${2:-0} has_fq=${3:-0} proc_sys=${4:-/proc/sys}
+  {
+    printf '# Optional EraInfra host performance sysctls. Generated by\n'
+    printf '# provision-firecracker-host.sh and removed by --uninstall.\n'
+    raise_sysctl_if_present 'net.core.rmem_max' '33554432' "$proc_sys"
+    raise_sysctl_if_present 'net.core.wmem_max' '33554432' "$proc_sys"
+    raise_sysctl_if_present 'net.ipv4.tcp_rmem' '4096 131072 33554432' "$proc_sys"
+    raise_sysctl_if_present 'net.ipv4.tcp_wmem' '4096 65536 33554432' "$proc_sys"
+    raise_sysctl_if_present 'net.core.netdev_max_backlog' '16384' "$proc_sys"
+    raise_sysctl_if_present 'net.ipv4.tcp_max_syn_backlog' '8192' "$proc_sys"
+    raise_sysctl_if_present 'net.core.somaxconn' '8192' "$proc_sys"
+    emit_sysctl_if_present 'net.ipv4.tcp_fastopen' '3' "$proc_sys"
+    emit_sysctl_if_present 'net.ipv4.tcp_slow_start_after_idle' '0' "$proc_sys"
+    emit_sysctl_if_present 'net.ipv4.tcp_tw_reuse' '1' "$proc_sys"
+    emit_sysctl_if_present 'kernel.sched_autogroup_enabled' '0' "$proc_sys"
+    raise_sysctl_if_present 'vm.max_map_count' '262144' "$proc_sys"
+    raise_sysctl_if_present 'fs.inotify.max_user_watches' '655360' "$proc_sys"
+    raise_sysctl_if_present 'fs.inotify.max_user_instances' '1280' "$proc_sys"
+    emit_sysctl_if_present 'vm.vfs_cache_pressure' '50' "$proc_sys"
+    if [ "$has_bbr" -eq 1 ] && [ "$has_fq" -eq 1 ]; then
+      emit_sysctl_if_present 'net.core.default_qdisc' 'fq' "$proc_sys"
+    fi
+    if [ "$has_bbr" -eq 1 ]; then
+      emit_sysctl_if_present 'net.ipv4.tcp_congestion_control' 'bbr' "$proc_sys"
+    fi
+    raise_sysctl_if_present 'net.netfilter.nf_conntrack_max' '262144' "$proc_sys"
+  } > "$conf_path"
+}
+
+apply_optional_sysctls() {
+  local conf_path=$1 sysctl_bin=${2:-sysctl}
+  local tmp_path line key value
+  tmp_path="${conf_path}.tmp.$$"
+  : > "$tmp_path"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|'#'*)
+        printf '%s\n' "$line" >> "$tmp_path"
+        continue
+        ;;
+    esac
+    key=$(printf '%s' "${line%%=*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    value=$(printf '%s' "${line#*=}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    if [ -z "$key" ]; then
+      continue
+    fi
+    if "$sysctl_bin" -w "$key=$value" >/dev/null 2>&1; then
+      printf '%s = %s\n' "$key" "$value" >> "$tmp_path"
+    else
+      note "warning: kernel rejected optional sysctl $key = $value; omitting from $conf_path"
+    fi
+  done < "$conf_path"
+  mv "$tmp_path" "$conf_path"
+  chmod 0644 "$conf_path"
+}
+
+resolve_block_disks() {
+  local name=$1 sys_block=${2:-/sys/class/block} depth=${3:-0}
+  local entry canonical parent_dir slave slave_name has_slaves=0
+  [ "$depth" -lt 8 ] || return 0
+  entry="$sys_block/$name"
+  [ -e "$entry" ] || return 0
+  if [ -e "$entry/partition" ]; then
+    canonical=$(readlink -f "$entry" 2>/dev/null || printf '%s' "$entry")
+    parent_dir=$(dirname "$canonical")
+    if [ -d "$parent_dir/queue" ]; then
+      printf '%s\n' "$(basename "$parent_dir")"
+    fi
+    return 0
+  fi
+  if [ -d "$entry/slaves" ]; then
+    for slave in "$entry"/slaves/*; do
+      [ -e "$slave" ] || continue
+      has_slaves=1
+      slave_name=$(basename "$slave")
+      resolve_block_disks "$slave_name" "$sys_block" "$((depth + 1))"
+    done
+    if [ "$has_slaves" -eq 1 ]; then
+      return 0
+    fi
+  fi
+  if [ -d "$entry/queue" ]; then
+    printf '%s\n' "$name"
+  fi
+}
+
+# Raises a queue attribute to our value now, and prints a udev rule that does so on
+# every later event. Both leave a higher value alone. Prints nothing when the device
+# refuses the value. The pattern matches each number below ours: udev has no "less than".
+queue_floor_rule() { # disk, queue directory, attribute, our value, pattern
+  local file="$2/$3" current
+  [ -w "$file" ] || return 0
+  current=$(tr -d '[:space:]' < "$file" 2>/dev/null) || return 0
+  case "$current" in ''|*[!0-9]*) return 0 ;; esac
+  if [ "$current" -lt "$4" ]; then
+    printf '%s\n' "$4" 2>/dev/null > "$file" || return 0
+  fi
+  printf 'ACTION=="add|change", KERNEL=="%s", ATTR{queue/%s}=="%s", ATTR{queue/%s}="%s"\n' \
+    "$1" "$3" "$5" "$3" "$4"
+}
+
+# Switches a queue's scheduler, which resets its depth. Succeeds only when the depth is
+# no lower than before; otherwise the previous scheduler and depth come back.
+switch_scheduler() { # queue directory, scheduler
+  local dir=$1 previous depth after
+  previous=$(sed -n 's/.*\[\(.*\)\].*/\1/p' "$dir/scheduler")
+  [ "$previous" != "$2" ] || return 0
+  depth=$(cat "$dir/nr_requests" 2>/dev/null) || depth=0
+  printf '%s\n' "$2" 2>/dev/null > "$dir/scheduler" || return 1
+  after=$(cat "$dir/nr_requests" 2>/dev/null) || after=0
+  [ "$after" -lt "$depth" ] || return 0
+  ! printf '%s\n' "$depth" 2>/dev/null > "$dir/nr_requests" || return 0
+  note "kept scheduler $previous on $dir: $2 cannot hold its queue depth of $depth"
+  printf '%s\n' "$previous" > "$dir/scheduler"
+  printf '%s\n' "$depth" > "$dir/nr_requests"
+  return 1
+}
+
+configure_storage_queues() {
+  local rules_path=$1 data_dev=$2 meta_dev=$3 sys_block=${4:-/sys/class/block}
+  local dev real_dev dev_name disk queue_dir sched rule rotational
+  local below_1024='?|??|???|10[01]?|102[0-3]'
+  local disks=''
+  for dev in "$data_dev" "$meta_dev"; do
+    [ -n "$dev" ] || continue
+    real_dev=$(readlink -f "$dev" 2>/dev/null || printf '%s' "$dev")
+    dev_name=$(basename "$real_dev")
+    disks=$(printf '%s\n%s\n' "$disks" "$(resolve_block_disks "$dev_name" "$sys_block")")
+  done
+  disks=$(printf '%s\n' "$disks" | awk 'NF && !seen[$0]++')
+  [ -n "$disks" ] || return 0
+
+  {
+    printf '# Generated by provision-firecracker-host.sh. Removed by --uninstall.\n'
+    printf '# Block queue tuning for dedicated EraInfra thin-pool devices.\n'
+    while IFS= read -r disk; do
+      [ -n "$disk" ] || continue
+      case "$disk" in
+        *[!a-zA-Z0-9_-]*) continue ;;
+      esac
+      queue_dir="$sys_block/$disk/queue"
+      [ -d "$queue_dir" ] || continue
+      rule=''
+      sched=''
+      case "$disk" in
+        nvme*) sched='none' ;;
+        *)
+          if [ -r "$queue_dir/rotational" ]; then
+            rotational=$(tr -d '[:space:]' < "$queue_dir/rotational")
+            [ "$rotational" = '0' ] && sched='mq-deadline'
+          fi
+          ;;
+      esac
+      # Only as the device appears, and only below our queue depth: the switch resets
+      # the depth, and the rule after it can restore ours but no higher one. udev reads
+      # an attribute once per event, so both rules must ask the same question.
+      if [ -n "$sched" ] && has_sysfs_token "$queue_dir/scheduler" "$sched" &&
+         switch_scheduler "$queue_dir" "$sched" >&2; then
+        printf 'ACTION=="add", KERNEL=="%s", ATTR{queue/nr_requests}=="%s", ATTR{queue/scheduler}="%s"\n' \
+          "$disk" "$below_1024" "$sched"
+      fi
+      if [ -w "$queue_dir/rq_affinity" ]; then
+        printf '2\n' > "$queue_dir/rq_affinity" 2>/dev/null || true
+        rule="$rule, ATTR{queue/rq_affinity}=\"2\""
+      fi
+      if [ -w "$queue_dir/add_random" ]; then
+        printf '0\n' > "$queue_dir/add_random" 2>/dev/null || true
+        rule="$rule, ATTR{queue/add_random}=\"0\""
+      fi
+      if [ -n "$rule" ]; then
+        printf 'ACTION=="add|change", KERNEL=="%s"%s\n' "$disk" "$rule"
+      fi
+      queue_floor_rule "$disk" "$queue_dir" read_ahead_kb 256 '?|??|1??|2[0-4]?|25[0-5]'
+      queue_floor_rule "$disk" "$queue_dir" nr_requests 1024 "$below_1024"
+    done <<< "$disks"
+  } > "$rules_path"
+  chmod 0644 "$rules_path"
+}
+
+write_host_tune_script() {
+  local script_path=$1 cpu_governor=${2:-} hugepages_gib=${3:-} transparent_hugepages=${4:-}
+  local hugepages_2m_pages=''
+  if [ -n "$hugepages_gib" ]; then
+    hugepages_2m_pages=$((hugepages_gib * 512))
+  fi
+  cat > "$script_path" <<HOSTTUNE
+#!/usr/bin/env bash
+# Apply boot-persistent EraInfra host memory and CPU frequency defaults.
+# Generated by provision-firecracker-host.sh; removed by --uninstall.
+set -euo pipefail
+
+SYS_ROOT=\${1:-/sys}
+CPU_GOVERNOR='$cpu_governor'
+HUGEPAGES_2M_PAGES='$hugepages_2m_pages'
+TRANSPARENT_HUGEPAGES='$transparent_hugepages'
+
+has_token() {
+  local file=\$1 token=\$2 padded
+  [ -r "\$file" ] || return 1
+  padded=" \$(tr '\\t\\r\\n' '   ' < "\$file" | tr -d '[]') "
+  case "\$padded" in
+    *" \$token "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Firecracker never asks for huge pages with madvise(2), so 'madvise' mode gives
+# guest memory 4 KiB pages. Leave a host's mode alone unless the operator chose one.
+thp_enabled="\$SYS_ROOT/kernel/mm/transparent_hugepage/enabled"
+if [ -n "\$TRANSPARENT_HUGEPAGES" ] && [ -w "\$thp_enabled" ]; then
+  printf '%s\\n' "\$TRANSPARENT_HUGEPAGES" > "\$thp_enabled"
+fi
+
+# Target the explicit 2 MiB pool so hosts with default_hugepagesz=1G still
+# reserve 2 MiB pages rather than 512x the requested memory.
+if [ -n "\$HUGEPAGES_2M_PAGES" ]; then
+  hp2m="\$SYS_ROOT/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages"
+  if [ -w "\$hp2m" ]; then
+    printf '%s\\n' "\$HUGEPAGES_2M_PAGES" > "\$hp2m" 2>/dev/null || true
+  fi
+fi
+
+if [ -n "\$CPU_GOVERNOR" ]; then
+  for gov_file in "\$SYS_ROOT"/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    [ -w "\$gov_file" ] || continue
+    avail_file="\$(dirname "\$gov_file")/scaling_available_governors"
+    if [ -r "\$avail_file" ] && ! has_token "\$avail_file" "\$CPU_GOVERNOR"; then
+      continue
+    fi
+    printf '%s\\n' "\$CPU_GOVERNOR" > "\$gov_file" 2>/dev/null || true
+  done
+fi
+HOSTTUNE
+  chmod 0755 "$script_path"
 }
 
 download_verified() {
@@ -213,8 +647,11 @@ download_verified() {
 # ends every guest anyway. So it refuses while any Firecracker VM runs, before
 # it changes anything, and says how to drain the Worker first.
 refuse_reload_under_running_guests() {
-  # pgrep exits 1 when nothing matches, which pipefail would turn into an exit.
-  running=$({ pgrep -x firecracker 2>/dev/null || true; } | wc -l | tr -d ' ')
+  # pgrep exits 1 when nothing matches. Any other failure is not an answer.
+  local running status=0
+  running=$(pgrep -x firecracker) || status=$?
+  [ "$status" -le 1 ] || fail 'could not list the running Firecracker VMs with pgrep'
+  running=$(printf '%s' "$running" | grep -c . || true)
   [ "$running" -gt 0 ] || return 0
   if [ "$FORCE_NETWORK_RELOAD" -eq 1 ]; then
     note "--force-network-reload: provisioning with $running Firecracker VMs running."
@@ -236,13 +673,245 @@ Then rerun this script. --force-network-reload provisions anyway and ends every
 running job."
 }
 
+# One provisioning, update or uninstall at a time: they share the staged binary,
+# the backup and the units. The kernel drops the lock when the script ends.
+lock_host() {
+  exec 9> "$HOST_LOCK"
+  flock -n 9 || fail 'another run of this script is changing this host; wait for it to finish'
+}
+
+worker_agent() { # systemctl arguments
+  runuser -u "$WORKER_USER" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$WORKER_USER")" \
+    systemctl --user "$@" "$AGENT_UNIT"
+}
+
+worker_agent_state() {
+  worker_agent show -p ActiveState --value
+}
+
+start_worker_agent() {
+  worker_agent start || return 1
+  sleep 2
+  [ "$(worker_agent_state)" = active ]
+}
+
+# True only when systemd answers and says stopped; an error is not an answer.
+runtime_is_stopped() {
+  local state
+  state=$(systemctl show -p ActiveState --value "$RUNTIME_UNIT") || return 1
+  [ "$state" = inactive ] || [ "$state" = failed ]
+}
+
+# Ends with no Action Runner Agent able to start an Attempt and none running, or
+# fails. An empty process list alone proves nothing: an Agent still claiming can
+# start an Attempt a second later.
+drain_worker() {
+  local state owed=''
+  if [ -e "$STOPPED_AGENT_MARKER" ]; then
+    owed=$(cat "$STOPPED_AGENT_MARKER")
+    [ "$owed" = "$WORKER_USER" ] ||
+      fail "an earlier update stopped the $AGENT_UNIT of $owed and did not start it again; pass --worker-user $owed"
+  fi
+  if [ -z "$WORKER_USER" ]; then
+    runtime_is_stopped ||
+      fail "$RUNTIME_UNIT is not confirmed stopped and no --worker-user names the Agent to drain.
+Pass --worker-user, or stop the Agent and then $RUNTIME_UNIT first."
+    refuse_reload_under_running_guests
+    return 0
+  fi
+  [ "$(worker_agent show -p LoadState --value)" = loaded ] ||
+    fail "$WORKER_USER has no $AGENT_UNIT; name the account that runs this Worker's Agent"
+  state=$(worker_agent_state) || fail "could not read the state of $AGENT_UNIT for $WORKER_USER"
+  case "$state" in
+    inactive|failed)
+      refuse_reload_under_running_guests
+      if [ -n "$owed" ]; then
+        note "an earlier update stopped $AGENT_UNIT for $WORKER_USER; this one starts it again"
+        AGENT_STOPPED=1
+      fi
+      ;;
+    *)
+      note "stopping $AGENT_UNIT for $WORKER_USER; this waits for running jobs"
+      install -d -m 0755 "$RC_PREVIOUS_DIR"
+      printf '%s\n' "$WORKER_USER" > "$STOPPED_AGENT_MARKER"
+      AGENT_STOPPED=1
+      worker_agent stop || fail "could not stop $AGENT_UNIT for $WORKER_USER"
+      state=$(worker_agent_state) || fail "could not read the state of $AGENT_UNIT for $WORKER_USER"
+      case "$state" in
+        inactive|failed) ;;
+        *) fail "$AGENT_UNIT is $state after the stop; nothing changed" ;;
+      esac
+      # The drained Agent has no jobs left. Any VM still up is an idle warm one.
+      ;;
+  esac
+}
+
+# The unit, its drop-ins and every EnvironmentFile configure the runtime. systemd
+# itself resolves them, in a transient unit that prints what it was given, so
+# what is rendered here is what runs.
+load_runtime_environment() {
+  local environment files file optional pair
+  local -a properties=()
+  environment=$(systemctl show -p Environment --value "$RUNTIME_UNIT") ||
+    fail "could not read the environment of $RUNTIME_UNIT"
+  files=$(systemctl show -p EnvironmentFiles --value "$RUNTIME_UNIT") ||
+    fail "could not read the environment files of $RUNTIME_UNIT"
+  [ -z "$environment" ] || properties+=(-p "Environment=$environment")
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    optional=''
+    case "$file" in *' (ignore_errors=yes)') optional='-' ;; esac
+    properties+=(-p "EnvironmentFile=$optional${file% (ignore_errors=*)}")
+  done <<< "$files"
+  systemd-run --quiet --wait --pipe --collect ${properties[@]+"${properties[@]}"} env -0 \
+    < /dev/null > "$TMP_DIR/environment" ||
+    fail "systemd could not resolve the environment of $RUNTIME_UNIT"
+  while IFS= read -r -d '' pair; do
+    case "$pair" in
+      RC_*|ERAINFRA_*) export "${pair?}" ;;
+    esac
+  done < "$TMP_DIR/environment"
+  dual_env_resolve RC_CNI_NAME
+  dual_env_resolve RC_NFT_BINARY
+  CNI_CONFLIST="$RC_CNI_CONFIG_DIR/10-${RC_CNI_NAME:-runner-center}.conflist"
+}
+
+# Everything the script and its commands print from here on goes to a file, which
+# never blocks and never closes. A relay copies it to the caller. A paused
+# terminal, a stalled pipe or a lost connection then holds up only the relay, not
+# a Worker whose Agent is stopped. The relay must not keep the host lock.
+detach_output() {
+  # A new file, so a relay left over from an earlier run keeps reading the old one.
+  rm -f "$UPDATE_LOG"
+  (umask 077 && : > "$UPDATE_LOG")
+  tail -n +1 -f -s 0.2 --pid=$$ "$UPDATE_LOG" 9>&- &
+  OUTPUT_DETACHED=1
+  exec >> "$UPDATE_LOG" 2>&1
+}
+
+# preflight has no deadline of its own, and a runtime that accepts a connection and
+# never answers must count as not ready, or no rollback would ever start.
+runtime_is_ready() { # attempts
+  local status
+  for _ in $(seq "$1"); do
+    sleep 2
+    systemctl is-active --quiet "$RUNTIME_UNIT" || continue
+    status=0
+    timeout -k 5 15 "$RC_LIB_DIR/runner-center-runtime" preflight > "$TMP_DIR/preflight" 2>&1 || status=$?
+    [ "$status" -ne 0 ] || return 0
+    [ "$status" -lt 124 ] || printf 'preflight did not finish within 15 seconds\n' >> "$TMP_DIR/preflight"
+  done
+  cat "$TMP_DIR/preflight" >&2 2>/dev/null || true
+  return 1
+}
+
+# Called from a condition, where set -e does not apply, so every step is chained.
+restore_previous_runtime() {
+  step 'Rolling back to the previous runtime'
+  systemctl stop "$RUNTIME_UNIT" || true
+  if ! { runtime_is_stopped &&
+    install -o root -g root -m 0755 "$RC_PREVIOUS_DIR/runner-center-runtime" "$RC_LIB_DIR/runner-center-runtime" &&
+    install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/$RUNTIME_UNIT" "/etc/systemd/system/$RUNTIME_UNIT" &&
+    install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/conflist" "$CNI_CONFLIST" &&
+    install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/nftables.rc.conf" "$RC_ETC_DIR/nftables.rc.conf" &&
+    systemctl daemon-reload; }; then
+    tell 'error: the rollback is incomplete; the Agent stays stopped, and nothing starts the runtime.\n' >&2
+    tell 'The previous files are in %s; fix the error above and rerun --update.\n' "$RC_PREVIOUS_DIR" >&2
+    return 1
+  fi
+  rm -f "$UPDATE_MARKER"
+  systemctl restart "$RUNTIME_UNIT" || true
+  if runtime_is_ready 10; then
+    tell '\nThe previous runtime is back and ready.\n' >&2
+  else
+    # Its files are whole. The Agent starts, and its readiness check reports the rest.
+    tell '\nerror: the previous runtime is not ready either; see journalctl -u %s\n' "$RUNTIME_UNIT" >&2
+  fi
+}
+
+update_runtime() {
+  local new path unit_source nft_binary new_version
+  # The terminal or pipe that reads this may close while a drain waits for jobs.
+  trap '' PIPE
+  step 'Checking the new runtime against this host'
+  for path in "$RC_LIB_DIR/runner-center-runtime" "$RC_RUNTIME_ENV" "$RC_ETC_DIR/nftables.rc.conf" \
+    "/etc/systemd/system/$RUNTIME_UNIT"; do
+    [ -f "$path" ] || fail "$path is missing; --update needs a host this script provisioned"
+  done
+  lock_host
+  if [ -n "$WORKER_USER" ]; then
+    id "$WORKER_USER" >/dev/null 2>&1 || fail "user $WORKER_USER does not exist"
+  fi
+  unit_source=${RUNTIME_UNIT_FILE:-$(dirname "$0")/systemd/$RUNTIME_UNIT}
+  [ -f "$unit_source" ] || fail "could not find the runtime unit at $unit_source; pass --runtime-unit"
+  TMP_DIR=$(mktemp -d /tmp/rc-provision.XXXXXX)
+  load_runtime_environment
+  [ -f "$CNI_CONFLIST" ] || fail "$CNI_CONFLIST is missing; --update needs a host this script provisioned"
+  # Nothing the caller supplied is read after the drain, which can last hours.
+  cp "$unit_source" "$TMP_DIR/unit"
+  # Staged beside the installed binary, so the swap is a rename and /tmp may be noexec.
+  new="$RC_LIB_DIR/runner-center-runtime.new"
+  STAGED_RUNTIME=$new
+  install -o root -g root -m 0755 "$RUNTIME_BINARY" "$new"
+  note "installed: $("$RC_LIB_DIR/runner-center-runtime" version)"
+  new_version=$("$new" version) || fail 'the new runtime could not report its version'
+  note "new:       $new_version"
+  "$new" render-cni > "$TMP_DIR/conflist" || fail 'the new runtime could not render the CNI configuration'
+  "$new" render-nftables > "$TMP_DIR/nftables" || fail 'the new runtime could not render the nftables ruleset'
+  nft_binary=${RC_NFT_BINARY:-nft}
+  "$nft_binary" -c -f "$TMP_DIR/nftables" ||
+    fail "this host's kernel or $nft_binary cannot load the new network policy; nothing changed"
+
+  note "a copy of everything below goes to $UPDATE_LOG"
+  detach_output
+
+  step 'Draining the Worker'
+  drain_worker
+
+  step 'Replacing the runtime'
+  install -d -m 0755 "$RC_PREVIOUS_DIR"
+  if [ -e "$UPDATE_MARKER" ]; then
+    note "an earlier update was cut short; keeping the backup it made in $RC_PREVIOUS_DIR"
+  else
+    cp -p "$RC_LIB_DIR/runner-center-runtime" "$RC_PREVIOUS_DIR/runner-center-runtime"
+    cp -p "/etc/systemd/system/$RUNTIME_UNIT" "$RC_PREVIOUS_DIR/$RUNTIME_UNIT"
+    cp -p "$CNI_CONFLIST" "$RC_PREVIOUS_DIR/conflist"
+    cp -p "$RC_ETC_DIR/nftables.rc.conf" "$RC_PREVIOUS_DIR/nftables.rc.conf"
+    sync -f "$RC_PREVIOUS_DIR"
+    : > "$UPDATE_MARKER"
+  fi
+  UPDATE_ARMED=1
+  systemctl stop "$RUNTIME_UNIT"
+  runtime_is_stopped || fail "$RUNTIME_UNIT is not confirmed stopped"
+  mv -f "$new" "$RC_LIB_DIR/runner-center-runtime"
+  install -o root -g root -m 0644 "$TMP_DIR/unit" "/etc/systemd/system/$RUNTIME_UNIT"
+  install -o root -g root -m 0644 "$TMP_DIR/conflist" "$CNI_CONFLIST"
+  install -o root -g root -m 0644 "$TMP_DIR/nftables" "$RC_ETC_DIR/nftables.rc.conf"
+  systemctl daemon-reload
+  # The unit's ExecStartPre loads the policy just written.
+  systemctl start "$RUNTIME_UNIT"
+
+  step 'Verifying readiness'
+  runtime_is_ready 10 || fail 'the new runtime is not ready; its report is above'
+  rm -f "$UPDATE_MARKER"
+  UPDATE_ARMED=0
+  note "kept the previous runtime in $RC_PREVIOUS_DIR"
+  tell '\n✅ %s is running and ready.\n' "$new_version"
+}
+
 uninstall() {
   step 'Stopping and removing EraInfra services'
-  for unit in "$RUNTIME_UNIT" "$CONTAINERD_UNIT" "$THINPOOL_UNIT"; do
+  for unit in "$RUNTIME_UNIT" "$CONTAINERD_UNIT" "$THINPOOL_UNIT" "$HOST_TUNE_UNIT"; do
     systemctl disable --now "$unit" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$unit"
   done
+  rm -f "/etc/systemd/system/$RUNTIME_UNIT.d/10-network-policy.conf"
+  rmdir "/etc/systemd/system/$RUNTIME_UNIT.d" 2>/dev/null || true
   systemctl daemon-reload || true
+
+  step 'Removing host kernel, module and storage tuning'
+  rm -f "$SYSCTL_CONF" "$SYSCTL_TUNING_CONF" "$MODULES_CONF" "$UDEV_STORAGE_RULES"
+  udevadm control --reload-rules >/dev/null 2>&1 || true
 
   step 'Removing the job network policy'
   nft delete table inet runner-center >/dev/null 2>&1 || true
@@ -274,6 +943,10 @@ uninstall() {
   # `/install --role controller` keeps beside these, and an uninstall must not
   # take a Profile's job intake down with the Worker.
   rm -f "$RC_LIB_DIR/runner-center-runtime" "$RC_LIB_DIR/thinpool-setup.sh"
+  rm -f "$HOST_TUNE_SCRIPT"
+  # --update alone writes here. Left behind, its state would steer the update of a
+  # later installation.
+  rm -rf "$RC_PREVIOUS_DIR"
   rm -f /usr/local/bin/firecracker "$RC_ETC_DIR/thinpool.env" "$RC_RUNTIME_ENV" \
     "$RC_ETC_DIR/containerd.toml"
   # Take the private directory trees with them, rather than leaving a skeleton
@@ -293,12 +966,27 @@ uninstall() {
   exit 0
 }
 
+if [ "$UPDATE" -eq 1 ]; then
+  [ "$UNINSTALL" -eq 0 ] || fail '--update and --uninstall cannot be combined'
+  [ "$FORCE_NETWORK_RELOAD" -eq 0 ] ||
+    fail '--update drains the Worker and never ends a running job, so it takes no --force-network-reload'
+fi
+
 if [ "$UNINSTALL" -eq 1 ]; then
+  lock_host
   uninstall
 fi
 
 [ -n "$RUNTIME_BINARY" ] || { usage >&2; fail '--runtime-binary is required'; }
 [ -x "$RUNTIME_BINARY" ] || fail "$RUNTIME_BINARY is not an executable file"
+if [ "$UPDATE" -eq 1 ]; then
+  [ -z "$DATA_DEVICE$META_DEVICE$FILE_POOL_GIB$POOL_DIR$NETWORK_SUBNET$EGRESS_MODE$EGRESS_ALLOW$NAMESERVERS$MIN_POOL_FREE_MIB$HUGEPAGES_GIB$CPU_GOVERNOR$TRANSPARENT_HUGEPAGES" ] ||
+    fail '--update keeps the settings this host was provisioned with; rerun without --update to change them'
+  update_runtime
+  exit 0
+fi
+validate_hugepages_gib "$HUGEPAGES_GIB"
+validate_cpu_governor "$CPU_GOVERNOR"
 # df needs a path that exists. The pool directory is created later, so measure
 # the filesystem that will actually hold it by walking up to its first existing
 # ancestor.
@@ -358,6 +1046,7 @@ CONTAINERD_BIN=$(command -v containerd || true)
   fail '/dev/kvm is missing. This host cannot provide guest-kernel isolation; use a bare-metal or nested-virtualization-capable machine.'
 note "containerd: $($CONTAINERD_BIN --version)"
 note "kvm: $(ls -l /dev/kvm)"
+lock_host
 refuse_reload_under_running_guests
 
 GO_BIN=$(command -v go || true)
@@ -369,27 +1058,26 @@ step 'Loading kernel modules and enabling forwarding'
 for module in kvm dm_thin_pool tun veth nf_tables; do
   modprobe "$module" 2>/dev/null || note "module $module is builtin or unavailable"
 done
+HAS_BBR=0
+if modprobe tcp_bbr 2>/dev/null &&
+   has_sysfs_token /proc/sys/net/ipv4/tcp_available_congestion_control bbr; then
+  HAS_BBR=1
+fi
+HAS_FQ=0
+if [ "$HAS_BBR" -eq 1 ]; then
+  if modprobe sch_fq 2>/dev/null ||
+     has_sysfs_token /proc/sys/net/core/default_qdisc fq ||
+     grep -Eq '^sch_fq[[:space:]]' /proc/modules 2>/dev/null; then
+    HAS_FQ=1
+  fi
+fi
 install -d -m 0755 /etc/modules-load.d
-cat > /etc/modules-load.d/runner-center.conf <<'MODULES'
-dm_thin_pool
-tun
-veth
-nf_tables
-MODULES
+write_host_modules "$MODULES_CONF" "$HAS_BBR" "$HAS_FQ"
 install -d -m 0755 /etc/sysctl.d
-cat > /etc/sysctl.d/99-runner-center.conf <<'SYSCTL'
-# Guests reach the internet through the host, so forwarding is required. Every
-# private and host-bound destination is denied by the runner-center nftables
-# table, not by leaving forwarding off.
-#
-# IPv6 is deliberately left as the host has it. The runtime turns it off on the
-# host side of each guest link as the guest boots (net.ipv6.conf.<veth>), and
-# the table drops IPv6 arriving on those links. Setting it here for "all" or
-# "default" would take IPv6 from the host and from every Docker container.
-net.ipv4.ip_forward = 1
-net.ipv4.conf.all.forwarding = 1
-SYSCTL
-sysctl --quiet --load /etc/sysctl.d/99-runner-center.conf
+write_host_forwarding_sysctls "$SYSCTL_CONF"
+sysctl --quiet --load "$SYSCTL_CONF"
+write_host_tuning_sysctls "$SYSCTL_TUNING_CONF" "$HAS_BBR" "$HAS_FQ"
+apply_optional_sysctls "$SYSCTL_TUNING_CONF"
 
 step "Creating the $RC_GROUP group and state directories"
 getent group "$RC_GROUP" >/dev/null || groupadd --system "$RC_GROUP"
@@ -424,17 +1112,23 @@ case "$CNI_ARCH" in
   amd64) expected=$CNI_SHA256_amd64 ;;
   *) expected=$CNI_SHA256_arm64 ;;
 esac
-archive="$TMP_DIR/cni.tgz"
-download_verified \
-  "https://github.com/containernetworking/plugins/releases/download/$CNI_VERSION/cni-plugins-linux-$CNI_ARCH-$CNI_VERSION.tgz" \
-  "$archive" "$expected"
-mkdir -p "$TMP_DIR/cni"
-tar -xzf "$archive" -C "$TMP_DIR/cni"
-for plugin in ptp firewall host-local; do
-  [ -f "$TMP_DIR/cni/$plugin" ] || fail "the CNI archive does not contain $plugin"
-  install -o root -g root -m 0755 "$TMP_DIR/cni/$plugin" "$RC_CNI_BIN_DIR/$plugin"
-done
-note "installed ptp, firewall and host-local"
+if "$RC_CNI_BIN_DIR/ptp" --version 2>&1 | grep -Fq "$CNI_VERSION" &&
+   "$RC_CNI_BIN_DIR/firewall" --version 2>&1 | grep -Fq "$CNI_VERSION" &&
+   "$RC_CNI_BIN_DIR/host-local" --version 2>&1 | grep -Fq "$CNI_VERSION"; then
+  note 'already at the pinned version'
+else
+  archive="$TMP_DIR/cni.tgz"
+  download_verified \
+    "https://github.com/containernetworking/plugins/releases/download/$CNI_VERSION/cni-plugins-linux-$CNI_ARCH-$CNI_VERSION.tgz" \
+    "$archive" "$expected"
+  mkdir -p "$TMP_DIR/cni"
+  tar -xzf "$archive" -C "$TMP_DIR/cni"
+  for plugin in ptp firewall host-local; do
+    [ -f "$TMP_DIR/cni/$plugin" ] || fail "the CNI archive does not contain $plugin"
+    install -o root -g root -m 0755 "$TMP_DIR/cni/$plugin" "$RC_CNI_BIN_DIR/$plugin"
+  done
+  note "installed ptp, firewall and host-local"
+fi
 
 step 'Installing tc-redirect-tap'
 if [ -x "$RC_CNI_BIN_DIR/tc-redirect-tap" ]; then
@@ -490,6 +1184,13 @@ RC_POOL_BACKING=device
 RC_POOL_DATA_DEVICE=$DATA_DEVICE
 RC_POOL_META_DEVICE=$META_DEVICE
 POOLENV
+  install -d -m 0755 /etc/udev/rules.d
+  configure_storage_queues "$UDEV_STORAGE_RULES" "$DATA_DEVICE" "$META_DEVICE"
+  udevadm control --reload-rules >/dev/null 2>&1 || true
+fi
+if [ -n "$FILE_POOL_GIB" ] && [ -f "$UDEV_STORAGE_RULES" ]; then
+  rm -f "$UDEV_STORAGE_RULES"
+  udevadm control --reload-rules >/dev/null 2>&1 || true
 fi
 chmod 0600 "$RC_ETC_DIR/thinpool.env"
 
@@ -618,10 +1319,36 @@ ExecStart=$RC_LIB_DIR/thinpool-setup.sh
 WantedBy=multi-user.target
 UNIT
 
+step 'Configuring host memory and CPU frequency defaults'
+write_host_tune_script "$HOST_TUNE_SCRIPT" "$CPU_GOVERNOR" "$HUGEPAGES_GIB" "$TRANSPARENT_HUGEPAGES"
+cat > "/etc/systemd/system/$HOST_TUNE_UNIT" <<UNIT
+[Unit]
+Description=EraInfra host memory and CPU tuning
+Documentation=https://github.com/Fanzzzd/EraInfra
+DefaultDependencies=no
+After=local-fs.target
+Before=$RUNTIME_UNIT
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$HOST_TUNE_SCRIPT
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 step 'Configuring the dedicated containerd instance'
 # A separate containerd keeps the devmapper snapshotter, the image content store
 # and the namespace away from whatever else this host runs. Nothing here touches
 # /etc/containerd/config.toml, so Docker on the same machine is unaffected.
+#
+# async_remove = true moves dmsetup remove/delete out of containerd's
+# snapshotter lock and into Cleanup(). Verified against containerd v2.4.2:
+# DB.GarbageCollect() still waits for Cleanup() before leases.SynchronousDelete
+# returns, so Preflight sees freed thin-pool space immediately while concurrent
+# VM snapshot Prepares do not stall behind teardown.
+#
 # discard_blocks stays off. Deleting a thin device already frees its blocks for
 # the pool to reuse; a discard first only shrinks the sparse backing file. On a
 # 96 GiB snapshot that blkdiscard ran long enough to stall the pool, and every
@@ -640,6 +1367,7 @@ disabled_plugins = ["io.containerd.grpc.v1.cri"]
   pool_name = "$THIN_POOL"
   root_path = "$CONTAINERD_ROOT/devmapper"
   base_image_size = "$BASE_IMAGE_SIZE"
+  async_remove = true
   discard_blocks = false
 CONTAINERD
 chmod 0600 "$RC_ETC_DIR/containerd.toml"
@@ -659,6 +1387,9 @@ RestartSec=5s
 Delegate=yes
 KillMode=process
 LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
 TasksMax=infinity
 OOMScoreAdjust=-999
 
@@ -678,6 +1409,7 @@ step 'Writing the runtime environment'
   [ -n "$EGRESS_ALLOW" ] && printf 'RC_EGRESS_ALLOW=%s\n' "$EGRESS_ALLOW"
   [ -n "$NAMESERVERS" ] && printf 'RC_NAMESERVERS=%s\n' "$NAMESERVERS"
   [ -n "$MIN_POOL_FREE_MIB" ] && printf 'RC_MIN_POOL_FREE_MIB=%s\n' "$MIN_POOL_FREE_MIB"
+  [ -n "$HUGEPAGES_GIB" ] && printf 'RC_HUGEPAGES=auto\n'
   true
 } > "$RC_RUNTIME_ENV"
 chmod 0644 "$RC_RUNTIME_ENV"
@@ -727,8 +1459,23 @@ It ships beside this script in the repository and as its own release asset
 --runtime-unit ./runner-center-runtime.service."
 install -o root -g root -m 0644 "$unit_source" "/etc/systemd/system/$RUNTIME_UNIT"
 systemctl daemon-reload
+systemctl enable "$HOST_TUNE_UNIT"
+systemctl restart "$HOST_TUNE_UNIT"
+if [ -n "$HUGEPAGES_GIB" ]; then
+  wanted_pages=$((HUGEPAGES_GIB * 512))
+  actual_pages=$(tr -d '[:space:]' < /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages 2>/dev/null || printf '0')
+  case "$actual_pages" in
+    ''|*[!0-9]*) actual_pages=0 ;;
+  esac
+  if [ "$actual_pages" -lt "$wanted_pages" ]; then
+    note "allocated $actual_pages of $wanted_pages static 2 MiB HugePages (fragmented host RAM; reboot to allocate the full pool)"
+  else
+    note "reserved $actual_pages static 2 MiB HugePages (${HUGEPAGES_GIB} GiB)"
+  fi
+fi
 systemctl enable --now "$THINPOOL_UNIT"
-systemctl enable --now "$CONTAINERD_UNIT"
+systemctl enable "$CONTAINERD_UNIT"
+systemctl restart "$CONTAINERD_UNIT"
 # containerd needs a moment before its introspection API answers.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   [ -S "$CONTAINERD_SOCKET" ] && break
@@ -747,6 +1494,11 @@ fi
 step 'Verifying readiness'
 sleep 2
 if "$RC_LIB_DIR/runner-center-runtime" preflight; then
+  # This installation is the good one now; an older backup must not replace it.
+  if [ -e "$STOPPED_AGENT_MARKER" ]; then
+    note "an earlier update left $AGENT_UNIT of $(cat "$STOPPED_AGENT_MARKER") stopped; start it again"
+  fi
+  rm -rf "$RC_PREVIOUS_DIR"
   printf '\n✅ This host can run EraInfra Firecracker Profiles.\n'
 else
   printf '\n❌ Readiness failed. The report above names every broken check.\n' >&2

@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -444,6 +445,10 @@ const ICACLS_STUB = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$RC_TEST_ICACLS_LOG"
 exit 0
 `;
+const OPEN_STUB = `#!/usr/bin/env bash
+printf 'unexpected open invocation: %s\\n' "$*" >&2
+exit 126
+`;
 
 type WinSandbox = {
   root: string;
@@ -479,6 +484,9 @@ function createWinSandbox(release: AgentRelease, options: { withNode?: boolean }
   }
   writeExecutable(path.join(binDir, "tar.exe"), TAR_STUB);
   writeExecutable(path.join(binDir, "icacls.exe"), ICACLS_STUB);
+  if (process.platform !== "win32") {
+    writeExecutable(path.join(binDir, "open"), OPEN_STUB);
+  }
 
   const scriptPath = path.join(root, "install.ps1");
   writeFileSync(scriptPath, renderWindowsInstallScript(SITE_URL, release));
@@ -934,16 +942,24 @@ describeExecuted("the Windows installer, executed", () => {
     publishRegistration(sandbox);
 
     // The shape nodejs.org publishes: a directory that unzips to node-v22.<x>-win-x64\node.exe.
+    // On POSIX, pack with `zip` rather than `Compress-Archive`: PowerShell's Compress-Archive
+    // stores Unix entries as 0644, so Expand-Archive extracts non-executable stubs and pwsh on
+    // macOS falls back to UseShellExecute (/usr/bin/open) instead of running them.
     const nodeStage = path.join(sandbox.fixtures, "node-v22.23.2-win-x64");
     mkdirSync(nodeStage, { recursive: true });
     writeExecutable(path.join(nodeStage, "node.exe"), NODE_STUB);
     writeExecutable(path.join(nodeStage, "npm.cmd"), NPM_STUB);
     const nodeZip = path.join(sandbox.fixtures, "node-v22.23.2-win-x64.zip");
-    const zip = spawnSync(PWSH ?? "pwsh", [
-      "-NoProfile",
-      "-Command",
-      `Compress-Archive -Path '${nodeStage}' -DestinationPath '${nodeZip}' -Force`,
-    ]);
+    const zip =
+      process.platform === "win32"
+        ? spawnSync(PWSH ?? "pwsh", [
+            "-NoProfile",
+            "-Command",
+            `Compress-Archive -Path '${nodeStage}' -DestinationPath '${nodeZip}' -Force`,
+          ])
+        : spawnSync("zip", ["-q", "-r", nodeZip, path.basename(nodeStage)], {
+            cwd: path.dirname(nodeStage),
+          });
     expect(zip.status, zip.stderr?.toString()).toBe(0);
 
     const nodeSha = createHash("sha256").update(readFileSync(nodeZip)).digest("hex");
@@ -958,8 +974,31 @@ describeExecuted("the Windows installer, executed", () => {
     const result = run(sandbox, ["-Role", "worker", "-Token", "rcreg_test"]);
     expect(result.status, result.stdout + result.stderr).toBe(0);
     expect(result.stdout).toContain("Installing the latest official Node.js 22 release");
-    expect(existsSync(path.join(sandbox.rcHome, "node", "node.exe"))).toBe(true);
-    expect(metaField(sandbox, "NODE_BIN")).toBe(path.join(sandbox.rcHome, "node", "node.exe"));
+    const extractedNode = path.join(sandbox.rcHome, "node", "node.exe");
+    const extractedNpm = path.join(sandbox.rcHome, "node", "npm.cmd");
+    expect(existsSync(extractedNode)).toBe(true);
+    expect(existsSync(extractedNpm)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(extractedNode).mode & 0o111).not.toBe(0);
+      expect(statSync(extractedNpm).mode & 0o111).not.toBe(0);
+    }
+    expect(metaField(sandbox, "NODE_BIN")).toBe(extractedNode);
+    // Prove both extracted stubs actually ran rather than exiting 0 via a desktop file opener.
+    expect(readLog(sandbox.npmLog)).toContain("ci --omit=dev --no-audit --no-fund");
+    expect(existsSync(path.join(sandbox.rcHome, "agent", "node_modules", ".installed"))).toBe(true);
+    expect(readLog(sandbox.serviceLog)).not.toContain("launcher failed");
+    const agentLog = readFileSync(path.join(sandbox.rcHome, "agent.log"), "utf8");
+    expect(agentLog).toContain("agent stub running");
+    expect(agentLog).toContain(path.join(sandbox.rcHome, "agent", "dist", "index.js"));
+
+    // A subsequent update reuses the bundled node.exe and invokes it with -p and --version.
+    const readinessFile = path.join(sandbox.readinessDir, "current.json");
+    writeFileSync(readinessFile, JSON.stringify({ now: CONTROL_PLANE_NOW, profiles: [] }));
+    route(sandbox, `${SITE_URL}/agents/readiness`, readinessFile);
+    const reuse = run(sandbox, ["-Role", "worker", "-Update"]);
+    expect(reuse.status, reuse.stdout + reuse.stderr).toBe(0);
+    expect(reuse.stdout).toContain(`Using Node.js v22.0.0 at ${extractedNode}.`);
+    expect(readLog(sandbox.npmLog).trim().split("\n")).toHaveLength(2);
   });
 
   it("refuses a Node.js runtime whose bytes do not match nodejs.org's own checksum", () => {

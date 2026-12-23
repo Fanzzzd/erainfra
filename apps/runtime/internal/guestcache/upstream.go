@@ -127,5 +127,7 @@ func (u *Upstream) Transport() *http.Transport {
 	transport.Proxy = nil
 	transport.DialContext = u.DialContext
 	transport.DisableCompression = true
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
 	return transport
 }

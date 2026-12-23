@@ -3,12 +3,23 @@
 // deployment URL differs. The protocol is in convex/src/browser/sync/protocol.ts.
 //
 // Each connection is a SyncSession with three versions the client checks on every Transition: its
-// query set, its identity, and a timestamp. A query re-runs when a commit writes a table it read.
-// Convex tracks reads per index range; per table re-runs more often but returns the same values.
+// query set, its identity, and a timestamp. A query re-runs only when a commit touches an ID it
+// read or writes an index key inside a range it scanned.
 
 import { convexToJson, jsonToConvex, type JSONValue, type Value } from "convex/values";
 
 import type { Identity, QueryOutcome, Runtime } from "../runtime/runtime.ts";
+import {
+  cloneCommitChange,
+  createReadSet,
+  mergeCommitChange,
+  readSetOverlaps,
+  SubscriptionIndex,
+  type CommitChange,
+  type MutableCommitChange,
+  type ReadSet,
+  type SubscriptionIndexStats,
+} from "../store/store.ts";
 
 /** The part of a WebSocket a session uses. */
 export interface SyncSocket {
@@ -60,19 +71,27 @@ type Modification =
     }
   | { type: "QueryRemoved"; queryId: number };
 
+type SubEntry = {
+  session: SyncSession;
+  queryId: number;
+};
+
 type Subscription = {
   udfPath: string;
   args: Value;
-  reads: ReadonlySet<string>;
+  reads: ReadSet;
   /** The last result sent, as JSON text, so an unchanged re-run sends nothing. */
   last: string | null;
+  entry: SubEntry;
 };
+
+const tsBytes = new Uint8Array(8);
+const tsView = new DataView(tsBytes.buffer);
 
 /** Convex encodes a u64 as 8 little-endian bytes in base64. */
 function encodeTs(ts: bigint): string {
-  const bytes = new Uint8Array(8);
-  new DataView(bytes.buffer).setBigUint64(0, ts, true);
-  return btoa(String.fromCharCode(...bytes));
+  tsView.setBigUint64(0, ts, true);
+  return btoa(String.fromCharCode(...tsBytes));
 }
 
 const encodeVersion = (v: Version) => ({
@@ -111,6 +130,10 @@ function failureFields(err: unknown): { result: string; errorData?: JSONValue } 
 
 export class SyncServer {
   private readonly sessions = new Set<SyncSession>();
+  private readonly inFlightSessions = new Set<SyncSession>();
+  private readonly subscriptionIndex = new SubscriptionIndex<SubEntry>();
+  private readonly matchScratch = new Set<SubEntry>();
+  private readonly affectedScratch = new Map<SyncSession, number[]>();
   private ts: bigint;
 
   constructor(
@@ -121,9 +144,31 @@ export class SyncServer {
     // Nanoseconds since the epoch, as Convex's timestamps are. Starting from the clock keeps them
     // increasing across restarts of the object, so a reconnecting client never sees time go back.
     this.ts = BigInt(this.now()) * 1_000_000n;
-    runtime.store.onCommit((tables) => {
+    runtime.store.onCommit((change) => {
       this.advance();
-      for (const session of this.sessions) session.invalidate(tables);
+      const matched = this.matchScratch;
+      matched.clear();
+      this.subscriptionIndex.match(change, matched);
+      const affected = this.affectedScratch;
+      affected.clear();
+      for (const entry of matched) {
+        let ids = affected.get(entry.session);
+        if (!ids) {
+          ids = [];
+          affected.set(entry.session, ids);
+        }
+        ids.push(entry.queryId);
+      }
+      for (const [session, queryIds] of affected) {
+        session.invalidateMatched(change, queryIds);
+      }
+      if (this.inFlightSessions.size > 0) {
+        for (const session of this.inFlightSessions) {
+          if (!affected.has(session)) session.invalidateInFlight(change);
+        }
+      }
+      matched.clear();
+      affected.clear();
     });
   }
 
@@ -137,9 +182,33 @@ export class SyncServer {
   }
 
   connect(socket: SyncSocket): SyncSession {
-    const session = new SyncSession(this, socket, () => this.sessions.delete(session));
+    const session = new SyncSession(this, socket, () => {
+      this.sessions.delete(session);
+      this.inFlightSessions.delete(session);
+    });
     this.sessions.add(session);
     return session;
+  }
+
+  /** Updates the inverted subscription index when a query finishes running. */
+  updateSubscription(entry: SubEntry, reads: ReadSet): void {
+    this.subscriptionIndex.update(entry, reads);
+  }
+
+  /** Removes a query from the inverted subscription index on unsubscribe or disconnect. */
+  deleteSubscription(entry: SubEntry): void {
+    this.subscriptionIndex.delete(entry);
+  }
+
+  /** Tracks sessions whose query read sets are currently in flux inside `rerun`. */
+  setSessionInFlight(session: SyncSession, active: boolean): void {
+    if (active) this.inFlightSessions.add(session);
+    else this.inFlightSessions.delete(session);
+  }
+
+  /** Bucket counts of the server's inverted subscription index, for diagnostics and tests. */
+  subscriptionStats(): SubscriptionIndexStats {
+    return this.subscriptionIndex.stats();
   }
 
   /** Sends a protocol Ping to every client. Convex clients reconnect after 60 s of silence. */
@@ -157,8 +226,12 @@ export class SyncSession {
   private identity: Identity = null;
   private readonly queries = new Map<number, Subscription>();
   private chain: Promise<void> = Promise.resolve();
-  /** Tables written since the last refresh; null when no refresh is queued. */
-  private stale: Set<string> | null = null;
+  /** Query IDs matched directly by the inverted subscription index while idle. */
+  private dirtyQueryIds: Set<number> | null = null;
+  /** Changes committed while a query rerun was in flight; null otherwise. */
+  private stale: MutableCommitChange | null = null;
+  private refreshQueued = false;
+  private inFlight = false;
   /**
    * Set after a mutation response. The client resolves a mutation only when a Transition arrives
    * after its response, so the next refresh sends one even if no query changed.
@@ -182,19 +255,63 @@ export class SyncSession {
   }
 
   close(): void {
+    if (this.closed) return;
     this.closed = true;
+    this.stale = null;
+    this.dirtyQueryIds = null;
+    this.refreshQueued = false;
+    this.setInFlight(false);
+    for (const sub of this.queries.values()) {
+      this.server.deleteSubscription(sub.entry);
+    }
+    this.queries.clear();
     this.onClose();
   }
 
-  /** Called after each commit with the tables it wrote. */
-  invalidate(tables: ReadonlySet<string>): void {
-    if (this.closed) return;
+  private setInFlight(active: boolean): void {
+    if (this.inFlight === active) return;
+    this.inFlight = active;
+    this.server.setSessionInFlight(this, active);
+  }
+
+  private scheduleRefresh(): void {
+    if (this.refreshQueued || this.closed) return;
+    this.refreshQueued = true;
+    void this.enqueue(() => this.refresh());
+  }
+
+  private recordStale(change: CommitChange): void {
     if (this.stale) {
-      for (const t of tables) this.stale.add(t);
+      mergeCommitChange(this.stale, change);
       return;
     }
-    this.stale = new Set(tables);
-    void this.enqueue(() => this.refresh());
+    this.stale = cloneCommitChange(change);
+    this.scheduleRefresh();
+  }
+
+  /** Called by SyncServer when the inverted index matched one or more subscriptions. */
+  invalidateMatched(change: CommitChange, queryIds: readonly number[]): void {
+    if (this.closed) return;
+    if (this.inFlight) {
+      this.recordStale(change);
+      return;
+    }
+    let dirty = this.dirtyQueryIds;
+    if (!dirty) {
+      dirty = new Set<number>();
+      this.dirtyQueryIds = dirty;
+    }
+    for (let i = 0; i < queryIds.length; i++) dirty.add(queryIds[i]);
+    this.scheduleRefresh();
+  }
+
+  /**
+   * Called by SyncServer when a commit arrives while this session has a query rerun in flight,
+   * so read sets updated after the commit are still checked against it for strict serializability.
+   */
+  invalidateInFlight(change: CommitChange): void {
+    if (this.closed || !this.inFlight) return;
+    this.recordStale(change);
   }
 
   private enqueue(job: () => Promise<void>): Promise<void> {
@@ -226,29 +343,49 @@ export class SyncSession {
 
   // Runs the given subscriptions and returns a modification for each result that changed.
   private async rerun(ids: number[], always: boolean): Promise<Modification[]> {
-    const subs = ids.map((id) => [id, this.queries.get(id) as Subscription] as const);
-    const outcomes = await this.server.runtime.runQueries(
-      subs.map(([, s]) => ({ udfPath: s.udfPath, args: s.args })),
-      this.identity,
-    );
-    const mods: Modification[] = [];
-    subs.forEach(([id, sub], i) => {
-      const outcome = outcomes[i];
-      const mod = modificationFor(id, outcome);
-      const text = JSON.stringify(mod);
-      sub.reads = outcome.reads;
-      if (always || text !== sub.last) mods.push(mod);
-      sub.last = text;
-    });
-    return mods;
+    this.setInFlight(true);
+    try {
+      const subs = ids.map((id) => [id, this.queries.get(id) as Subscription] as const);
+      const outcomes = await this.server.runtime.runQueries(
+        subs.map(([, s]) => ({ udfPath: s.udfPath, args: s.args })),
+        this.identity,
+      );
+      if (this.closed) return [];
+      const mods: Modification[] = [];
+      subs.forEach(([id, sub], i) => {
+        const outcome = outcomes[i];
+        const mod = modificationFor(id, outcome);
+        const text = JSON.stringify(mod);
+        sub.reads = outcome.reads;
+        this.server.updateSubscription(sub.entry, sub.reads);
+        if (always || text !== sub.last) mods.push(mod);
+        sub.last = text;
+      });
+      return mods;
+    } finally {
+      this.setInFlight(false);
+    }
   }
 
   private async refresh(): Promise<void> {
-    const tables = this.stale ?? new Set<string>();
+    this.refreshQueued = false;
+    if (this.closed) return;
+    const dirty = this.dirtyQueryIds;
+    this.dirtyQueryIds = null;
+    const change = this.stale;
     this.stale = null;
-    const ids = [...this.queries]
-      .filter(([, s]) => [...s.reads].some((t) => tables.has(t)))
-      .map(([id]) => id);
+
+    const idSet = dirty ?? new Set<number>();
+    if (change && (change.tables.size > 0 || change.ids.size > 0)) {
+      for (const [id, sub] of this.queries) {
+        if (!idSet.has(id) && readSetOverlaps(sub.reads, change)) idSet.add(id);
+      }
+    }
+    const ids: number[] = [];
+    for (const id of idSet) {
+      if (this.queries.has(id)) ids.push(id);
+    }
+    if (ids.length === 0 && !this.owesTransition) return;
     const mods = ids.length ? await this.rerun(ids, false) : [];
     if (mods.length > 0 || this.owesTransition) this.transition(mods, {});
     this.owesTransition = false;
@@ -282,15 +419,22 @@ export class SyncSession {
     const removed: Modification[] = [];
     for (const m of msg.modifications) {
       if (m.type === "Add") {
+        const previous = this.queries.get(m.queryId);
+        if (previous) this.server.deleteSubscription(previous.entry);
         this.queries.set(m.queryId, {
           udfPath: m.udfPath,
           args: jsonToConvex(m.args[0] ?? {}),
-          reads: new Set(),
+          reads: createReadSet(),
           last: null,
+          entry: { session: this, queryId: m.queryId },
         });
         added.push(m.queryId);
       } else {
-        this.queries.delete(m.queryId);
+        const existing = this.queries.get(m.queryId);
+        if (existing) {
+          this.server.deleteSubscription(existing.entry);
+          this.queries.delete(m.queryId);
+        }
         removed.push({ type: "QueryRemoved", queryId: m.queryId });
       }
     }
@@ -338,7 +482,7 @@ export class SyncSession {
         logLines: [],
       });
       this.owesTransition = true;
-      this.invalidate(new Set());
+      this.scheduleRefresh();
     } catch (err) {
       this.send({
         type: "MutationResponse",

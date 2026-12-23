@@ -3,7 +3,6 @@ package cli
 import (
 	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,7 +15,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/klauspost/compress/gzip"
 )
 
 // maxUploadBytes is the control plane's upload limit (pipeline.MAX_UPLOAD_BYTES).
@@ -40,6 +42,30 @@ var appNameRule = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 // build output the build recreates, and macOS AppleDouble files that confuse nixpacks.
 var skippedNames = map[string]bool{"node_modules": true, ".git": true, "dist": true, ".turbo": true}
 
+// limitedBuffer bounds an in-memory archive to max bytes so packing fails fast
+// without growing unbounded RAM.
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.buf.Len()+len(p) > l.max {
+		return 0, fmt.Errorf("the source is larger than %d MiB", l.max>>20)
+	}
+	return l.buf.Write(p)
+}
+
+var packGzipPool = sync.Pool{
+	New: func() any {
+		gz, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			panic(err)
+		}
+		return gz
+	},
+}
+
 // packSource archives a directory as a gzipped tarball. A git repository is packed with
 // `git archive HEAD`, exactly the committed tree, so .gitignore holds by construction; anything
 // uncommitted is left out and the operator is told. Any other directory is packed here, skipping
@@ -54,9 +80,18 @@ func packSource(ctx context.Context, a *App, dir string) ([]byte, error) {
 			return a.RunGit(ctx, dir, []string{"archive", "--format=tar.gz", "HEAD"})
 		}
 	}
-	var out bytes.Buffer
-	gz := gzip.NewWriter(&out)
+	out := limitedBuffer{max: maxUploadBytes}
+	gz := packGzipPool.Get().(*gzip.Writer)
+	gz.Reset(&out)
+	cleanClose := false
+	defer func() {
+		gz.Reset(io.Discard)
+		if cleanClose {
+			packGzipPool.Put(gz)
+		}
+	}()
 	tw := tar.NewWriter(gz)
+	copyBuf := make([]byte, 64*1024)
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -100,14 +135,13 @@ func packSource(ctx context.Context, a *App, dir string) ([]byte, error) {
 			if err != nil {
 				return err
 			}
-			_, err = io.Copy(tw, f)
+			// Hide os.File's WriteTo so io.CopyBuffer reuses copyBuf instead of allocating a
+			// fresh 32 KiB buffer per file inside os.genericWriteTo.
+			_, err = io.CopyBuffer(tw, struct{ io.Reader }{f}, copyBuf)
 			_ = f.Close()
 			if err != nil {
 				return err
 			}
-		}
-		if out.Len() > maxUploadBytes {
-			return fmt.Errorf("the source is larger than %d MiB", maxUploadBytes>>20)
 		}
 		return nil
 	})
@@ -120,7 +154,8 @@ func packSource(ctx context.Context, a *App, dir string) ([]byte, error) {
 	if err := gz.Close(); err != nil {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	cleanClose = true
+	return out.buf.Bytes(), nil
 }
 
 type deploymentRow struct {
@@ -282,10 +317,16 @@ this deploy starts (<app>-<service>), and it never overrides another App's label
 	},
 }
 
+const (
+	deployPollInitial = 250 * time.Millisecond
+	deployPollMax     = 2 * time.Second
+)
+
 // followDeployment prints each stage of a run as it changes and ends with the run.
 func followDeployment(ctx context.Context, a *App, c *client, in invocation, id string) error {
 	start := a.Now()
 	last := ""
+	pollDelay := deployPollInitial
 	for {
 		body, err := c.do(ctx, http.MethodGet, "/deployments/"+url.PathEscape(id), nil)
 		if err != nil {
@@ -301,6 +342,7 @@ func followDeployment(ctx context.Context, a *App, c *client, in invocation, id 
 		if line := d.Stage + ": " + d.Detail; line != last {
 			_, _ = fmt.Fprintf(a.Stderr, "  %s\n", line)
 			last = line
+			pollDelay = deployPollInitial
 		}
 		if terminal(d.Stage) {
 			if in.format == formatJSON {
@@ -321,9 +363,10 @@ func followDeployment(ctx context.Context, a *App, c *client, in invocation, id 
 		if a.Now().Sub(start) > deployWait {
 			return fmt.Errorf("deployment %s is still %s after %s; follow it with erainfra deployments view %s", id, d.Stage, deployWait, id)
 		}
-		if err := a.sleep(ctx, 2*time.Second); err != nil {
+		if err := a.sleep(ctx, pollDelay); err != nil {
 			return err
 		}
+		pollDelay = min(pollDelay*2, deployPollMax)
 	}
 }
 

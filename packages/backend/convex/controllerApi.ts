@@ -3,6 +3,7 @@ import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
+import { insertAttempt } from "./attemptCounts";
 import { endIdleAttempt, finishRetirement, isRetiring, keepForJob } from "./attemptRetirement";
 import { releaseAttemptSlot } from "./attemptScheduler";
 import { deleteAttemptSecret } from "./attemptSecrets";
@@ -433,7 +434,8 @@ export const createAttempt = internalMutation({
       }
       throw new ConvexError("Runner name already belongs to another Attempt");
     }
-    const attemptId = await ctx.db.insert("attempts", {
+    const now = Date.now();
+    const attemptId = await insertAttempt(ctx, {
       profile: args.profile,
       executor: args.executor,
       imageRelease: args.imageRelease,
@@ -442,12 +444,12 @@ export const createAttempt = internalMutation({
       runnerName: args.runnerName,
       runnerId: args.runnerId,
       state: "pending",
-      createdAt: Date.now(),
+      createdAt: now,
     });
     await ctx.db.insert("attemptSecrets", {
       attemptId,
       jitConfig: args.encodedJITConfig,
-      createdAt: Date.now(),
+      createdAt: now,
     });
     await ctx.scheduler.runAfter(0, internal.attemptScheduler.tryAssign, {});
     return null;

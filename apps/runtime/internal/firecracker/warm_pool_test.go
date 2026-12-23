@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -182,10 +183,13 @@ func TestWarmPoolMetadataFailureDestroysSlotAndNeverReturnsIt(t *testing.T) {
 }
 
 func TestWarmPoolReduceRemoveAndShutdown(t *testing.T) {
+	var mu sync.Mutex
 	var created []*fakeWarmSlot
 	pool := newWarmPoolManager(func(context.Context, executor.Profile, uint64) (warmSlot, error) {
 		slot := newFakeWarmSlot()
+		mu.Lock()
 		created = append(created, slot)
+		mu.Unlock()
 		return slot, nil
 	})
 	if _, err := pool.Configure(t.Context(), testProfile(3)); err != nil {
@@ -665,5 +669,104 @@ func TestWarmPoolClaimAfterShutdownFails(t *testing.T) {
 	}
 	if _, err := pool.Claim(t.Context(), testAttempt()); err == nil || errors.Is(err, errWarmPoolMiss) {
 		t.Fatalf("claim after shutdown = %v, want a failure", err)
+	}
+}
+
+func TestWarmPoolReplenishesAndShutsDownConcurrentlyWithinTarget(t *testing.T) {
+	const (
+		target     = 8
+		bootDelay  = 50 * time.Millisecond
+		closeDelay = 250 * time.Millisecond
+	)
+	var (
+		mu             sync.Mutex
+		activeBoots    int
+		maxActiveBoots int
+		totalCreated   int
+	)
+	pool := newWarmPoolManager(func(context.Context, executor.Profile, uint64) (warmSlot, error) {
+		mu.Lock()
+		activeBoots++
+		if activeBoots > maxActiveBoots {
+			maxActiveBoots = activeBoots
+		}
+		totalCreated++
+		mu.Unlock()
+		time.Sleep(bootDelay)
+		mu.Lock()
+		activeBoots--
+		mu.Unlock()
+		return &slowWarmSlot{fakeWarmSlot: newFakeWarmSlot(), closeDelay: closeDelay}, nil
+	})
+
+	status, err := pool.Configure(t.Context(), testProfile(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWarmStatus(t, status, target, target, 0, true)
+	mu.Lock()
+	gotMax, gotTotal := maxActiveBoots, totalCreated
+	mu.Unlock()
+	if gotTotal != target {
+		t.Fatalf("totalCreated = %d, want exact target %d", gotTotal, target)
+	}
+	if gotMax < 4 {
+		t.Fatalf("maxActiveBoots = %d, expected concurrent warm boots", gotMax)
+	}
+
+	stopStart := time.Now()
+	if err := pool.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if stopElapsed := time.Since(stopStart); stopElapsed >= target*closeDelay/2 {
+		t.Fatalf("Shutdown(%d) took %v, expected parallel close well under serial %v", target, stopElapsed, target*closeDelay)
+	}
+}
+
+type slowWarmSlot struct {
+	*fakeWarmSlot
+	closeDelay time.Duration
+}
+
+func (s *slowWarmSlot) Close(ctx context.Context) error {
+	time.Sleep(s.closeDelay)
+	return s.fakeWarmSlot.Close(ctx)
+}
+
+func TestWarmPoolConcurrentSiblingSuccessDoesNotClearBatchBootError(t *testing.T) {
+	slot1Failed := make(chan struct{})
+	bootErr := errors.New("slot 1 disk full")
+	pool := newWarmPoolManager(func(_ context.Context, _ executor.Profile, id uint64) (warmSlot, error) {
+		if id == 1 {
+			defer close(slot1Failed)
+			return nil, bootErr
+		}
+		// Ensure slot 2 finishes strictly after slot 1 records its boot error.
+		<-slot1Failed
+		time.Sleep(10 * time.Millisecond)
+		return newFakeWarmSlot(), nil
+	})
+	defer func() { _ = pool.Shutdown(t.Context()) }()
+
+	status, err := pool.Configure(t.Context(), testProfile(2))
+	if err == nil || !errors.Is(err, bootErr) {
+		t.Fatalf("Configure error = %v, want %v", err, bootErr)
+	}
+	if status.Healthy {
+		t.Fatalf("Configure status = %+v, want Healthy == false", status)
+	}
+	if !strings.Contains(status.Detail, bootErr.Error()) {
+		t.Fatalf("Configure status.Detail = %q, want %q", status.Detail, bootErr.Error())
+	}
+
+	gotStatus := pool.Status(testProfile(2).Name)
+	if gotStatus.Healthy || !strings.Contains(gotStatus.Detail, bootErr.Error()) {
+		t.Fatalf("Status = %+v, want unhealthy with %q", gotStatus, bootErr.Error())
+	}
+
+	claimCtx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := pool.Claim(claimCtx, testAttempt()); err == nil || errors.Is(err, errWarmPoolMiss) || !strings.Contains(err.Error(), bootErr.Error()) {
+		t.Fatalf("Claim on partially-filled broken pool = %v, want immediate fail-closed error mentioning %q", err, bootErr.Error())
 	}
 }

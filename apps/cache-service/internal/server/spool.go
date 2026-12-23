@@ -42,6 +42,23 @@ func (value *flexInt64) UnmarshalJSON(body []byte) error {
 	return nil
 }
 
+// copyBufSize matches typical kernel pipe / socket chunks and avoids
+// per-request 32 KiB allocations across upload and download streaming paths.
+const copyBufSize = 128 << 10
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, copyBufSize)
+		return &buf
+	},
+}
+
+func copyBuffered(dst io.Writer, src io.Reader) (int64, error) {
+	bufp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufp)
+	return io.CopyBuffer(dst, src, *bufp)
+}
+
 // ErrEntryTooLarge is returned when a client sends more than the configured
 // per-entry ceiling.
 var ErrEntryTooLarge = errors.New("cache entry exceeds ERAINFRA_CACHE_MAX_ENTRY_BYTES")
@@ -98,7 +115,7 @@ func (r *reservation) writeAt(body io.Reader, offset int64) (int64, error) {
 	// between "exactly at the limit" and "over it", and without it a client
 	// sending exactly limit+1 bytes would be silently truncated to a corrupt
 	// entry rather than refused.
-	written, err := io.Copy(&fileOffsetWriter{file: file, offset: offset},
+	written, err := copyBuffered(&fileOffsetWriter{file: file, offset: offset},
 		io.LimitReader(body, r.limit-offset+1))
 	if err != nil {
 		return written, err
