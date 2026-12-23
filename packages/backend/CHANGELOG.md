@@ -1,5 +1,11 @@
 # @erainfra/backend
 
+## 0.2.0-rc.27
+
+### Minor Changes
+
+- [#411](https://github.com/Fanzzzd/erainfra/pull/411) [`df00d41`](https://github.com/Fanzzzd/erainfra/commit/df00d41003112c506c81bab9b89bd7ea089bb8b6) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - The control plane reads fewer rows for each heartbeat, assignment, route and metrics scrape. The self-hosted platform re-runs only the subscriptions a write touches.
+
 ## 0.2.0-rc.26
 
 No changes in this release.
