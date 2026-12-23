@@ -14,9 +14,10 @@
 //! and a refused stream simply discards them.
 
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,12 @@ pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 pub async fn write_header<W: AsyncWrite + Unpin>(w: &mut W, service: &str) -> io::Result<()> {
     let len =
         u16::try_from(service.len()).map_err(|_| io::Error::other("service name too long"))?;
+    if service.len() <= 64 {
+        let mut buf = [0u8; 2 + 64];
+        buf[..2].copy_from_slice(&len.to_be_bytes());
+        buf[2..2 + service.len()].copy_from_slice(service.as_bytes());
+        return w.write_all(&buf[..2 + service.len()]).await;
+    }
     let mut buf = Vec::with_capacity(2 + service.len());
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(service.as_bytes());
@@ -59,19 +66,33 @@ pub async fn read_header<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<String> 
             "bad service name length",
         ));
     }
-    let mut name = vec![0u8; len];
-    r.read_exact(&mut name).await?;
-    String::from_utf8(name)
+    let mut name = [0u8; 64];
+    r.read_exact(&mut name[..len]).await?;
+    std::str::from_utf8(&name[..len])
+        .map(str::to_owned)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "service name is not UTF-8"))
 }
 
+/// Zero-sized marker aligning the next field in a `#[repr(C)]` struct onto its own cache line.
+/// 128 bytes covers both 64-byte x86_64 and 128-byte arm64 cache lines.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct CacheLineAlign;
+
 /// Byte and connection counters for one link or exposure, reported by `status`.
+///
+/// `bytes_sent` and `bytes_received` sit on separate cache lines so bidirectional pumps running on
+/// different cores do not bounce a shared cache line on every chunk.
+#[repr(C)]
 #[derive(Debug, Default)]
 pub struct Counters {
+    _align_sent: CacheLineAlign,
     /// Bytes sent into the mesh (towards the peer).
     pub bytes_sent: AtomicU64,
+    _align_recv: CacheLineAlign,
     /// Bytes received from the mesh (from the peer).
     pub bytes_received: AtomicU64,
+    _align_conn: CacheLineAlign,
     pub connections_active: AtomicU64,
     pub connections_total: AtomicU64,
     pub connections_refused: AtomicU64,
@@ -107,35 +128,100 @@ impl Drop for ActiveGuard {
 }
 
 struct Activity {
-    start: Instant,
-    last_ms: AtomicU64,
+    active: AtomicBool,
 }
 
 impl Activity {
     fn new() -> Self {
         Self {
-            start: Instant::now(),
-            last_ms: AtomicU64::new(0),
+            active: AtomicBool::new(false),
         }
     }
+
+    #[inline]
     fn touch(&self) {
-        let ms = self.start.elapsed().as_millis() as u64;
-        self.last_ms.store(ms, Ordering::Relaxed);
+        // Skip the atomic store when already marked active in this watchdog window, avoiding
+        // cross-core cache-line writes and clock syscalls in the hot pump loop.
+        if !self.active.load(Ordering::Relaxed) {
+            self.active.store(true, Ordering::Relaxed);
+        }
     }
-    fn idle_for(&self) -> Duration {
-        let now = self.start.elapsed().as_millis() as u64;
-        Duration::from_millis(now.saturating_sub(self.last_ms.load(Ordering::Relaxed)))
+
+    fn take_active(&self) -> bool {
+        self.active.swap(false, Ordering::Relaxed)
     }
 }
 
-const PUMP_BUFFER: usize = 64 * 1024;
+const PUMP_BUFFER: usize = 128 * 1024;
+const BUFFER_POOL_CAP: usize = 64;
+
+struct BufferPool {
+    buffers: Mutex<Vec<Box<[u8]>>>,
+}
+
+impl BufferPool {
+    const fn new() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn checkout(&'static self) -> PooledBuf {
+        let buf = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| vec![0u8; PUMP_BUFFER].into_boxed_slice());
+        PooledBuf {
+            buf: Some(buf),
+            pool: self,
+        }
+    }
+
+    fn checkin(&self, buf: Box<[u8]>) {
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < BUFFER_POOL_CAP {
+            guard.push(buf);
+        }
+    }
+}
+
+static PUMP_POOL: BufferPool = BufferPool::new();
+
+struct PooledBuf {
+    buf: Option<Box<[u8]>>,
+    pool: &'static BufferPool,
+}
+
+impl Deref for PooledBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.buf.as_deref().expect("pooled buffer present")
+    }
+}
+
+impl DerefMut for PooledBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.buf.as_deref_mut().expect("pooled buffer present")
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            self.pool.checkin(buf);
+        }
+    }
+}
 
 async fn pump<R, W>(mut r: R, mut w: W, counter: &AtomicU64, activity: &Activity) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; PUMP_BUFFER];
+    let mut buf = PUMP_POOL.checkout();
     loop {
         let n = r.read(&mut buf).await?;
         if n == 0 {
@@ -171,9 +257,12 @@ where
     let both = async { tokio::try_join!(up, down).map(|_| ()) };
     let watchdog = async {
         let tick = (idle / 4).clamp(Duration::from_millis(50), Duration::from_secs(30));
+        let mut last_active = Instant::now();
         loop {
             tokio::time::sleep(tick).await;
-            if activity.idle_for() >= idle {
+            if activity.take_active() {
+                last_active = Instant::now();
+            } else if last_active.elapsed() >= idle {
                 return io::Error::new(io::ErrorKind::TimedOut, "idle timeout");
             }
         }
@@ -241,5 +330,65 @@ impl<R: AsyncRead + Unpin> AsyncRead for StatusGate<R> {
             self.passed = true;
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counters_separate_hot_byte_atomics_by_cache_line() {
+        let sent = std::mem::offset_of!(Counters, bytes_sent);
+        let recv = std::mem::offset_of!(Counters, bytes_received);
+        let conn = std::mem::offset_of!(Counters, connections_active);
+        assert!(
+            recv - sent >= 128,
+            "bytes_sent={sent}, bytes_received={recv}"
+        );
+        assert!(
+            conn - recv >= 128,
+            "bytes_received={recv}, connections_active={conn}"
+        );
+    }
+
+    #[test]
+    fn buffer_pool_reuses_and_caps_buffers() {
+        static TEST_POOL: BufferPool = BufferPool::new();
+        let first_ptr = {
+            let b = TEST_POOL.checkout();
+            assert_eq!(b.len(), PUMP_BUFFER);
+            b.as_ptr() as usize
+        };
+        let second_ptr = {
+            let b = TEST_POOL.checkout();
+            b.as_ptr() as usize
+        };
+        assert_eq!(first_ptr, second_ptr, "checked-in buffer should be reused");
+
+        let checked_out: Vec<_> = (0..BUFFER_POOL_CAP + 8)
+            .map(|_| TEST_POOL.checkout())
+            .collect();
+        drop(checked_out);
+        assert_eq!(
+            TEST_POOL.buffers.lock().unwrap().len(),
+            BUFFER_POOL_CAP,
+            "pool size must stay bounded"
+        );
+    }
+
+    #[tokio::test]
+    async fn header_round_trip() {
+        let mut wire = Vec::new();
+        write_header(&mut wire, "pg-main_1.x").await.unwrap();
+        let mut slice: &[u8] = &wire;
+        assert_eq!(read_header(&mut slice).await.unwrap(), "pg-main_1.x");
+        assert!(slice.is_empty());
+
+        let max_name = "a".repeat(64);
+        wire.clear();
+        write_header(&mut wire, &max_name).await.unwrap();
+        let mut slice: &[u8] = &wire;
+        assert_eq!(read_header(&mut slice).await.unwrap(), max_name);
     }
 }

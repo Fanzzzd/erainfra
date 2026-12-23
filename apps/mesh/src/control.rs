@@ -24,6 +24,7 @@ where
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut buf = Vec::new();
+    let mut out = Vec::new();
     loop {
         buf.clear();
         let n = match (&mut reader)
@@ -59,7 +60,8 @@ where
                 Err(_) => Response::err(None, ApiError::bad_request("request is not UTF-8")),
             }
         };
-        let mut out = serde_json::to_vec(&response).expect("response serializes");
+        out.clear();
+        serde_json::to_writer(&mut out, &response).expect("response serializes");
         out.push(b'\n');
         if write.write_all(&out).await.is_err() || write.flush().await.is_err() {
             return;
