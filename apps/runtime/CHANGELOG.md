@@ -1,5 +1,21 @@
 # @erainfra/runtime
 
+## 0.2.0-rc.27
+
+### Minor Changes
+
+- [#411](https://github.com/Fanzzzd/erainfra/pull/411) [`df00d41`](https://github.com/Fanzzzd/erainfra/commit/df00d41003112c506c81bab9b89bd7ea089bb8b6) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - The cache service answers misses, batch queries and Go cache requests with parallel store calls, and shares one store read between concurrent requests for the same entry.
+
+- [#411](https://github.com/Fanzzzd/erainfra/pull/411) [`df00d41`](https://github.com/Fanzzzd/erainfra/commit/df00d41003112c506c81bab9b89bd7ea089bb8b6) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - The runtime can back guest memory with 2 MiB huge pages (`RC_HUGEPAGES=auto|2m|off`), places each guest on one NUMA node and on whole physical cores where they are free, and gives guests a VirtIO entropy device. The host provisioner tunes the network, memory and thin-pool device queues, and takes `--transparent-hugepages`, `--hugepages-gib` and `--cpu-governor`; each leaves the host as it is when unset. Without `--hugepages-gib` no memory is reserved. `--uninstall` removes every setting it wrote.
+
+- [#411](https://github.com/Fanzzzd/erainfra/pull/411) [`df00d41`](https://github.com/Fanzzzd/erainfra/commit/df00d41003112c506c81bab9b89bd7ea089bb8b6) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A claimed warm guest starts its job sooner. The guest receives its claim within milliseconds, adds the cache proxy's certificate to the trust store directly instead of running `update-ca-certificates`, and runs its independent setup steps in parallel.
+
+- [#411](https://github.com/Fanzzzd/erainfra/pull/411) [`df00d41`](https://github.com/Fanzzzd/erainfra/commit/df00d41003112c506c81bab9b89bd7ea089bb8b6) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - `/install --role worker-host --update` replaces the Firecracker runtime on a provisioned Worker in one command. It checks the new network policy against the host first, waits for running jobs, keeps every host setting, and rolls back a runtime that fails readiness. Re-provisioning a host also skips CNI plugins that are already at the pinned version.
+
+### Patch Changes
+
+- [#411](https://github.com/Fanzzzd/erainfra/pull/411) [`df00d41`](https://github.com/Fanzzzd/erainfra/commit/df00d41003112c506c81bab9b89bd7ea089bb8b6) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - EraInfra builds with Go 1.27.5 and `golang.org/x/net` 0.64.0, and the Node mesh updates `curve25519-dalek`, `serde_json` and `url`. These releases fix published security advisories in the versions used before.
+
 ## 0.2.0-rc.26
 
 ### Patch Changes

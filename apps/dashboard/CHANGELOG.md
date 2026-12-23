@@ -1,5 +1,16 @@
 # @erainfra/dashboard
 
+## 0.2.0-rc.27
+
+### Minor Changes
+
+- [#411](https://github.com/Fanzzzd/erainfra/pull/411) [`df00d41`](https://github.com/Fanzzzd/erainfra/commit/df00d41003112c506c81bab9b89bd7ea089bb8b6) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - The dashboard loads about half the JavaScript on first open, and counts today's runs from 15-minute buckets instead of loading the Attempts. A count that reaches its read limit is shown as a lower bound.
+
+### Patch Changes
+
+- Updated dependencies [[`df00d41`](https://github.com/Fanzzzd/erainfra/commit/df00d41003112c506c81bab9b89bd7ea089bb8b6)]:
+  - @erainfra/backend@0.2.0-rc.27
+
 ## 0.2.0-rc.26
 
 ### Patch Changes
