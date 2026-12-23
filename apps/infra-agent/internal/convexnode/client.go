@@ -194,24 +194,24 @@ type Client struct {
 	regMu      sync.Mutex
 	registered registration
 
-	// stateMu guards nodeID, lastHeartbeat, blocked, sentBlocked and legacyHeartbeat so the
-	// independent heartbeat ticker and concurrent command workers never race.
+	// stateMu guards nodeID, lastHeartbeat, blocked, pollBlocked, workerBlocked, sentBlocked and
+	// legacyHeartbeat so the independent heartbeat ticker and concurrent command workers never race.
 	stateMu sync.Mutex
 	// hbOpMu serializes heartbeat HTTP exchanges.
 	hbOpMu sync.Mutex
 	// sweepMu guards lastSweep, lastForcedSweep and serializes journal sweeps.
 	sweepMu sync.Mutex
-	// stepLogMu guards stepLog updates from async workers in Run.
+	// stepLogMu guards stepLog and workerLog updates in Run.
 	stepLogMu sync.Mutex
 
-	// blocked is why the last command step failed, as a fixed code the heartbeat carries; ""
-	// after a step that succeeded. sentBlocked is what the last heartbeat said.
-	blocked, sentBlocked string
+	// blocked is the effective reason commands are blocked, derived from pollBlocked,
+	// workerBlocked, and journal fullness; sentBlocked is what the last heartbeat said.
+	blocked, pollBlocked, workerBlocked, sentBlocked string
 	// legacyHeartbeat is set when Convex predates the heartbeat's command health fields.
 	legacyHeartbeat bool
 	// lastSweep and lastForcedSweep pace the journal status sweep (sweepJournal).
 	lastSweep, lastForcedSweep time.Time
-	stepLog                    stepLog
+	stepLog, workerLog         stepLog
 
 	// Per-App serialization locks for mutating commands; non-mutating spec/logs bypass this.
 	appLocksMu sync.Mutex
@@ -399,8 +399,40 @@ func (c *Client) Step(ctx context.Context) (bool, error) {
 
 func (c *Client) setBlocked(reason string) {
 	c.stateMu.Lock()
+	c.pollBlocked = reason
+	c.workerBlocked = ""
 	c.blocked = reason
 	c.stateMu.Unlock()
+}
+
+func (c *Client) setPollBlocked(reason string) {
+	c.stateMu.Lock()
+	c.pollBlocked = reason
+	c.syncBlockedLocked()
+	c.stateMu.Unlock()
+}
+
+func (c *Client) setWorkerBlocked(reason string) {
+	c.stateMu.Lock()
+	c.workerBlocked = reason
+	c.syncBlockedLocked()
+	c.stateMu.Unlock()
+}
+
+func (c *Client) syncBlockedLocked() {
+	if c.workerBlocked == blockedJournalFull && !c.journal.full() {
+		c.workerBlocked = ""
+	}
+	switch {
+	case c.pollBlocked != "":
+		c.blocked = c.pollBlocked
+	case c.workerBlocked != "":
+		c.blocked = c.workerBlocked
+	case c.journal.full():
+		c.blocked = blockedJournalFull
+	default:
+		c.blocked = ""
+	}
 }
 
 func (c *Client) heartbeatInterval() time.Duration {
@@ -721,16 +753,19 @@ func (c *Client) dispatchAsync(ctx context.Context, cmds []pendingCommand) bool 
 			if errors.As(err, &status) && status.status == http.StatusConflict {
 				return
 			}
-			c.setBlocked(c.commandsBlocked(err))
+			c.setWorkerBlocked(blockedReason(err))
 			c.stepLogMu.Lock()
-			c.stepLog.observe(c.now(), err, c.logf)
+			c.workerLog.observe(c.now(), err, c.logf)
 			c.stepLogMu.Unlock()
 		}(cmd, slots)
 	}
 	return dispatched
 }
 
-func (c *Client) acquireLock(ctx context.Context, key string) (func(), error) {
+// acquireLockWithClaim acquires the per-App serialization lock while renewing the Convex command
+// claim on RenewInterval. If renewal fails or ctx cancels while waiting, it releases any lock won
+// in a select race and returns the error before the caller writes "accepted" to the journal.
+func (c *Client) acquireLockWithClaim(ctx context.Context, claim commandClaim, key string) (func(), error) {
 	if key == "" {
 		return func() {}, nil
 	}
@@ -744,12 +779,57 @@ func (c *Client) acquireLock(ctx context.Context, key string) (func(), error) {
 		c.appLocks[key] = ch
 	}
 	c.appLocksMu.Unlock()
+
 	select {
 	case ch <- struct{}{}:
 		return func() { <-ch }, nil
+	default:
+	}
+
+	renewCtx, cancelRenew := context.WithCancel(ctx)
+	lostLease := make(chan struct{})
+	stopped := make(chan struct{})
+	var renewErr error
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(c.RenewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				if err := c.request(renewCtx, "POST", "commands/renew", claim, nil); err != nil {
+					if renewCtx.Err() == nil {
+						renewErr = err
+						close(lostLease)
+					}
+					return
+				}
+			}
+		}
+	}()
+
+	acquired := false
+	select {
+	case ch <- struct{}{}:
+		acquired = true
+	case <-lostLease:
 	case <-ctx.Done():
+	}
+	cancelRenew()
+	<-stopped
+
+	if renewErr != nil {
+		if acquired {
+			<-ch
+		}
+		return nil, renewErr
+	}
+	if !acquired {
 		return nil, ctx.Err()
 	}
+	return func() { <-ch }, nil
 }
 
 func payloadLockKey(p Payload) string {
@@ -908,7 +988,7 @@ func (c *Client) execute(ctx context.Context, cmd pendingCommand) error {
 		if payload.Kind != cmd.Kind {
 			return errors.New("command kind mismatch")
 		}
-		unlock, err := c.acquireLock(ctx, payloadLockKey(payload))
+		unlock, err := c.acquireLockWithClaim(ctx, claim, payloadLockKey(payload))
 		if err != nil {
 			return err
 		}
@@ -1096,7 +1176,7 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		var hb heartbeatError
 		if !errors.As(err, &hb) {
-			c.setBlocked(c.commandsBlocked(err))
+			c.setPollBlocked(blockedReason(err))
 		}
 		// Errors never carry response bodies or payloads, so they are safe to log. Cached journal
 		// outcomes survive a control network outage; reclaiming a command only uploads that

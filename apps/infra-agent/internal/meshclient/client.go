@@ -124,22 +124,35 @@ func (c *Client) Close() error {
 	return firstErr
 }
 
-func (c *Client) getConn(ctx context.Context) (*pooledConn, bool, error) {
+func (c *Client) popConn() *pooledConn {
 	c.poolMu.Lock()
+	defer c.poolMu.Unlock()
 	if n := len(c.idle); n > 0 {
 		pc := c.idle[n-1]
 		c.idle[n-1] = nil
 		c.idle = c.idle[:n-1]
-		c.poolMu.Unlock()
-		return pc, true, nil
+		return pc
 	}
+	return nil
+}
+
+func (c *Client) drainIdle() {
+	c.poolMu.Lock()
+	idle := c.idle
+	c.idle = nil
 	c.poolMu.Unlock()
+	for _, pc := range idle {
+		_ = pc.conn.Close()
+	}
+}
+
+func (c *Client) dialConn(ctx context.Context) (*pooledConn, error) {
 	conn, err := c.Dial(ctx, c.Socket)
 	if err != nil {
-		return nil, false, fmt.Errorf("mesh socket unavailable: %w", err)
+		return nil, fmt.Errorf("mesh socket unavailable: %w", err)
 	}
 	lr := &io.LimitedReader{R: conn, N: MaxMessage + 1}
-	return &pooledConn{conn: conn, lr: lr, br: bufio.NewReaderSize(lr, 4096)}, false, nil
+	return &pooledConn{conn: conn, lr: lr, br: bufio.NewReaderSize(lr, 4096)}, nil
 }
 
 func (c *Client) putConn(pc *pooledConn) {
@@ -180,14 +193,25 @@ func (c *Client) call(ctx context.Context, op string, req rpcRequest, out any) e
 
 	var line []byte
 	for attempt := 0; attempt < 2; attempt++ {
-		pc, reused, err := c.getConn(ctx)
-		if err != nil {
-			return err
+		var pc *pooledConn
+		reused := false
+		if attempt == 0 {
+			if pc = c.popConn(); pc != nil {
+				reused = true
+			}
+		}
+		if pc == nil {
+			var dialErr error
+			pc, dialErr = c.dialConn(ctx)
+			if dialErr != nil {
+				return dialErr
+			}
 		}
 		deadline, _ := ctx.Deadline()
 		if err := pc.conn.SetDeadline(deadline); err != nil {
 			_ = pc.conn.Close()
 			if reused && ctx.Err() == nil {
+				c.drainIdle()
 				continue
 			}
 			return fmt.Errorf("mesh deadline: %w", err)
@@ -211,6 +235,7 @@ func (c *Client) call(ctx context.Context, op string, req rpcRequest, out any) e
 			stop()
 			_ = pc.conn.Close()
 			if reused && ctx.Err() == nil {
+				c.drainIdle()
 				continue
 			}
 			if errors.Is(writeErr, io.ErrShortWrite) {
@@ -229,11 +254,12 @@ func (c *Client) call(ctx context.Context, op string, req rpcRequest, out any) e
 		if readErr != nil {
 			_ = pc.conn.Close()
 			if reused && len(line) == 0 && ctx.Err() == nil {
+				c.drainIdle()
 				continue
 			}
 			return fmt.Errorf("mesh response read: %w", readErr)
 		}
-		if stopped && pc.conn.SetDeadline(time.Time{}) == nil {
+		if stopped && pc.br.Buffered() == 0 && pc.conn.SetDeadline(time.Time{}) == nil {
 			c.putConn(pc)
 		} else {
 			_ = pc.conn.Close()

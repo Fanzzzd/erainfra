@@ -277,6 +277,119 @@ func TestClientReusesPersistentConnAndRedialsOnEOF(t *testing.T) {
 	}
 }
 
+func TestClientDrainsMultipleStalePooledConnsAndGuardsBufferedBytes(t *testing.T) {
+	var mu sync.Mutex
+	var dials int
+	var serverConns []net.Conn
+	sendTrailing := false
+	release := make(chan struct{})
+	started := make(chan struct{}, 3)
+
+	c := New("multi-stale-test")
+	t.Cleanup(func() { _ = c.Close() })
+	c.Dial = func(context.Context, string) (net.Conn, error) {
+		a, b := net.Pipe()
+		mu.Lock()
+		dials++
+		d := dials
+		trailing := sendTrailing
+		serverConns = append(serverConns, b)
+		mu.Unlock()
+		go func() {
+			defer func() { _ = b.Close() }()
+			br := bufio.NewReader(b)
+			for {
+				line, err := br.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				if d <= 3 {
+					started <- struct{}{}
+					<-release
+				}
+				var req map[string]any
+				if json.Unmarshal(line, &req) != nil {
+					return
+				}
+				resp, _ := json.Marshal(map[string]any{"v": 1, "id": req["id"], "ok": true, "result": testStatus()})
+				resp = append(resp, '\n')
+				if trailing {
+					resp = append(resp, []byte("trailing-garbage\n")...)
+				}
+				if _, err := b.Write(resp); err != nil {
+					return
+				}
+			}
+		}()
+		return a, nil
+	}
+
+	// Run 3 concurrent calls so 3 idle conns land in c.idle.
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := c.Status(t.Context())
+			errs <- err
+		}()
+	}
+	for range 3 {
+		<-started
+	}
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Status: %v", err)
+		}
+	}
+
+	// Close all 3 server-side conns (simulating a sidecar restart with 3 stale idle conns).
+	mu.Lock()
+	for _, sc := range serverConns {
+		_ = sc.Close()
+	}
+	mu.Unlock()
+
+	// Next call must drain stale idle conns and succeed on a single fresh dial.
+	if _, err := c.Status(t.Context()); err != nil {
+		t.Fatalf("Status after 3 stale idle conns: %v", err)
+	}
+	mu.Lock()
+	if dials != 4 {
+		mu.Unlock()
+		t.Fatalf("dials after draining 3 stale conns = %d, want 4", dials)
+	}
+	// Now verify a response with trailing buffered bytes is not returned to the pool.
+	sendTrailing = true
+	for _, sc := range serverConns {
+		_ = sc.Close()
+	}
+	mu.Unlock()
+
+	if _, err := c.Status(t.Context()); err != nil {
+		t.Fatalf("Status with trailing bytes: %v", err)
+	}
+	mu.Lock()
+	sendTrailing = false
+	dialsAfterTrailing := dials
+	mu.Unlock()
+
+	// Because pc.br.Buffered() > 0, that conn was closed instead of pooled; next call must redial cleanly.
+	if _, err := c.Status(t.Context()); err != nil {
+		t.Fatalf("Status after trailing-bytes conn discarded: %v", err)
+	}
+	mu.Lock()
+	if dials != dialsAfterTrailing+1 {
+		mu.Unlock()
+		t.Fatalf("dials = %d, want %d (buffered-bytes conn must not be pooled)", dials, dialsAfterTrailing+1)
+	}
+	mu.Unlock()
+}
+
 func TestReconcileSkipsUnchangedExposuresAndLinks(t *testing.T) {
 	var ops []string
 	var maxConn uint32 = 256
