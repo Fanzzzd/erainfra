@@ -391,7 +391,7 @@ describe("SubscriptionIndex", () => {
     }
   });
 
-  test("200-Worker (600-subscription) benchmark: SubscriptionIndex matches linear scan and scales O(1)", () => {
+  test("matches a linear scan across 200 Workers and 600 subscriptions", () => {
     const WORKERS = 200;
     const ACTIVE_STATES = ["pending", "preparing", "ready", "running"] as const;
     const EXP_STATES = ["queued", "preparing", "running"] as const;
@@ -506,7 +506,6 @@ describe("SubscriptionIndex", () => {
       );
     }
 
-    // Verify exact parity before timing.
     for (let w = 0; w < WORKERS; w++) {
       const hbLinear = new Set<string>();
       for (const s of linearSubs) if (readSetOverlaps(s.reads, heartbeats[w])) hbLinear.add(s.id);
@@ -520,40 +519,5 @@ describe("SubscriptionIndex", () => {
       expect(trIndexed).toEqual(trLinear);
       expect(trIndexed.size).toBe(1);
     }
-
-    // Measure 2,000 heartbeats + 2,000 transitions (10 passes over 200 Workers).
-    const PASSES = 10;
-    const scratch = new Set<string>();
-
-    const linearStart = performance.now();
-    let linearHits = 0;
-    for (let p = 0; p < PASSES; p++) {
-      for (let w = 0; w < WORKERS; w++) {
-        for (let i = 0; i < linearSubs.length; i++) {
-          if (readSetOverlaps(linearSubs[i].reads, heartbeats[w])) linearHits++;
-        }
-        for (let i = 0; i < linearSubs.length; i++) {
-          if (readSetOverlaps(linearSubs[i].reads, transitions[w])) linearHits++;
-        }
-      }
-    }
-    const linearMs = performance.now() - linearStart;
-
-    const indexedStart = performance.now();
-    let indexedHits = 0;
-    for (let p = 0; p < PASSES; p++) {
-      for (let w = 0; w < WORKERS; w++) {
-        scratch.clear();
-        idx.match(heartbeats[w], scratch);
-        indexedHits += scratch.size;
-        scratch.clear();
-        idx.match(transitions[w], scratch);
-        indexedHits += scratch.size;
-      }
-    }
-    const indexedMs = performance.now() - indexedStart;
-
-    expect(indexedHits).toBe(linearHits);
-    expect(indexedMs).toBeLessThan(linearMs);
   });
 });

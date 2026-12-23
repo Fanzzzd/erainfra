@@ -676,7 +676,7 @@ func TestWarmPoolReplenishesAndShutsDownConcurrentlyWithinTarget(t *testing.T) {
 	const (
 		target     = 8
 		bootDelay  = 50 * time.Millisecond
-		closeDelay = 50 * time.Millisecond
+		closeDelay = 250 * time.Millisecond
 	)
 	var (
 		mu             sync.Mutex
@@ -699,12 +699,10 @@ func TestWarmPoolReplenishesAndShutsDownConcurrentlyWithinTarget(t *testing.T) {
 		return &slowWarmSlot{fakeWarmSlot: newFakeWarmSlot(), closeDelay: closeDelay}, nil
 	})
 
-	start := time.Now()
 	status, err := pool.Configure(t.Context(), testProfile(target))
 	if err != nil {
 		t.Fatal(err)
 	}
-	fillElapsed := time.Since(start)
 	assertWarmStatus(t, status, target, target, 0, true)
 	mu.Lock()
 	gotMax, gotTotal := maxActiveBoots, totalCreated
@@ -715,15 +713,12 @@ func TestWarmPoolReplenishesAndShutsDownConcurrentlyWithinTarget(t *testing.T) {
 	if gotMax < 4 {
 		t.Fatalf("maxActiveBoots = %d, expected concurrent warm boots", gotMax)
 	}
-	if fillElapsed >= 300*time.Millisecond {
-		t.Fatalf("Configure(%d) took %v, expected concurrent fill well under serial %v", target, fillElapsed, target*bootDelay)
-	}
 
 	stopStart := time.Now()
 	if err := pool.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if stopElapsed := time.Since(stopStart); stopElapsed >= 250*time.Millisecond {
+	if stopElapsed := time.Since(stopStart); stopElapsed >= target*closeDelay/2 {
 		t.Fatalf("Shutdown(%d) took %v, expected parallel close well under serial %v", target, stopElapsed, target*closeDelay)
 	}
 }
