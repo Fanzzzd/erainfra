@@ -785,3 +785,104 @@ describe("host sysctls", () => {
     }
   });
 });
+
+describe("digest-pinned local image cache skip", () => {
+  it("skips docker pull when the exact @sha256: digest is already present locally", async () => {
+    const calls: string[][] = [];
+    const expectedArch = process.arch === "arm64" ? "arm64" : "amd64";
+    const result = await prepareProfile(
+      {
+        profile: "erainfra-2vcpu-docker",
+        executor: "docker",
+        imageRelease: `ghcr.io/fanzzzd/runner${DIGEST}`,
+        vcpus: 2,
+        memoryMiB: 4096,
+      },
+      {
+        hostCores: 8,
+        runCommand: async (file, args) => {
+          calls.push([file, ...args]);
+          if (args[0] === "info") return { exitCode: 0, stdout: "28.1.0\n", stderr: "" };
+          if (args[0] === "image" && args[1] === "inspect") {
+            return { exitCode: 0, stdout: `${expectedArch}\n`, stderr: "" };
+          }
+          throw new Error(`unexpected command: ${file} ${args.join(" ")}`);
+        },
+        runProbe: async () => ({
+          exitCode: 0,
+          stdout: "2\n2\n4096\n4294967296\n",
+          stderr: "",
+        }),
+      },
+    );
+    assert.equal(result.state, "ready", result.state === "failed" ? result.error : undefined);
+    assert.ok(!calls.some((args) => args[0] === "docker" && args[1] === "pull"));
+    assert.ok(
+      calls.some((args) => args[0] === "docker" && args[1] === "image" && args[2] === "inspect"),
+    );
+  });
+
+  it("runs docker pull when the exact @sha256: digest is missing locally", async () => {
+    const calls: string[][] = [];
+    const expectedArch = process.arch === "arm64" ? "arm64" : "amd64";
+    let pulled = false;
+    const result = await prepareProfile(
+      {
+        profile: "erainfra-2vcpu-docker",
+        executor: "docker",
+        imageRelease: `ghcr.io/fanzzzd/runner${DIGEST}`,
+        vcpus: 2,
+        memoryMiB: 4096,
+      },
+      {
+        hostCores: 8,
+        runCommand: async (file, args) => {
+          calls.push([file, ...args]);
+          if (args[0] === "info") return { exitCode: 0, stdout: "28.1.0\n", stderr: "" };
+          if (args[0] === "image" && args[1] === "inspect") {
+            return pulled
+              ? { exitCode: 0, stdout: `${expectedArch}\n`, stderr: "" }
+              : { exitCode: 1, stdout: "", stderr: "No such image" };
+          }
+          if (args[0] === "pull") {
+            pulled = true;
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          throw new Error(`unexpected command: ${file} ${args.join(" ")}`);
+        },
+        runProbe: async () => ({
+          exitCode: 0,
+          stdout: "2\n2\n4096\n4294967296\n",
+          stderr: "",
+        }),
+      },
+    );
+    assert.equal(result.state, "ready", result.state === "failed" ? result.error : undefined);
+    assert.ok(calls.some((args) => args[0] === "docker" && args[1] === "pull"));
+  });
+
+  it("skips tart pull when the exact @sha256: digest is already in tart list --quiet", async () => {
+    const image = `ghcr.io/cirruslabs/macos-sequoia-base${DIGEST}`;
+    const calls: string[][] = [];
+    const result = await prepareProfile(
+      {
+        profile: "erainfra-mac",
+        executor: "tart",
+        imageRelease: image,
+        vcpus: 4,
+        memoryMiB: 8192,
+      },
+      {
+        runCommand: async (file, args) => {
+          calls.push([file, ...args]);
+          if (args[0] === "--version") return { exitCode: 0, stdout: "2.24.0\n", stderr: "" };
+          if (args[0] === "list")
+            return { exitCode: 0, stdout: `other-vm\n${image}\n`, stderr: "" };
+          throw new Error(`unexpected command: ${file} ${args.join(" ")}`);
+        },
+      },
+    );
+    assert.equal(result.state, "ready", result.state === "failed" ? result.error : undefined);
+    assert.ok(!calls.some((args) => args[1] === "pull"));
+  });
+});

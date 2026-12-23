@@ -2,6 +2,7 @@ import { execa } from "execa";
 
 import { childEnvironment, runtimeBinary } from "./dual-env.ts";
 import type { ProfileSpec } from "./readiness.ts";
+import { callRuntimeSocket, resolveRuntimeSocket, RuntimeSocketError } from "./runtime-socket.ts";
 
 /**
  * Asks the Firecracker runtime to delete Image Releases no Profile of this Worker uses.
@@ -28,14 +29,35 @@ export type RunPrune = (
   keep: string[],
 ) => Promise<{ exitCode?: number; stdout: string; stderr: string }>;
 
-const runPrune: RunPrune = (keep) =>
-  execa(runtimeBinary(), ["prune-images"], {
+const runPrune: RunPrune = async (keep) => {
+  const socket = await resolveRuntimeSocket();
+  if (socket !== undefined) {
+    try {
+      const response = await callRuntimeSocket<Record<string, unknown>>(
+        socket,
+        "/v1/images/prune",
+        { keep },
+        10 * 60_000,
+      );
+      return { exitCode: 0, stdout: JSON.stringify(response), stderr: "" };
+    } catch (error) {
+      if (!(error instanceof RuntimeSocketError) || !error.fallbackEligible) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+  }
+  return execa(runtimeBinary(), ["prune-images"], {
     env: childEnvironment({}),
     input: JSON.stringify(keep),
     // The last delete waits for containerd's garbage collection of the freed layers.
     timeout: 10 * 60_000,
     reject: false,
   });
+};
 
 /**
  * Prunes once the interval has passed since lastPrunedAt. Returns the time to remember: now

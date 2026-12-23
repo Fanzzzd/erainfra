@@ -89,13 +89,19 @@ still_alive() {
 }
 
 # Polls for at most $2 seconds. Non-zero means $1 outlived that budget.
+# Fast initial 20ms polls catch clean exits promptly before stepping to 100ms.
 # shellcheck disable=SC2317,SC2329  # reached only from the EXIT trap, via reap
 await_exit() {
-  local target="$1" ticks=$(($2 * 10))
-  while [ "$ticks" -gt 0 ]; do
+  local target="$1" fast_ticks=10 slow_ticks=$(($2 * 10 - 2))
+  while [ "$fast_ticks" -gt 0 ]; do
+    still_alive "$target" || return 0
+    sleep 0.02
+    fast_ticks=$((fast_ticks - 1))
+  done
+  while [ "$slow_ticks" -gt 0 ]; do
     still_alive "$target" || return 0
     sleep 0.1
-    ticks=$((ticks - 1))
+    slow_ticks=$((slow_ticks - 1))
   done
   ! still_alive "$target"
 }
@@ -166,9 +172,14 @@ DOCKER_PID=$!
 
 if [ "$JOB_TIMEOUT_S" -gt 0 ]; then
   (
+    sleep_pid=""
+    trap 'if [ -n "$sleep_pid" ]; then kill -TERM "$sleep_pid" 2>/dev/null || true; fi; exit 0' TERM INT HUP
     remaining="$JOB_TIMEOUT_S"
     while [ "$remaining" -gt 0 ]; do
-      sleep 1
+      sleep 1 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || true
+      sleep_pid=""
       if ! kill -0 "$DOCKER_PID" 2>/dev/null; then
         exit 0
       fi
@@ -176,7 +187,7 @@ if [ "$JOB_TIMEOUT_S" -gt 0 ]; then
     done
     : >"$WORKDIR/timed-out"
     docker stop --time 30 "$RUNNER_NAME" >/dev/null 2>&1 || true
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   WATCHDOG_PID=$!
 fi
 

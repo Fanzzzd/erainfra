@@ -25,7 +25,7 @@ import {
 import { dualEnv } from "./dual-env.js";
 import { pruneImageReleases } from "./image-prune.js";
 import { startAttemptMetrics, type AttemptMetrics, type MetricsReport } from "./job-metrics.js";
-import { recoverFirecrackerOrphans } from "./orphan-recovery.js";
+import { hasRemovedLiveIds, recoverFirecrackerOrphans } from "./orphan-recovery.js";
 import {
   readEgressRecord,
   readRunnerExit,
@@ -46,6 +46,7 @@ import {
   removePreparedFirecrackerProfile,
   warmPoolCapacityError,
   type CoreLease,
+  type PreflightCallResult,
   type PublishedReadinessState,
   type ReadinessFacts,
   type ProfileSpec,
@@ -497,10 +498,6 @@ function liveFirecrackerIds() {
   return new Set([...latestLiveAttemptIds, ...latestLiveExperimentIds]);
 }
 
-function sameIds(left: ReadonlySet<string>, right: ReadonlySet<string>) {
-  return left.size === right.size && [...left].every((id) => right.has(id));
-}
-
 function requestRuntimeRecovery() {
   recoveryRevision += 1;
   void drainRuntimeRecovery();
@@ -666,73 +663,80 @@ async function refreshProfiles() {
           .filter((profile) => profile.executor === "firecracker")
           .map((profile) => profile.profile),
       );
-      for (const profile of preparedFirecrackerProfiles) {
-        if (currentFirecracker.has(profile)) continue;
-        await removePreparedFirecrackerProfile(profile);
-        preparedFirecrackerProfiles.delete(profile);
-      }
+      const removedFirecracker = [...preparedFirecrackerProfiles].filter(
+        (profile) => !currentFirecracker.has(profile),
+      );
+      await Promise.all(
+        removedFirecracker.map(async (profile) => {
+          await removePreparedFirecrackerProfile(profile);
+          preparedFirecrackerProfiles.delete(profile);
+        }),
+      );
       const poolCapacityError = warmPoolCapacityError(
         profiles,
         maxSlots,
         cpus().length,
         Math.floor(totalmem() / 1024 / 1024),
       );
-      const states: PublishedReadinessState[] = [];
-      for (const profile of profiles) {
-        const preparingDetail = `Checking ${profile.executor} and prewarming ${profile.imageRelease}`;
-        console.log(`${profile.profile} readiness: preparing; ${preparingDetail}`);
-        await client.mutation(reportReadiness, {
-          token: config.machineToken,
-          profile: profile.profile,
-          executor: profile.executor,
-          imageRelease: profile.imageRelease,
-          vcpus: profile.vcpus,
-          memoryMiB: profile.memoryMiB,
-          state: "preparing",
-          statusDetail: preparingDetail,
-        });
-        const blockedByPoolCapacity =
-          poolCapacityError !== undefined &&
-          profile.executor === "firecracker" &&
-          (profile.warmPool ?? 0) > 0;
-        const readiness = blockedByPoolCapacity
-          ? {
-              state: "failed" as const,
-              error: poolCapacityError,
-              isolation: "firecracker-microvm",
-              boundary: "guest-kernel" as const,
-              checks: [{ name: "warm-pool-capacity", passed: false, detail: poolCapacityError }],
-              cacheScope: "immutable-image",
-              cacheSharedWritable: false,
-            }
-          : await prepareProfile(profile, {
-              hostCores: cores.totalCores,
-              leaseCores: leaseCoresForProbe(profile.profile),
-            });
-        if (profile.executor === "firecracker" && !blockedByPoolCapacity) {
-          preparedFirecrackerProfiles.add(profile.profile);
-        }
-        const statusDetail =
-          readiness.state === "ready"
-            ? `Prepared the immutable Image Release and passed ${readiness.checks.length} readiness check(s)`
-            : "Readiness check failed; retrying in five minutes";
-        const reported = await client.mutation(reportReadiness, {
-          token: config.machineToken,
-          profile: profile.profile,
-          executor: profile.executor,
-          imageRelease: profile.imageRelease,
-          vcpus: profile.vcpus,
-          memoryMiB: profile.memoryMiB,
-          statusDetail,
-          ...readiness,
-        });
-        states.push(reported.state);
-        const failed = readiness.checks.filter((check) => !check.passed).map((c) => c.name);
-        console.log(
-          `${profile.profile} readiness: ${reported.state} (${readiness.isolation}, ${readiness.boundary})` +
-            (failed.length > 0 ? `; failed: ${failed.join(", ")}` : ""),
-        );
-      }
+      const firecrackerPreflightCache = new Map<string, Promise<PreflightCallResult>>();
+      const states = await Promise.all(
+        profiles.map(async (profile): Promise<PublishedReadinessState> => {
+          const preparingDetail = `Checking ${profile.executor} and prewarming ${profile.imageRelease}`;
+          console.log(`${profile.profile} readiness: preparing; ${preparingDetail}`);
+          await client.mutation(reportReadiness, {
+            token: config.machineToken,
+            profile: profile.profile,
+            executor: profile.executor,
+            imageRelease: profile.imageRelease,
+            vcpus: profile.vcpus,
+            memoryMiB: profile.memoryMiB,
+            state: "preparing",
+            statusDetail: preparingDetail,
+          });
+          const blockedByPoolCapacity =
+            poolCapacityError !== undefined &&
+            profile.executor === "firecracker" &&
+            (profile.warmPool ?? 0) > 0;
+          const readiness = blockedByPoolCapacity
+            ? {
+                state: "failed" as const,
+                error: poolCapacityError,
+                isolation: "firecracker-microvm",
+                boundary: "guest-kernel" as const,
+                checks: [{ name: "warm-pool-capacity", passed: false, detail: poolCapacityError }],
+                cacheScope: "immutable-image",
+                cacheSharedWritable: false,
+              }
+            : await prepareProfile(profile, {
+                hostCores: cores.totalCores,
+                leaseCores: leaseCoresForProbe(profile.profile),
+                firecrackerPreflightCache,
+              });
+          if (profile.executor === "firecracker" && !blockedByPoolCapacity) {
+            preparedFirecrackerProfiles.add(profile.profile);
+          }
+          const statusDetail =
+            readiness.state === "ready"
+              ? `Prepared the immutable Image Release and passed ${readiness.checks.length} readiness check(s)`
+              : "Readiness check failed; retrying in five minutes";
+          const reported = await client.mutation(reportReadiness, {
+            token: config.machineToken,
+            profile: profile.profile,
+            executor: profile.executor,
+            imageRelease: profile.imageRelease,
+            vcpus: profile.vcpus,
+            memoryMiB: profile.memoryMiB,
+            statusDetail,
+            ...readiness,
+          });
+          const failed = readiness.checks.filter((check) => !check.passed).map((c) => c.name);
+          console.log(
+            `${profile.profile} readiness: ${reported.state} (${readiness.isolation}, ${readiness.boundary})` +
+              (failed.length > 0 ? `; failed: ${failed.join(", ")}` : ""),
+          );
+          return reported.state;
+        }),
+      );
       nextRefreshMs = readinessRefreshDelay(
         states,
         profiles.some(
@@ -793,13 +797,13 @@ const unsubscribeAttempts = client.onUpdate(
   (result) => {
     maxSlots = result.maxSlots;
     const nextLiveAttemptIds = new Set(result.liveAttemptIds);
-    const liveSetChanged = !sameIds(latestLiveAttemptIds, nextLiveAttemptIds);
+    const liveSetShrunk = hasRemovedLiveIds(latestLiveAttemptIds, nextLiveAttemptIds);
     latestLiveAttemptIds = nextLiveAttemptIds;
     reconcileWithServer("attempt", result.liveAttemptIds);
     for (const attempt of result.attempts) {
       enqueue({ kind: "attempt", id: attempt.attemptId, runnerName: attempt.runnerName });
     }
-    if (liveSetChanged) requestRuntimeRecovery();
+    if (liveSetShrunk) requestRuntimeRecovery();
     else pump();
   },
   (error) => console.error("Attempt subscription failed", error),
@@ -811,7 +815,7 @@ const unsubscribeExperiments = client.onUpdate(
   (result) => {
     maxSlots = result.maxSlots;
     const nextLiveExperimentIds = new Set(result.liveExperimentIds);
-    const liveSetChanged = !sameIds(latestLiveExperimentIds, nextLiveExperimentIds);
+    const liveSetShrunk = hasRemovedLiveIds(latestLiveExperimentIds, nextLiveExperimentIds);
     latestLiveExperimentIds = nextLiveExperimentIds;
     reconcileWithServer("experiment", result.liveExperimentIds);
     for (const experiment of result.experiments) {
@@ -821,7 +825,7 @@ const unsubscribeExperiments = client.onUpdate(
         runnerName: experiment.name,
       });
     }
-    if (liveSetChanged) requestRuntimeRecovery();
+    if (liveSetShrunk) requestRuntimeRecovery();
     else pump();
   },
   (error) => console.error("Experiment subscription failed", error),

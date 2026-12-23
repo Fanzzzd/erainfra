@@ -131,6 +131,10 @@ function Remove-RcOrphan([string] $VmRoot, [int] $MaxAgeMinutes) {
 
     $cutoff = (Get-Date).AddMinutes(-$MaxAgeMinutes)
     foreach ($dir in @(Get-ChildItem -LiteralPath $VmRoot -Directory -ErrorAction SilentlyContinue)) {
+        if ($dir.LastWriteTime -gt $cutoff) { continue }
+        $topFiles = @(Get-ChildItem -LiteralPath $dir.FullName -File -ErrorAction SilentlyContinue)
+        $topMax = ($topFiles | Measure-Object -Property LastWriteTime -Maximum).Maximum
+        if ($null -ne $topMax -and $topMax -gt $cutoff) { continue }
         $files = @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -ErrorAction SilentlyContinue)
         $lastWrite = (@($dir) + $files | Measure-Object -Property LastWriteTime -Maximum).Maximum
         if ($null -ne $lastWrite -and $lastWrite -gt $cutoff) { continue }
@@ -325,6 +329,7 @@ try {
     Start-VM -VM $vm
 
     $deadline = (Get-Date).AddSeconds($bootTimeout)
+    $bootPollMs = 500
     while ($null -eq $session) {
         if ((Get-Date) -gt $deadline) {
             throw "Timed out after ${bootTimeout}s waiting for PowerShell Direct on $runnerName."
@@ -333,7 +338,10 @@ try {
             throw "VM $runnerName stopped before PowerShell Direct became available."
         }
         $session = New-PSSession -VMName $runnerName -Credential $credential -ErrorAction SilentlyContinue
-        if ($null -eq $session) { Start-Sleep -Seconds 3 }
+        if ($null -eq $session) {
+            Start-Sleep -Milliseconds $bootPollMs
+            if ($bootPollMs -lt 2000) { $bootPollMs = [Math]::Min(2000, $bootPollMs * 2) }
+        }
     }
 
     Write-Host "Guest $runnerName is up; starting the ephemeral runner."
@@ -355,7 +363,7 @@ try {
             Write-Host "The job exceeded RC_JOB_TIMEOUT_S (${jobTimeout}s); destroying $runnerName."
             exit 124
         }
-        Start-Sleep -Seconds 5
+        Wait-Job -Job $job -Timeout 1 | Out-Null
     }
     $chunk = @(Receive-Job -Job $job -ErrorAction SilentlyContinue)
     if ($chunk.Count -gt 0) { $returned += $chunk }

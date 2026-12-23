@@ -1,6 +1,7 @@
 import { execa } from "execa";
 
 import { childEnvironment, runtimeBinary } from "./dual-env.ts";
+import { callRuntimeSocket, resolveRuntimeSocket, RuntimeSocketError } from "./runtime-socket.ts";
 
 /**
  * The Worker's start budget, as `runner-center-runtime admission` prints it.
@@ -61,12 +62,29 @@ export function parseAdmissionState(text: string): AdmissionState | undefined {
 
 export type RunAdmission = () => Promise<{ exitCode?: number; stdout: string }>;
 
-const runAdmission: RunAdmission = () =>
-  execa(runtimeBinary(), ["admission"], {
+const runAdmission: RunAdmission = async () => {
+  const socket = await resolveRuntimeSocket();
+  if (socket !== undefined) {
+    try {
+      const response = await callRuntimeSocket<Record<string, unknown>>(
+        socket,
+        "/v1/admission",
+        {},
+        5_000,
+      );
+      return { exitCode: 0, stdout: JSON.stringify(response) };
+    } catch (error) {
+      if (!(error instanceof RuntimeSocketError) || !error.fallbackEligible) {
+        return { exitCode: 1, stdout: "" };
+      }
+    }
+  }
+  return execa(runtimeBinary(), ["admission"], {
     env: childEnvironment({}),
     timeout: 5_000,
     reject: false,
   });
+};
 
 /**
  * Reads the start budget from the runtime. Any failure returns undefined: a heartbeat without

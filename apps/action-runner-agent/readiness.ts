@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { execa } from "execa";
 
 import { childEnvironment, dualEnv, runtimeBinary } from "./dual-env.ts";
+import { callRuntimeSocket, resolveRuntimeSocket, RuntimeSocketError } from "./runtime-socket.ts";
 
 /**
  * A Profile's egress policy as the control plane publishes it. The runtime
@@ -110,10 +111,26 @@ export type CoreLease = {
 
 export type ProbeResult = { exitCode: number; stdout: string; stderr: string };
 
+export type PreflightCallResult = {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  report?: RuntimeReport;
+};
+
+export type ReadinessCommandRunner = (
+  file: string,
+  args: string[],
+  options?: { timeout?: number; reject?: boolean },
+) => Promise<{ exitCode?: number; stdout: string; stderr: string }>;
+
 export type PrepareProfileOptions = {
   hostCores?: number;
   leaseCores?: (vcpus: number) => CoreLease;
   runProbe?: (args: string[]) => Promise<ProbeResult>;
+  runCommand?: ReadinessCommandRunner;
+  /** Coalesces duplicate Firecracker preflight calls for identical egress policies within one pass. */
+  firecrackerPreflightCache?: Map<string, Promise<PreflightCallResult>>;
 };
 
 export type PublishedReadinessState = "preparing" | "ready" | "degraded" | "failed";
@@ -621,8 +638,9 @@ async function prepareDocker(
       ...dockerFacts(checks),
     };
   }
+  const runCmd: ReadinessCommandRunner = options.runCommand ?? execa;
   try {
-    const info = await execa("docker", ["info", "--format", "{{.ServerVersion}}"], {
+    const info = await runCmd("docker", ["info", "--format", "{{.ServerVersion}}"], {
       timeout: 30_000,
     });
     checks.push({ name: "docker-daemon", passed: true, detail: info.stdout.trim() });
@@ -644,13 +662,26 @@ async function prepareDocker(
   }
   let imageArch = "";
   try {
-    await execa("docker", ["pull", profile.imageRelease], { timeout: 60 * 60_000 });
-    const inspected = await execa(
-      "docker",
-      ["image", "inspect", "--format", "{{.Architecture}}", profile.imageRelease],
-      { timeout: 30_000 },
-    );
-    imageArch = inspected.stdout.trim();
+    // Immutable @sha256: digests are content-addressed: skip the network pull
+    // round-trip when this exact digest is already present in local Docker storage.
+    const localInspect = IMAGE_DIGEST.test(profile.imageRelease)
+      ? await runCmd(
+          "docker",
+          ["image", "inspect", "--format", "{{.Architecture}}", profile.imageRelease],
+          { timeout: 30_000, reject: false },
+        )
+      : undefined;
+    if (localInspect !== undefined && localInspect.exitCode === 0 && localInspect.stdout.trim()) {
+      imageArch = localInspect.stdout.trim();
+    } else {
+      await runCmd("docker", ["pull", profile.imageRelease], { timeout: 60 * 60_000 });
+      const inspected = await runCmd(
+        "docker",
+        ["image", "inspect", "--format", "{{.Architecture}}", profile.imageRelease],
+        { timeout: 30_000 },
+      );
+      imageArch = inspected.stdout.trim();
+    }
     checks.push({ name: "image-release", passed: true, detail: profile.imageRelease });
   } catch (error) {
     return fail("image-release", message(error));
@@ -719,32 +750,129 @@ async function runDockerProbe(args: string[]): Promise<ProbeResult> {
   };
 }
 
-async function prepareFirecracker(profile: ProfileSpec): Promise<ReadinessResult> {
-  const binary = runtimeBinary();
+async function runFirecrackerPreflight(
+  egress: ProfileEgress | undefined,
+): Promise<PreflightCallResult> {
+  const socket = await resolveRuntimeSocket();
+  if (socket !== undefined) {
+    try {
+      const payload = egress !== undefined && egress.mode !== "public" ? { egress } : {};
+      const response = await callRuntimeSocket<{ report?: RuntimeReport; error?: string }>(
+        socket,
+        "/v1/preflight",
+        payload,
+        60_000,
+      );
+      const report = response.report ?? {};
+      const errMsg = response.error ?? "";
+      return {
+        exitCode: errMsg === "" ? 0 : 1,
+        stdout: JSON.stringify(report),
+        stderr: errMsg,
+        report,
+      };
+    } catch (error) {
+      if (!(error instanceof RuntimeSocketError) || !error.fallbackEligible) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+  }
+  const result = await execa(runtimeBinary(), ["preflight"], {
+    env: childEnvironment(profileEgressEnvironment(egress)),
+    timeout: 60_000,
+    reject: false,
+  });
+  return {
+    exitCode: result.exitCode ?? 1,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  };
+}
+
+async function runFirecrackerPrepare(
+  profile: ProfileSpec,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const socket = await resolveRuntimeSocket();
+  if (socket !== undefined) {
+    try {
+      const response = await callRuntimeSocket<{
+        warmPool?: Record<string, unknown>;
+        error?: string;
+      }>(
+        socket,
+        "/v1/prepare",
+        {
+          profile: {
+            name: profile.profile,
+            imageRelease: profile.imageRelease,
+            vcpus: profile.vcpus,
+            memoryMiB: profile.memoryMiB,
+            warmPool: profile.warmPool ?? 0,
+            ...(profile.egress !== undefined && profile.egress.mode !== "public"
+              ? { egress: profile.egress }
+              : {}),
+          },
+        },
+        60 * 60_000,
+      );
+      const errMsg = response.error ?? "";
+      return {
+        exitCode: errMsg === "" ? 0 : 1,
+        stdout: JSON.stringify(response.warmPool ?? {}),
+        stderr: errMsg,
+      };
+    } catch (error) {
+      if (!(error instanceof RuntimeSocketError) || !error.fallbackEligible) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+  }
+  const result = await execa(runtimeBinary(), ["prepare"], {
+    env: childEnvironment({
+      RC_PROFILE: profile.profile,
+      RC_IMAGE_RELEASE: profile.imageRelease,
+      RC_VCPUS: String(profile.vcpus),
+      RC_MEMORY_MIB: String(profile.memoryMiB),
+      RC_WARM_POOL: String(profile.warmPool ?? 0),
+      ...profileEgressEnvironment(profile.egress),
+    }),
+    timeout: 60 * 60_000,
+    reject: false,
+  });
+  return {
+    exitCode: result.exitCode ?? 1,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  };
+}
+
+async function prepareFirecracker(
+  profile: ProfileSpec,
+  options: PrepareProfileOptions = {},
+): Promise<ReadinessResult> {
   let report: RuntimeReport = {};
   try {
-    const preflight = await execa(binary, ["preflight"], {
-      env: childEnvironment(profileEgressEnvironment(profile.egress)),
-      timeout: 60_000,
-      reject: false,
-    });
-    report = parseRuntimeReport(preflight.stdout);
+    const egressKey = profileEgressEnvironment(profile.egress).RC_PROFILE_EGRESS;
+    let preflightPromise = options.firecrackerPreflightCache?.get(egressKey);
+    if (preflightPromise === undefined) {
+      preflightPromise = runFirecrackerPreflight(profile.egress);
+      options.firecrackerPreflightCache?.set(egressKey, preflightPromise);
+    }
+    const preflight = await preflightPromise;
+    report = preflight.report ?? parseRuntimeReport(preflight.stdout);
     if (preflight.exitCode !== 0) {
       const facts = runtimeFacts(report, preflight.stderr.trim() || "preflight failed");
       return { state: "failed", error: failureOf(facts, preflight.stderr), ...facts };
     }
-    const prepared = await execa(binary, ["prepare"], {
-      env: childEnvironment({
-        RC_PROFILE: profile.profile,
-        RC_IMAGE_RELEASE: profile.imageRelease,
-        RC_VCPUS: String(profile.vcpus),
-        RC_MEMORY_MIB: String(profile.memoryMiB),
-        RC_WARM_POOL: String(profile.warmPool ?? 0),
-        ...profileEgressEnvironment(profile.egress),
-      }),
-      timeout: 60 * 60_000,
-      reject: false,
-    });
+    const prepared = await runFirecrackerPrepare(profile);
     const facts = runtimeFacts(report);
     facts.checks.push({ name: "image-release", passed: true, detail: profile.imageRelease });
     const runnerVersion = parsePreparedRunnerVersion(prepared.stdout);
@@ -946,9 +1074,10 @@ export async function prepareProfile(
     case "docker":
       return prepareDocker(profile, options.hostCores ?? availableParallelism(), options);
     case "firecracker":
-      return prepareFirecracker(profile);
+      return prepareFirecracker(profile, options);
     case "tart": {
       const binary = process.env.TART?.trim() || "/opt/homebrew/bin/tart";
+      const runCmd: ReadinessCommandRunner = options.runCommand ?? execa;
       const checks: ReadinessCheck[] = [];
       const facts = (): ReadinessFacts => ({
         isolation: "tart-vm",
@@ -961,7 +1090,7 @@ export async function prepareProfile(
         ? undefined
         : `Image Release ${profile.imageRelease} is not pinned by sha256 digest`;
       try {
-        const version = await execa(binary, ["--version"], { timeout: 30_000 });
+        const version = await runCmd(binary, ["--version"], { timeout: 30_000 });
         checks.push({ name: "tart-binary", passed: true, detail: version.stdout.trim() });
       } catch (error) {
         const detail = message(error);
@@ -975,8 +1104,18 @@ export async function prepareProfile(
         return { state: "failed", error: failureOf(currentFacts, ""), ...currentFacts };
       }
       try {
-        // A digest reference makes this an idempotent prewarm, not an update.
-        await execa(binary, ["pull", profile.imageRelease], { timeout: 2 * 60 * 60_000 });
+        // Immutable @sha256: digest images are content-addressed: skip `tart pull`
+        // when this exact reference is already present in the local Tart cache.
+        const listed = IMAGE_DIGEST.test(profile.imageRelease)
+          ? await runCmd(binary, ["list", "--quiet"], { timeout: 30_000, reject: false })
+          : undefined;
+        const cachedLocally =
+          listed !== undefined &&
+          listed.exitCode === 0 &&
+          listed.stdout.split(/\r?\n/).some((line) => line.trim() === profile.imageRelease);
+        if (!cachedLocally) {
+          await runCmd(binary, ["pull", profile.imageRelease], { timeout: 2 * 60 * 60_000 });
+        }
         checks.push({ name: "image-release", passed: true, detail: profile.imageRelease });
         return { state: "ready", ...facts() };
       } catch (error) {
@@ -1101,6 +1240,15 @@ async function prepareHyperV(profile: ProfileSpec): Promise<ReadinessResult> {
 }
 
 export async function removePreparedFirecrackerProfile(profile: string) {
+  const socket = await resolveRuntimeSocket();
+  if (socket !== undefined) {
+    try {
+      await callRuntimeSocket(socket, "/v1/profiles/remove", { profile }, 60_000);
+      return;
+    } catch (error) {
+      if (!(error instanceof RuntimeSocketError) || !error.fallbackEligible) throw error;
+    }
+  }
   const binary = runtimeBinary();
   await execa(binary, ["remove-profile"], {
     env: childEnvironment({ RC_PROFILE: profile }),

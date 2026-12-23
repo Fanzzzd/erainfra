@@ -61,6 +61,7 @@ WATCHDOG_PID=""
 JOB_PID=""
 TIMED_OUT=0
 SLOT_DIR=""
+SSH_CONTROL_PATH=""
 
 log() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -123,12 +124,18 @@ still_alive() {
 }
 
 # Polls for at most $2 seconds. Non-zero means $1 outlived that budget.
+# Fast initial 20ms polls catch clean exits promptly before stepping to 100ms.
 await_exit() {
-  local target="$1" ticks=$(($2 * 10))
-  while [ "$ticks" -gt 0 ]; do
+  local target="$1" fast_ticks=10 slow_ticks=$(($2 * 10 - 2))
+  while [ "$fast_ticks" -gt 0 ]; do
+    still_alive "$target" || return 0
+    sleep 0.02
+    fast_ticks=$((fast_ticks - 1))
+  done
+  while [ "$slow_ticks" -gt 0 ]; do
     still_alive "$target" || return 0
     sleep 0.1
-    ticks=$((ticks - 1))
+    slow_ticks=$((slow_ticks - 1))
   done
   ! still_alive "$target"
 }
@@ -198,6 +205,10 @@ cleanup() {
   fi
 
   kill_job_group
+
+  if [ -n "$SSH_CONTROL_PATH" ] && [ -S "$SSH_CONTROL_PATH" ]; then
+    ssh -o "ControlPath=$SSH_CONTROL_PATH" -O exit "${GUEST_USER:-admin}@${IP:-localhost}" >/dev/null 2>&1 || true
+  fi
 
   if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
     rm -rf "$WORKDIR" 2>/dev/null || true
@@ -278,10 +289,20 @@ ssh_common_options() {
     -o "ServerAliveInterval=30" \
     -o "ServerAliveCountMax=6" \
     -o "LogLevel=ERROR"
+  if [ -n "$SSH_CONTROL_PATH" ]; then
+    printf '%s\n' \
+      -o "ControlMaster=auto" \
+      -o "ControlPath=$SSH_CONTROL_PATH" \
+      -o "ControlPersist=60"
+  fi
 }
 
-# Runs ssh through sshpass. The password comes from a mode-600 file rather than
-# `sshpass -p`, which would put it in the host process listing.
+# Runs ssh through sshpass with ControlMaster multiplexing when available.
+# Once the first connection opens the ControlMaster socket, subsequent calls
+# reuse the multiplexed session without repeating the SSH handshake or password
+# prompt, while sshpass remains as an automatic fallback if the socket drops.
+# The password comes from a mode-600 file rather than `sshpass -p`, which would
+# put it in the host process listing.
 guest_ssh() {
   local options=()
   while IFS= read -r option; do
@@ -521,8 +542,16 @@ dump_vm_log() {
   fi
 }
 
+next_poll_delay() {
+  case "$1" in
+    0.2) printf '0.5' ;;
+    0.5) printf '1' ;;
+    *) printf '2' ;;
+  esac
+}
+
 wait_for_ip() {
-  local deadline=$((SECONDS + BOOT_TIMEOUT_S))
+  local deadline=$((SECONDS + BOOT_TIMEOUT_S)) delay="0.2"
 
   while [ "$SECONDS" -lt "$deadline" ]; do
     if ! vm_is_alive; then
@@ -533,7 +562,8 @@ wait_for_ip() {
     if [ -n "$IP" ]; then
       return 0
     fi
-    sleep 2
+    sleep "$delay"
+    delay="$(next_poll_delay "$delay")"
   done
 
   dump_vm_log
@@ -541,7 +571,7 @@ wait_for_ip() {
 }
 
 wait_for_ssh() {
-  local deadline=$((SECONDS + BOOT_TIMEOUT_S))
+  local deadline=$((SECONDS + BOOT_TIMEOUT_S)) delay="0.2"
 
   while [ "$SECONDS" -lt "$deadline" ]; do
     if ! vm_is_alive; then
@@ -551,7 +581,8 @@ wait_for_ssh() {
     if guest_ssh true </dev/null >/dev/null 2>&1; then
       return 0
     fi
-    sleep 2
+    sleep "$delay"
+    delay="$(next_poll_delay "$delay")"
   done
 
   dump_vm_log
@@ -573,7 +604,7 @@ pinned_host_key_path() {
 # works there is no first-use trust left to worry about: the key is known before
 # the first SSH byte is sent.
 attest_host_key_over_vsock() {
-  local deadline=$((SECONDS + ATTEST_TIMEOUT_S)) key=""
+  local deadline=$((SECONDS + ATTEST_TIMEOUT_S)) key="" delay="0.2"
 
   while [ "$SECONDS" -lt "$deadline" ]; do
     if ! vm_is_alive; then
@@ -585,7 +616,8 @@ attest_host_key_over_vsock() {
       printf '%s' "$key"
       return 0
     fi
-    sleep 2
+    sleep "$delay"
+    delay="$(next_poll_delay "$delay")"
   done
 
   return 1
@@ -741,17 +773,21 @@ start_watchdog() {
 
   local parent=$$ marker="$WORKDIR/timed-out"
   (
-    # A single long `sleep` becomes an orphan when this subshell is killed and
-    # can keep the Agent's output pipes open until the whole timeout elapses.
-    # One-second ticks bound cleanup latency without leaving a six-hour child.
+    # Interruptible 1s ticks with detached stdio: cleanup kills the child sleep
+    # on TERM and exits immediately without holding stdout/stderr pipes open.
+    sleep_pid=""
+    trap 'if [ -n "$sleep_pid" ]; then kill -TERM "$sleep_pid" 2>/dev/null || true; fi; exit 0' TERM INT HUP
     local remaining="$JOB_TIMEOUT_S"
     while [ "$remaining" -gt 0 ]; do
-      sleep 1
+      sleep 1 &
+      sleep_pid=$!
+      wait "$sleep_pid" 2>/dev/null || true
+      sleep_pid=""
       remaining=$((remaining - 1))
     done
     : >"$marker"
     kill -TERM "$parent" 2>/dev/null || true
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   WATCHDOG_PID=$!
 }
 
@@ -833,6 +869,9 @@ main() {
 
   WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/erainfra-mac-XXXXXXXX")"
   chmod 700 "$WORKDIR"
+  if [ "${#WORKDIR}" -lt 94 ]; then
+    SSH_CONTROL_PATH="$WORKDIR/s"
+  fi
 
   umask 077
   printf '%s' "$GUEST_PASSWORD" >"$WORKDIR/guest-password"
