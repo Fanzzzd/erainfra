@@ -175,7 +175,7 @@ func TestReconcileRevokesBeforeOpeningNewListeners(t *testing.T) {
 	if _, err := r.Apply(t.Context(), d); err != nil {
 		t.Fatal(err)
 	}
-	want := "status unexpose unlink set_relays set_fleet expose set_fleet link status"
+	want := "status unexpose unlink set_relays set_fleet expose link status"
 	if strings.Join(ops, " ") != want {
 		t.Fatalf("order: %v", ops)
 	}
@@ -205,5 +205,165 @@ func TestDesiredBounds(t *testing.T) {
 	}
 	if fmt.Sprint(ErrUnsupported) == "" {
 		t.Fatal("missing mixed-version error")
+	}
+}
+
+func TestClientReusesPersistentConnAndRedialsOnEOF(t *testing.T) {
+	var dials int
+	var closeNext bool
+	var mu sync.Mutex
+	c := New("persistent-test")
+	t.Cleanup(func() { _ = c.Close() })
+	c.Dial = func(context.Context, string) (net.Conn, error) {
+		mu.Lock()
+		dials++
+		mu.Unlock()
+		a, b := net.Pipe()
+		go func() {
+			defer func() { _ = b.Close() }()
+			br := bufio.NewReader(b)
+			enc := json.NewEncoder(b)
+			for {
+				line, err := br.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req map[string]any
+				if json.Unmarshal(line, &req) != nil {
+					return
+				}
+				if enc.Encode(map[string]any{"v": 1, "id": req["id"], "ok": true, "result": testStatus()}) != nil {
+					return
+				}
+				mu.Lock()
+				drop := closeNext
+				closeNext = false
+				mu.Unlock()
+				if drop {
+					return
+				}
+			}
+		}()
+		return a, nil
+	}
+
+	ctx := t.Context()
+	for range 5 {
+		if _, err := c.Status(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	if dials != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 dial across 5 persistent calls, got %d", dials)
+	}
+	closeNext = true
+	mu.Unlock()
+
+	// Next call succeeds on the existing conn, which the server then closes.
+	if _, err := c.Status(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Following call detects the closed idle conn and redials cleanly.
+	if _, err := c.Status(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	gotDials := dials
+	mu.Unlock()
+	if gotDials != 2 {
+		t.Fatalf("expected 2 dials after idle EOF redial, got %d", gotDials)
+	}
+}
+
+func TestReconcileSkipsUnchangedExposuresAndLinks(t *testing.T) {
+	var ops []string
+	var maxConn uint32 = 256
+	c := fakeClient(t, func(r map[string]any) any {
+		op := r["op"].(string)
+		ops = append(ops, op)
+		switch op {
+		case "status":
+			return map[string]any{
+				"endpoint_id": testID,
+				"addr":        Peer{ID: testID},
+				"exposures": []ExposureStatus{
+					{Exposure: Exposure{Name: "db", Target: "127.0.0.1:5432", AllowedPeers: []string{testID}, MaxConnections: &maxConn}},
+					{Exposure: Exposure{Name: "cache", Target: "127.0.0.1:6379", AllowedPeers: []string{}, MaxConnections: &maxConn}},
+				},
+				"links": []LinkStatus{
+					{Link: Link{Name: "api-db", Peer: testID, Service: "db", Listen: "127.0.0.1:15432", MaxConnections: &maxConn}, Bound: "127.0.0.1:15432"},
+				},
+			}
+		case "set_relays":
+			return map[string]bool{"changed": false}
+		default:
+			return map[string]bool{"changed": true}
+		}
+	})
+	r := Reconciler{Client: c}
+	d := Desired{
+		V: 1,
+		Exposures: []Exposure{
+			{Name: "db", Target: "127.0.0.1:5432", AllowedPeers: []string{testID}},
+			{Name: "cache", Target: "127.0.0.1:6379"},
+		},
+		Links: []Link{
+			{Name: "api-db", Peer: testID, Service: "db", Listen: "127.0.0.1:15432"},
+		},
+	}
+	if _, err := r.Apply(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	want := "status set_relays set_fleet"
+	if strings.Join(ops, " ") != want {
+		t.Fatalf("no-op reconcile ops = %v, want %q", ops, want)
+	}
+}
+
+func BenchmarkClientSetFleet(b *testing.B) {
+	c := New("bench")
+	b.Cleanup(func() { _ = c.Close() })
+	c.Dial = func(context.Context, string) (net.Conn, error) {
+		a, srv := net.Pipe()
+		go func() {
+			defer func() { _ = srv.Close() }()
+			br := bufio.NewReader(srv)
+			for {
+				line, err := br.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req struct {
+					ID uint64 `json:"id"`
+				}
+				if json.Unmarshal(line, &req) != nil {
+					return
+				}
+				_, _ = fmt.Fprintf(srv, `{"v":1,"id":%d,"ok":true,"result":{"changed":false}}`+"\n", req.ID)
+			}
+		}()
+		return a, nil
+	}
+	peers := make([]Peer, 100)
+	for i := range peers {
+		peers[i] = Peer{
+			ID:          fmt.Sprintf("%064x", i+1),
+			RelayURLs:   []string{"https://relay.example.com/"},
+			DirectAddrs: []string{"203.0.113.1:41641", "10.0.0.2:41641"},
+		}
+	}
+	ctx := b.Context()
+	// Warm the persistent connection.
+	if err := c.SetFleet(ctx, peers); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if err := c.SetFleet(ctx, peers); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

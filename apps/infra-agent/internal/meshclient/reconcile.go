@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,8 +84,44 @@ type Reconciler struct {
 	mu     sync.Mutex
 }
 
-// Apply authoritatively removes absent names. It revokes old grants first, applies provider
-// grants, refreshes endpoint addresses after relay changes, then opens consumer listeners.
+// defaultMaxConnections matches erainfra-mesh's DEFAULT_MAX_CONNECTIONS (apps/mesh/src/api.rs).
+const defaultMaxConnections uint32 = 256
+
+func effectiveMaxConnections(v *uint32) uint32 {
+	if v == nil {
+		return defaultMaxConnections
+	}
+	return *v
+}
+
+func samePeerSet(a, b []string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	x := slices.Clone(a)
+	y := slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(slices.Compact(x), slices.Compact(y))
+}
+
+func sameExposure(got ExposureStatus, want Exposure) bool {
+	return got.Name == want.Name &&
+		got.Target == want.Target &&
+		effectiveMaxConnections(got.MaxConnections) == effectiveMaxConnections(want.MaxConnections) &&
+		samePeerSet(got.AllowedPeers, want.AllowedPeers)
+}
+
+func sameLink(got LinkStatus, want Link) bool {
+	return got.Name == want.Name &&
+		got.Peer == want.Peer &&
+		got.Service == want.Service &&
+		got.Listen == want.Listen &&
+		effectiveMaxConnections(got.MaxConnections) == effectiveMaxConnections(want.MaxConnections)
+}
+
+// Apply authoritatively removes absent names. It revokes old grants first, updates relays and
+// fleet, applies changed provider grants, then opens changed consumer listeners.
 func (r *Reconciler) Apply(ctx context.Context, d Desired) (Status, error) {
 	if err := d.Validate(); err != nil {
 		return Status{}, err
@@ -95,48 +132,65 @@ func (r *Reconciler) Apply(ctx context.Context, d Desired) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	wanted := map[string]bool{}
+	mutated := false
+	wantedExp := make(map[string]bool, len(d.Exposures))
 	for _, e := range d.Exposures {
-		wanted[e.Name] = true
+		wantedExp[e.Name] = true
 	}
+	currentExp := make(map[string]ExposureStatus, len(current.Exposures))
 	// Revocation does not wait for a subsequent connect operation or a daemon restart.
 	for _, e := range current.Exposures {
-		if !wanted[e.Name] {
+		if !wantedExp[e.Name] {
 			if err := r.Client.Unexpose(ctx, e.Name); err != nil {
 				return Status{}, err
 			}
+			mutated = true
+		} else {
+			currentExp[e.Name] = e
 		}
 	}
-	wanted = map[string]bool{}
+	wantedLinks := make(map[string]bool, len(d.Links))
 	for _, l := range d.Links {
-		wanted[l.Name] = true
+		wantedLinks[l.Name] = true
 	}
+	currentLinks := make(map[string]LinkStatus, len(current.Links))
 	for _, l := range current.Links {
-		if !wanted[l.Name] {
+		if !wantedLinks[l.Name] {
 			if err := r.Client.Unlink(ctx, l.Name); err != nil {
 				return Status{}, err
 			}
+			mutated = true
+		} else {
+			currentLinks[l.Name] = l
 		}
 	}
-	if err := r.Client.SetRelays(ctx, d.Relays); err != nil {
+	relaysChanged, err := r.Client.setRelays(ctx, d.Relays)
+	if err != nil {
 		return Status{}, err
 	}
 	if err := r.Client.SetFleet(ctx, d.Fleet); err != nil {
 		return Status{}, err
 	}
 	for _, e := range d.Exposures {
+		if got, ok := currentExp[e.Name]; ok && sameExposure(got, e) {
+			continue
+		}
 		if err := r.Client.Expose(ctx, e); err != nil {
 			return Status{}, err
 		}
-	}
-	// Authorization can rebind endpoints, so every address is refreshed before the links open.
-	if err := r.Client.SetFleet(ctx, d.Fleet); err != nil {
-		return Status{}, err
+		mutated = true
 	}
 	for _, l := range d.Links {
+		if got, ok := currentLinks[l.Name]; ok && sameLink(got, l) {
+			continue
+		}
 		if _, err := r.Client.Link(ctx, l); err != nil {
 			return Status{}, err
 		}
+		mutated = true
+	}
+	if !mutated && !relaysChanged {
+		return current, nil
 	}
 	return r.Client.Status(ctx)
 }

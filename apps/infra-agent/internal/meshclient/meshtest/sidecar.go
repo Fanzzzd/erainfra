@@ -154,24 +154,30 @@ func (s *Sidecar) Forget() {
 
 func (s *Sidecar) serve(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
-	line, err := bufio.NewReader(conn).ReadBytes('\n')
-	if err != nil {
-		return
+	br := bufio.NewReader(conn)
+	enc := json.NewEncoder(conn)
+	for {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req map[string]json.RawMessage
+		if json.Unmarshal(line, &req) != nil {
+			return
+		}
+		var op string
+		_ = json.Unmarshal(req["op"], &op)
+		result, code := s.handle(op, line)
+		reply := map[string]any{"v": 1, "id": req["id"], "ok": code == ""}
+		if code == "" {
+			reply["result"] = result
+		} else {
+			reply["error"] = map[string]string{"code": code, "message": "refused by the fake sidecar"}
+		}
+		if enc.Encode(reply) != nil {
+			return
+		}
 	}
-	var req map[string]json.RawMessage
-	if json.Unmarshal(line, &req) != nil {
-		return
-	}
-	var op string
-	_ = json.Unmarshal(req["op"], &op)
-	result, code := s.handle(op, line)
-	reply := map[string]any{"v": 1, "id": req["id"], "ok": code == ""}
-	if code == "" {
-		reply["result"] = result
-	} else {
-		reply["error"] = map[string]string{"code": code, "message": "refused by the fake sidecar"}
-	}
-	_ = json.NewEncoder(conn).Encode(reply)
 }
 
 func (s *Sidecar) handle(op string, line []byte) (any, string) {

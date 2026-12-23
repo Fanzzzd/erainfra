@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"sync"
 
 	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/oplog"
 )
@@ -87,6 +88,7 @@ func (e journalError) Unwrap() error { return e.err }
 // would only fill the journal until the Node refused all new work; the sweep logs any outcome
 // that differs from what Convex recorded before it forgets the key.
 type Journal struct {
+	mu      sync.Mutex
 	dir     string
 	lock    *os.File
 	file    *os.File
@@ -338,9 +340,11 @@ func quoteRecord(b []byte) string {
 // Close leaves a file of live records only, so an older Infra Agent, which does not know the
 // settled record, can still open the journal after a clean stop.
 func (j *Journal) Close() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	var err error
 	if j.file != nil && j.lines > len(j.records) {
-		err = j.rewrite()
+		err = j.rewriteLocked()
 	}
 	if j.file != nil {
 		if closeErr := j.file.Close(); err == nil {
@@ -358,6 +362,8 @@ func (j *Journal) Close() error {
 }
 
 func (j *Journal) lookup(key, id string) (string, bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	r, ok := j.records[key]
 	if ok && r.ID != id {
 		return "", false, errors.New("idempotency key has a different command id")
@@ -366,10 +372,22 @@ func (j *Journal) lookup(key, id string) (string, bool, error) {
 }
 
 // full reports whether a new key would be refused.
-func (j *Journal) full() bool { return len(j.records) >= maxJournalKeys }
+func (j *Journal) full() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.fullLocked()
+}
+
+func (j *Journal) fullLocked() bool { return len(j.records) >= maxJournalKeys }
 
 // keys is the number of command keys held, not counting this Node's binding.
 func (j *Journal) keys() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.keysLocked()
+}
+
+func (j *Journal) keysLocked() int {
 	if _, ok := j.records[bindingKey]; ok {
 		return len(j.records) - 1
 	}
@@ -377,6 +395,12 @@ func (j *Journal) keys() int {
 }
 
 func (j *Journal) unknownCount() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.unknownCountLocked()
+}
+
+func (j *Journal) unknownCountLocked() int {
 	n := 0
 	for _, r := range j.records {
 		if r.Outcome == outcomeUnknown || r.Outcome == outcomeAccepted {
@@ -387,16 +411,34 @@ func (j *Journal) unknownCount() int {
 }
 
 func (j *Journal) fullError() error {
-	return journalFullError{keys: j.keys(), unknown: j.unknownCount()}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.fullErrorLocked()
+}
+
+func (j *Journal) fullErrorLocked() error {
+	return journalFullError{keys: j.keysLocked(), unknown: j.unknownCountLocked()}
+}
+
+func (j *Journal) markReview(key string) {
+	j.mu.Lock()
+	j.review[key] = true
+	j.mu.Unlock()
 }
 
 func (j *Journal) append(key, id, outcome string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.appendLocked(key, id, outcome)
+}
+
+func (j *Journal) appendLocked(key, id, outcome string) error {
 	if _, exists := j.records[key]; !exists {
 		if outcome == outcomeSettled {
 			return errors.New("no such journal key")
 		}
-		if j.full() {
-			return j.fullError()
+		if j.fullLocked() {
+			return j.fullErrorLocked()
 		}
 	}
 	if j.broken != nil {
@@ -418,7 +460,11 @@ func (j *Journal) append(key, id, outcome string) error {
 	if err == nil && n != len(b) {
 		err = io.ErrShortWrite
 	}
-	if err == nil {
+	// Strictly fsync acceptance before execution and outcomes before reporting to Convex.
+	// Settlement is written only after Convex has returned HTTP 200 acknowledging a terminal
+	// command: if power fails before the kernel flushes the settled line, restart simply re-reads
+	// the key and the next status sweep settles it again with zero risk of re-execution.
+	if err == nil && outcome != outcomeSettled {
 		err = j.file.Sync()
 	}
 	if err != nil {
@@ -427,7 +473,7 @@ func (j *Journal) append(key, id, outcome string) error {
 		// the line's pages without saying so again. Either way the agent did not act on this
 		// record, so the file is rewritten from memory, which holds exactly what it acted on. If
 		// even that fails, nothing more is appended until a restart.
-		if rewriteErr := j.rewrite(); rewriteErr != nil {
+		if rewriteErr := j.rewriteLocked(); rewriteErr != nil {
 			j.broken = err
 		}
 		return journalError{err}
@@ -441,7 +487,7 @@ func (j *Journal) append(key, id, outcome string) error {
 		j.records[key] = r
 	}
 	if j.lines-len(j.records) >= maxJournalGarbage {
-		return j.rewrite()
+		return j.rewriteLocked()
 	}
 	return nil
 }
@@ -449,11 +495,13 @@ func (j *Journal) append(key, id, outcome string) error {
 // settle forgets a key once Convex has accepted its outcome, which makes the command terminal:
 // success, failure and unknown alike. It reports whether the key was settled.
 func (j *Journal) settle(key, id string) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	r, ok := j.records[key]
 	if !ok || r.ID != id || !settleable(key, r) {
 		return false, nil
 	}
-	if err := j.append(key, id, outcomeSettled); err != nil {
+	if err := j.appendLocked(key, id, outcomeSettled); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -463,6 +511,8 @@ func (j *Journal) settle(key, id string) (bool, error) {
 // keys costs one fsync, not one per key. A crash before the rewrite only brings them back for
 // the next sweep.
 func (j *Journal) settleMany(keys []string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	removed := 0
 	for _, key := range keys {
 		r, ok := j.records[key]
@@ -476,7 +526,7 @@ func (j *Journal) settleMany(keys []string) error {
 	if removed == 0 {
 		return nil
 	}
-	return j.rewrite()
+	return j.rewriteLocked()
 }
 
 // settleable is whether a key may be forgotten once Convex holds its command terminal. The
@@ -489,6 +539,8 @@ func settleable(key string, r record) bool {
 // sweepCandidates are the keys a status sweep asks Convex about: every command key not already
 // found missing from Convex.
 func (j *Journal) sweepCandidates() []record {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	var out []record
 	for key, r := range j.records {
 		if !settleable(key, r) || j.review[key] {
@@ -500,10 +552,16 @@ func (j *Journal) sweepCandidates() []record {
 	return out
 }
 
-// rewrite replaces the file with one holding only the live records: written beside it, fsynced,
-// renamed over it, then the directory fsynced. A crash at any point leaves either the old file or
-// the new one, each complete. execution.lock stays held throughout.
 func (j *Journal) rewrite() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.rewriteLocked()
+}
+
+// rewriteLocked replaces the file with one holding only the live records: written beside it,
+// fsynced, renamed over it, then the directory fsynced. A crash at any point leaves either the old
+// file or the new one, each complete. execution.lock stays held throughout.
+func (j *Journal) rewriteLocked() error {
 	keys := make([]string, 0, len(j.records))
 	for key := range j.records {
 		keys = append(keys, key)

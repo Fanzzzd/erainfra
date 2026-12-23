@@ -181,6 +181,8 @@ type Client struct {
 	lastHeartbeat  time.Time
 	// RenewInterval is shorter in in-memory server tests. Production uses 10 seconds.
 	RenewInterval time.Duration
+	// HeartbeatInterval paces independent heartbeats in Run and Step. Zero means 15 seconds.
+	HeartbeatInterval time.Duration
 	// Mesh, when set before Run, publishes this Node's endpoint and applies Convex's mesh snapshot
 	// to the local sidecar in a loop of its own, so a mesh failure never delays a command.
 	Mesh *MeshOptions
@@ -192,6 +194,16 @@ type Client struct {
 	regMu      sync.Mutex
 	registered registration
 
+	// stateMu guards nodeID, lastHeartbeat, blocked, sentBlocked and legacyHeartbeat so the
+	// independent heartbeat ticker and concurrent command workers never race.
+	stateMu sync.Mutex
+	// hbOpMu serializes heartbeat HTTP exchanges.
+	hbOpMu sync.Mutex
+	// sweepMu guards lastSweep, lastForcedSweep and serializes journal sweeps.
+	sweepMu sync.Mutex
+	// stepLogMu guards stepLog updates from async workers in Run.
+	stepLogMu sync.Mutex
+
 	// blocked is why the last command step failed, as a fixed code the heartbeat carries; ""
 	// after a step that succeeded. sentBlocked is what the last heartbeat said.
 	blocked, sentBlocked string
@@ -200,6 +212,17 @@ type Client struct {
 	// lastSweep and lastForcedSweep pace the journal status sweep (sweepJournal).
 	lastSweep, lastForcedSweep time.Time
 	stepLog                    stepLog
+
+	// Per-App serialization locks for mutating commands; non-mutating spec/logs bypass this.
+	appLocksMu sync.Mutex
+	appLocks   map[string]chan struct{}
+
+	// Async command tracking used by Run so long builds never block spec/logs or other Apps.
+	inFlightMu sync.Mutex
+	inFlight   map[string]struct{}
+	readSlots  chan struct{}
+	workSlots  chan struct{}
+	wg         sync.WaitGroup
 }
 
 // registration is the Node's EndpointId as the last heartbeat reported it.
@@ -245,7 +268,32 @@ func New(cfg Config, executor Executor) (*Client, error) {
 		return nil, err
 	}
 	cfg.URL = u.Scheme + "://" + u.Host
-	c := &Client{cfg: cfg, http: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, journal: j, exec: executor, owner: hex.EncodeToString(nonce), RenewInterval: 10 * time.Second, now: time.Now}
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
+	c := &Client{
+		cfg: cfg,
+		http: &http.Client{
+			Transport:     transport,
+			Timeout:       15 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		journal:       j,
+		exec:          executor,
+		owner:         hex.EncodeToString(nonce),
+		RenewInterval: 10 * time.Second,
+		now:           time.Now,
+		appLocks:      make(map[string]chan struct{}),
+		inFlight:      make(map[string]struct{}),
+		readSlots:     make(chan struct{}, 8),
+		workSlots:     make(chan struct{}, 4),
+	}
 	// A journal that is full at startup is reported by the first heartbeat, before any command
 	// has had to be refused.
 	c.blocked = c.commandsBlocked(nil)
@@ -340,13 +388,39 @@ type commandClaim struct {
 // dashboard, /metrics and the node-commands-blocked alert, rather than as a healthy Node whose
 // work times out.
 func (c *Client) Step(ctx context.Context) (bool, error) {
-	busy, err := c.step(ctx)
+	busy, err := c.step(ctx, false)
 	var hb heartbeatError
 	// A failed heartbeat says nothing about commands; Convex sees that Node go silent instead.
 	if ctx.Err() == nil && !errors.As(err, &hb) {
-		c.blocked = c.commandsBlocked(err)
+		c.setBlocked(c.commandsBlocked(err))
 	}
 	return busy, err
+}
+
+func (c *Client) setBlocked(reason string) {
+	c.stateMu.Lock()
+	c.blocked = reason
+	c.stateMu.Unlock()
+}
+
+func (c *Client) heartbeatInterval() time.Duration {
+	if c.HeartbeatInterval > 0 {
+		return c.HeartbeatInterval
+	}
+	return 15 * time.Second
+}
+
+func (c *Client) shouldHeartbeat() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	since := c.now().Sub(c.lastHeartbeat)
+	return c.nodeID == "" || since >= c.heartbeatInterval() || (c.blocked != c.sentBlocked && since >= 2*time.Second)
+}
+
+func (c *Client) currentNodeID() string {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.nodeID
 }
 
 // commandsBlocked is the reason the heartbeat gives after a step that ended with err. A step that
@@ -397,28 +471,36 @@ func (e heartbeatError) Error() string { return e.err.Error() }
 func (e heartbeatError) Unwrap() error { return e.err }
 
 func (c *Client) heartbeat(ctx context.Context) error {
+	c.hbOpMu.Lock()
+	defer c.hbOpMu.Unlock()
 	var hb struct {
 		NodeID     string  `json:"nodeId"`
 		EndpointID *string `json:"endpointId"`
 	}
 	sent := c.now()
+	c.stateMu.Lock()
 	blocked := c.blocked
+	legacy := c.legacyHeartbeat
+	c.stateMu.Unlock()
 	body := map[string]any{"version": c.cfg.Version, "journalKeys": c.journal.keys(), "journalKeyLimit": maxJournalKeys}
 	if blocked != "" {
 		body["commandsBlocked"] = blocked
 	}
 	err := errors.New("legacy heartbeat")
-	if !c.legacyHeartbeat {
+	if !legacy {
 		err = c.request(ctx, "POST", "heartbeat", body, &hb)
 		var status apiStatusError
 		if errors.As(err, &status) && status.status == http.StatusBadRequest && status.code == "unknown_field" {
 			// A control plane older than this agent refuses the new fields. Keep heartbeating
 			// with the version alone; the blocked state is still logged here.
+			legacy = true
+			c.stateMu.Lock()
 			c.legacyHeartbeat = true
+			c.stateMu.Unlock()
 			c.logf("connect-convex: WARNING: Convex does not accept command health in the heartbeat; deploy the control plane to show a blocked Node on the dashboard")
 		}
 	}
-	if c.legacyHeartbeat {
+	if legacy {
 		err = c.request(ctx, "POST", "heartbeat", map[string]string{"version": c.cfg.Version}, &hb)
 	}
 	if err != nil {
@@ -435,15 +517,45 @@ func (c *Client) heartbeat(ctx context.Context) error {
 			return err
 		}
 	}
+	c.stateMu.Lock()
 	c.nodeID = hb.NodeID
 	c.lastHeartbeat = c.now()
 	c.sentBlocked = blocked
+	c.stateMu.Unlock()
 	registered := ""
 	if hb.EndpointID != nil {
 		registered = *hb.EndpointID
 	}
 	c.setRegistered(registered, sent)
 	return nil
+}
+
+func (c *Client) ensureHeartbeat(ctx context.Context) error {
+	if !c.shouldHeartbeat() {
+		return nil
+	}
+	return c.heartbeat(ctx)
+}
+
+// runHeartbeats keeps Convex's Node liveness fresh independently of command execution, so long
+// builds (>2m20s) never starve heartbeats or trigger false offline failover.
+func (c *Client) runHeartbeats(ctx context.Context) {
+	tick := c.heartbeatInterval()
+	if tick > 2*time.Second {
+		tick = 2 * time.Second
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if c.shouldHeartbeat() {
+				_ = c.heartbeat(ctx)
+			}
+		}
+	}
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -454,13 +566,10 @@ func (c *Client) logf(format string, args ...any) {
 	oplog.Printf(format, args...)
 }
 
-func (c *Client) step(ctx context.Context) (bool, error) {
+func (c *Client) step(ctx context.Context, async bool) (bool, error) {
 	// A change in the blocked state is reported on the next poll, not up to 15 seconds later.
-	since := c.now().Sub(c.lastHeartbeat)
-	if c.nodeID == "" || since >= 15*time.Second || (c.blocked != c.sentBlocked && since >= 2*time.Second) {
-		if err := c.heartbeat(ctx); err != nil {
-			return false, heartbeatError{err}
-		}
+	if err := c.ensureHeartbeat(ctx); err != nil {
+		return false, heartbeatError{err}
 	}
 	// A full journal is swept at the forced pace even with no command waiting, so its keys are
 	// freed, and the blocked state cleared, as soon as Convex finishes their commands.
@@ -483,29 +592,189 @@ func (c *Client) step(ctx context.Context) (bool, error) {
 	if page.Cursor != nil {
 		c.cursor = *page.Cursor
 	}
-	progressed := false
-	var full error
-	for _, cmd := range page.Commands {
-		if err := c.execute(ctx, cmd); err != nil {
-			var status apiStatusError
-			// A stale App lease, competing claim or cancellation must not starve the other Apps
-			// on this Node. Keep these queued for operator/coordinator disposition; do not spin.
-			if errors.As(err, &status) && status.status == http.StatusConflict {
-				continue
+	if async {
+		dispatched := c.dispatchAsync(ctx, page.Commands)
+		return dispatched || c.cursor != "", nil
+	}
+	if len(page.Commands) <= 1 {
+		progressed := false
+		var full error
+		for _, cmd := range page.Commands {
+			if err := c.execute(ctx, cmd); err != nil {
+				var status apiStatusError
+				// A stale App lease, competing claim or cancellation must not starve the other Apps
+				// on this Node. Keep these queued for operator/coordinator disposition; do not spin.
+				if errors.As(err, &status) && status.status == http.StatusConflict {
+					continue
+				}
+				// A full journal refuses only journaled work; spec reads and log tails still run.
+				if errors.Is(err, ErrJournalFull) {
+					full = err
+					continue
+				}
+				return false, err
 			}
-			// A full journal refuses only journaled work; spec reads and log tails still run.
-			if errors.Is(err, ErrJournalFull) {
-				full = err
-				continue
-			}
-			return false, err
+			progressed = true
 		}
-		progressed = true
+		if full != nil {
+			return progressed, full
+		}
+		return progressed || c.cursor != "", nil
+	}
+	// Run page commands concurrently (bounded): non-mutating spec/logs and distinct-App commands
+	// run in parallel while mutating commands for the same App serialize on c.acquireLock.
+	type cmdResult struct {
+		err error
+	}
+	results := make([]cmdResult, len(page.Commands))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, cmd := range page.Commands {
+		wg.Add(1)
+		go func(idx int, cmd pendingCommand) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = cmdResult{err: ctx.Err()}
+				return
+			}
+			results[idx] = cmdResult{err: c.execute(ctx, cmd)}
+		}(i, cmd)
+	}
+	wg.Wait()
+	progressed := false
+	var full, firstErr error
+	for _, r := range results {
+		if r.err == nil {
+			progressed = true
+			continue
+		}
+		var status apiStatusError
+		if errors.As(r.err, &status) && status.status == http.StatusConflict {
+			continue
+		}
+		if errors.Is(r.err, ErrJournalFull) {
+			if full == nil {
+				full = r.err
+			}
+			continue
+		}
+		if firstErr == nil {
+			firstErr = r.err
+		}
+	}
+	if firstErr != nil {
+		return false, firstErr
 	}
 	if full != nil {
 		return progressed, full
 	}
 	return progressed || c.cursor != "", nil
+}
+
+func isReadOnlyCommand(kind string) bool {
+	return kind == "spec" || kind == "logs"
+}
+
+// dispatchAsync starts each newly seen command on a bounded background pool so a long build never
+// blocks subsequent polls from picking up spec, logs, or distinct-App commands.
+func (c *Client) dispatchAsync(ctx context.Context, cmds []pendingCommand) bool {
+	dispatched := false
+	for _, cmd := range cmds {
+		if cmd.ID == "" {
+			continue
+		}
+		slots := c.workSlots
+		if isReadOnlyCommand(cmd.Kind) {
+			slots = c.readSlots
+		}
+		c.inFlightMu.Lock()
+		if _, running := c.inFlight[cmd.ID]; running {
+			c.inFlightMu.Unlock()
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+			c.inFlight[cmd.ID] = struct{}{}
+			c.inFlightMu.Unlock()
+		default:
+			c.inFlightMu.Unlock()
+			continue
+		}
+		dispatched = true
+		c.wg.Add(1)
+		go func(cmd pendingCommand, slots chan struct{}) {
+			defer c.wg.Done()
+			defer func() {
+				c.inFlightMu.Lock()
+				delete(c.inFlight, cmd.ID)
+				c.inFlightMu.Unlock()
+				<-slots
+			}()
+			err := c.execute(ctx, cmd)
+			if ctx.Err() != nil {
+				return
+			}
+			var status apiStatusError
+			if errors.As(err, &status) && status.status == http.StatusConflict {
+				return
+			}
+			c.setBlocked(c.commandsBlocked(err))
+			c.stepLogMu.Lock()
+			c.stepLog.observe(c.now(), err, c.logf)
+			c.stepLogMu.Unlock()
+		}(cmd, slots)
+	}
+	return dispatched
+}
+
+func (c *Client) acquireLock(ctx context.Context, key string) (func(), error) {
+	if key == "" {
+		return func() {}, nil
+	}
+	c.appLocksMu.Lock()
+	if c.appLocks == nil {
+		c.appLocks = make(map[string]chan struct{})
+	}
+	ch, ok := c.appLocks[key]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		c.appLocks[key] = ch
+	}
+	c.appLocksMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func payloadLockKey(p Payload) string {
+	switch p.Kind {
+	case "deploy":
+		if p.App != "" {
+			return "app:" + p.App
+		}
+		return "deploy"
+	case "build":
+		if p.App != "" {
+			return "build:" + p.App + "/" + p.Service
+		}
+		return ""
+	case "operate":
+		if p.App != "" {
+			return "app:" + p.App
+		}
+		if name := p.Operation.Args["name"]; name != "" {
+			return "op:" + name
+		}
+		return "operate"
+	default:
+		return ""
+	}
 }
 
 // Journal sweep pacing. A healthy Node settles each key when its report is acknowledged, so the
@@ -531,6 +800,8 @@ var terminalStatus = map[string]bool{"success": true, "failure": true, "unknown"
 // Convex cannot know it. A command Convex does not know keeps its key for an operator and is not
 // asked about again.
 func (c *Client) sweepJournal(ctx context.Context, forced bool) error {
+	c.sweepMu.Lock()
+	defer c.sweepMu.Unlock()
 	candidates := c.journal.sweepCandidates()
 	if len(candidates) == 0 {
 		return nil
@@ -576,7 +847,7 @@ func (c *Client) sweepJournal(ctx context.Context, forced bool) error {
 				done = append(done, r.Key)
 			case s == "missing":
 				// Nothing confirms it cannot be delivered again.
-				c.journal.review[r.Key] = true
+				c.journal.markReview(r.Key)
 			default:
 				// Pending, running, not answered, or a status this agent does not know: the
 				// command may be delivered again, so the key stays.
@@ -598,7 +869,7 @@ func (c *Client) execute(ctx context.Context, cmd pendingCommand) error {
 	// leases fence only Convex writes; a command can be re-delivered after a lost result or a
 	// restart, and its deterministic key (deployment, step, Node for pipeline steps) finds the
 	// outcome recorded here, which is reported again instead of building or deploying twice.
-	key := c.nodeID + ":" + cmd.Key
+	key := c.currentNodeID() + ":" + cmd.Key
 	if journaled {
 		if _, exists, _ := c.journal.lookup(key, cmd.ID); !exists && c.journal.full() {
 			// Make room from keys Convex has already acknowledged before refusing. The command is
@@ -637,6 +908,11 @@ func (c *Client) execute(ctx context.Context, cmd pendingCommand) error {
 		if payload.Kind != cmd.Kind {
 			return errors.New("command kind mismatch")
 		}
+		unlock, err := c.acquireLock(ctx, payloadLockKey(payload))
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		if err = c.journal.append(key, cmd.ID, "accepted"); err != nil {
 			return err
 		}
@@ -791,34 +1067,47 @@ const maxSpecBytes = 64 * 1024
 
 func idleDelay(previous time.Duration, busy bool) time.Duration {
 	if busy {
-		return time.Second
+		return 0
 	}
-	if previous < 2*time.Second {
-		return 2 * time.Second
+	if previous < 250*time.Millisecond {
+		return 250 * time.Millisecond
 	}
 	next := previous * 2
-	if next > 30*time.Second {
-		next = 30 * time.Second
+	if next > 5*time.Second {
+		next = 5 * time.Second
 	}
 	return next
 }
 func (c *Client) Run(ctx context.Context) error {
+	hbDone := make(chan struct{})
+	go func() { defer close(hbDone); c.runHeartbeats(ctx) }()
+	defer func() { <-hbDone }()
 	if c.Mesh != nil {
 		mesh := make(chan struct{})
 		go func() { defer close(mesh); c.RunMesh(ctx, *c.Mesh) }()
 		defer func() { <-mesh }()
 	}
+	defer c.wg.Wait()
 	var delay time.Duration
 	for {
-		busy, err := c.Step(ctx)
+		busy, err := c.step(ctx, true)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		var hb heartbeatError
+		if !errors.As(err, &hb) {
+			c.setBlocked(c.commandsBlocked(err))
 		}
 		// Errors never carry response bodies or payloads, so they are safe to log. Cached journal
 		// outcomes survive a control network outage; reclaiming a command only uploads that
 		// result, it does not repeat the effect.
+		c.stepLogMu.Lock()
 		c.stepLog.observe(c.now(), err, c.logf)
+		c.stepLogMu.Unlock()
 		delay = idleDelay(delay, busy && err == nil)
+		if delay == 0 {
+			continue
+		}
 		b := make([]byte, 1)
 		if _, err := rand.Read(b); err != nil {
 			return err

@@ -360,7 +360,7 @@ func TestConnectConvexAppliesOnlyChangedRevisions(t *testing.T) {
 	if full != 1 || unchanged != 6 {
 		t.Fatalf("state polls: full=%d unchanged=%d", full, unchanged)
 	}
-	if a.sidecar.Ops("expose") != exposes || a.sidecar.Ops("set_fleet") != 2 {
+	if a.sidecar.Ops("expose") != exposes || a.sidecar.Ops("set_fleet") != 1 {
 		t.Fatalf("an unchanged revision was applied: expose=%d set_fleet=%d", a.sidecar.Ops("expose"), a.sidecar.Ops("set_fleet"))
 	}
 	f.link("cache", peer, a.credential, 6379, 16379)

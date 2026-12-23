@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Container and volume names are joins: `<app>-<service>` and `<app>-<volume>`. App, service and
@@ -29,6 +30,7 @@ const (
 )
 
 type containerInfo struct {
+	ID     string `json:"Id"`
 	Name   string `json:"Name"` // "/<name>"
 	Config struct {
 		Labels map[string]string `json:"Labels"`
@@ -41,7 +43,239 @@ type containerInfo struct {
 }
 
 type volumeInfo struct {
+	Name   string            `json:"Name"`
 	Labels map[string]string `json:"Labels"`
+}
+
+type deployInspectCache struct {
+	mu         sync.Mutex
+	containers map[string]*containerInfo // nil value means confirmed absent
+	volumes    map[string]*volumeInfo    // nil value means confirmed absent
+}
+
+func newDeployInspectCache() *deployInspectCache {
+	return &deployInspectCache{
+		containers: make(map[string]*containerInfo),
+		volumes:    make(map[string]*volumeInfo),
+	}
+}
+
+func (c *deployInspectCache) getContainer(key string) (*containerInfo, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info, ok := c.containers[key]
+	return info, ok
+}
+
+func (c *deployInspectCache) putContainer(key string, info *containerInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.containers[key] = info
+	if info != nil {
+		if name := strings.TrimPrefix(info.Name, "/"); name != "" {
+			c.containers[name] = info
+		}
+		if info.ID != "" {
+			c.containers[info.ID] = info
+		}
+	}
+}
+
+func (c *deployInspectCache) containerExists(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info, ok := c.containers[name]
+	if !ok {
+		return true
+	}
+	return info != nil
+}
+
+func (c *deployInspectCache) getVolume(name string) (*volumeInfo, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info, ok := c.volumes[name]
+	return info, ok
+}
+
+func (c *deployInspectCache) putVolume(name string, info *volumeInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.volumes[name] = info
+}
+
+func parseMissingFromStderr(stderr string, names []string) map[string]bool {
+	missing := make(map[string]bool)
+	for _, line := range strings.Split(stderr, "\n") {
+		lower := strings.ToLower(line)
+		if !strings.Contains(lower, "no such") {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		for _, name := range names {
+			if strings.HasSuffix(trimmed, ": "+name) || strings.HasSuffix(trimmed, " "+name) {
+				missing[name] = true
+			}
+		}
+	}
+	return missing
+}
+
+func (r ShellRunner) inspectContainersBatch(ctx context.Context, names []string, cache *deployInspectCache) error {
+	var pending []string
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if _, ok := cache.getContainer(name); !ok {
+			pending = append(pending, name)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if len(pending) == 1 {
+		var info containerInfo
+		found, err := r.inspect(ctx, "container", pending[0], &info)
+		if err != nil {
+			return err
+		}
+		if found {
+			cp := info
+			cache.putContainer(pending[0], &cp)
+		} else {
+			cache.putContainer(pending[0], nil)
+		}
+		return nil
+	}
+	args := make([]string, 0, len(pending)+2)
+	args = append(args, "container", "inspect")
+	args = append(args, pending...)
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, r.cli(), args...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	runErr := cmd.Run()
+	if runErr != nil && !strings.Contains(strings.ToLower(stderr.String()+stdout.String()), "no such") {
+		return fmt.Errorf("inspect container %s: %w", pending[0], runErr)
+	}
+	if len(bytes.TrimSpace(stdout.Bytes())) > 0 {
+		var results []containerInfo
+		if json.Unmarshal(stdout.Bytes(), &results) == nil {
+			for i := range results {
+				cp := results[i]
+				if name := strings.TrimPrefix(cp.Name, "/"); name != "" {
+					cache.putContainer(name, &cp)
+				}
+				if cp.ID != "" {
+					cache.putContainer(cp.ID, &cp)
+				}
+			}
+		}
+	}
+	if runErr != nil {
+		for name := range parseMissingFromStderr(stderr.String()+"\n"+stdout.String(), pending) {
+			if _, ok := cache.getContainer(name); !ok {
+				cache.putContainer(name, nil)
+			}
+		}
+	}
+	// Fall back to individual inspects for any unresolved names (e.g. partial CLI fakes that
+	// only read one argument or omit Name/Id fields).
+	for _, name := range pending {
+		if _, ok := cache.getContainer(name); ok {
+			continue
+		}
+		var info containerInfo
+		found, err := r.inspect(ctx, "container", name, &info)
+		if err != nil {
+			return err
+		}
+		if found {
+			cp := info
+			cache.putContainer(name, &cp)
+		} else {
+			cache.putContainer(name, nil)
+		}
+	}
+	return nil
+}
+
+func (r ShellRunner) inspectVolumesBatch(ctx context.Context, names []string, cache *deployInspectCache) error {
+	var pending []string
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if _, ok := cache.getVolume(name); !ok {
+			pending = append(pending, name)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if len(pending) == 1 {
+		var info volumeInfo
+		found, err := r.inspect(ctx, "volume", pending[0], &info)
+		if err != nil {
+			return err
+		}
+		if found {
+			cp := info
+			cache.putVolume(pending[0], &cp)
+		} else {
+			cache.putVolume(pending[0], nil)
+		}
+		return nil
+	}
+	args := make([]string, 0, len(pending)+2)
+	args = append(args, "volume", "inspect")
+	args = append(args, pending...)
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, r.cli(), args...)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	runErr := cmd.Run()
+	if runErr != nil && !strings.Contains(strings.ToLower(stderr.String()+stdout.String()), "no such") {
+		return fmt.Errorf("inspect volume %s: %w", pending[0], runErr)
+	}
+	if len(bytes.TrimSpace(stdout.Bytes())) > 0 {
+		var results []volumeInfo
+		if json.Unmarshal(stdout.Bytes(), &results) == nil {
+			for i := range results {
+				cp := results[i]
+				if cp.Name != "" {
+					cache.putVolume(cp.Name, &cp)
+				}
+			}
+		}
+	}
+	if runErr != nil {
+		for name := range parseMissingFromStderr(stderr.String()+"\n"+stdout.String(), pending) {
+			if _, ok := cache.getVolume(name); !ok {
+				cache.putVolume(name, nil)
+			}
+		}
+	}
+	for _, name := range pending {
+		if _, ok := cache.getVolume(name); ok {
+			continue
+		}
+		var info volumeInfo
+		found, err := r.inspect(ctx, "volume", name, &info)
+		if err != nil {
+			return err
+		}
+		if found {
+			cp := info
+			cache.putVolume(name, &cp)
+		} else {
+			cache.putVolume(name, nil)
+		}
+	}
+	return nil
 }
 
 // inspect runs `docker <kind> inspect <name>` and decodes its single result into out. It reports
@@ -80,11 +314,34 @@ func (r ShellRunner) inspect(ctx context.Context, kind, name string, out any) (b
 // The shape test reads the name, the networks and the alias only. Mounts, ports, the image and the
 // command are what a deploy changes, so a container that differs from the spec in them (extra
 // read-only bind mounts an operator added by hand, say) is adopted when its shape matches.
-func (r ShellRunner) ownContainer(ctx context.Context, name, app, service string, adopted bool) error {
+func (r ShellRunner) ownContainer(ctx context.Context, name, app, service string, adopted bool, cache *deployInspectCache) error {
 	var info containerInfo
-	found, err := r.inspect(ctx, "container", name, &info)
-	if err != nil || !found {
-		return err
+	var found bool
+	if cache != nil {
+		if cached, ok := cache.getContainer(name); ok {
+			if cached == nil {
+				return nil
+			}
+			info, found = *cached, true
+		}
+	}
+	if !found {
+		var err error
+		found, err = r.inspect(ctx, "container", name, &info)
+		if err != nil {
+			return err
+		}
+		if cache != nil {
+			if found {
+				cp := info
+				cache.putContainer(name, &cp)
+			} else {
+				cache.putContainer(name, nil)
+			}
+		}
+		if !found {
+			return nil
+		}
 	}
 	if owner, ok := info.Config.Labels[LabelApp]; ok {
 		if owner == app && info.Config.Labels[LabelService] == service {
@@ -135,18 +392,28 @@ func hubShaped(name string, info containerInfo, app string, single bool) bool {
 // adoptedContainers names the unlabelled containers the operator adopted for this deploy
 // (ownContainer). This deploy replaces them, so a volume they mount counts as mounted by this
 // App's own containers.
-func (r ShellRunner) ownVolumes(ctx context.Context, app string, args, adoptedContainers []string) error {
-	var create, adopt []string
+func (r ShellRunner) ownVolumes(ctx context.Context, app string, args, adoptedContainers []string, cache *deployInspectCache) error {
+	if cache == nil {
+		cache = newDeployInspectCache()
+	}
+	var unique []string
+	seen := make(map[string]bool)
 	for _, name := range mountedVolumes(args) {
-		if slices.Contains(create, name) || slices.Contains(adopt, name) {
-			continue
+		if !seen[name] {
+			seen[name] = true
+			unique = append(unique, name)
 		}
-		var info volumeInfo
-		found, err := r.inspect(ctx, "volume", name, &info)
-		if err != nil {
-			return err
-		}
-		if !found {
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	if err := r.inspectVolumesBatch(ctx, unique, cache); err != nil {
+		return err
+	}
+	var create, adopt []string
+	for _, name := range unique {
+		info, _ := cache.getVolume(name)
+		if info == nil {
 			create = append(create, name)
 			continue
 		}
@@ -156,19 +423,41 @@ func (r ShellRunner) ownVolumes(ctx context.Context, app string, args, adoptedCo
 			}
 			// The label names the App, not the deploy kind: the Hub's single container `db` and
 			// App db's services both label what they create erainfra.app=db. The users decide.
-			if err := r.checkVolumeUsers(ctx, name, app, true, adoptedContainers); err != nil {
+			if err := r.checkVolumeUsers(ctx, name, app, true, adoptedContainers, cache); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := r.ownUnlabelledVolume(ctx, name, app, adoptedContainers); err != nil {
+		if err := r.ownUnlabelledVolume(ctx, name, app, adoptedContainers, cache); err != nil {
 			return err
 		}
 		adopt = append(adopt, name)
 	}
-	for _, name := range create {
+	if len(create) == 1 {
+		name := create[0]
 		if out, err := r.combinedOutput(exec.CommandContext(ctx, r.cli(), "volume", "create", "--label", LabelApp+"="+app, name)); err != nil {
 			return fmt.Errorf("volume %s: %w: %s", name, err, strings.TrimSpace(string(out)))
+		}
+	} else if len(create) > 1 {
+		errs := make([]error, len(create))
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 8)
+		for i, name := range create {
+			wg.Add(1)
+			go func(idx int, name string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if out, err := r.combinedOutput(exec.CommandContext(ctx, r.cli(), "volume", "create", "--label", LabelApp+"="+app, name)); err != nil {
+					errs[idx] = fmt.Errorf("volume %s: %w: %s", name, err, strings.TrimSpace(string(out)))
+				}
+			}(i, name)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return err
+			}
 		}
 	}
 	for _, name := range adopt {
@@ -193,7 +482,7 @@ func (r ShellRunner) ownVolumes(ctx context.Context, app string, args, adoptedCo
 // are not each other's replacements: deploying the services while the single container still runs
 // would put two databases on one data directory, the same harm with one App name. Convex deploys
 // only services, so a single container is always the other kind.
-func (r ShellRunner) ownUnlabelledVolume(ctx context.Context, name, app string, adoptedContainers []string) error {
+func (r ShellRunner) ownUnlabelledVolume(ctx context.Context, name, app string, adoptedContainers []string, cache *deployInspectCache) error {
 	owner, recorded, err := r.recordedVolumeOwner(name)
 	if err != nil {
 		return err
@@ -202,27 +491,30 @@ func (r ShellRunner) ownUnlabelledVolume(ctx context.Context, name, app string, 
 		return fmt.Errorf("volume %s was adopted by App %q on this Node, not App %q; refusing to mount it "+
 			"(docs/infra-management.md, \"Names and ownership\")", name, owner, app)
 	}
-	return r.checkVolumeUsers(ctx, name, app, false, adoptedContainers)
+	return r.checkVolumeUsers(ctx, name, app, false, adoptedContainers, cache)
 }
 
 // checkVolumeUsers refuses the volume unless every container that mounts it, running or stopped,
 // is one this deploy may share it with: one of this App's service containers. It runs
 // for a volume labelled for this App as well as an unlabelled one, since the label says nothing
 // about which of the App's deploy kinds wrote the data.
-func (r ShellRunner) checkVolumeUsers(ctx context.Context, name, app string, volumeLabelled bool, adoptedContainers []string) error {
+func (r ShellRunner) checkVolumeUsers(ctx context.Context, name, app string, volumeLabelled bool, adoptedContainers []string, cache *deployInspectCache) error {
 	ids, err := r.volumeUsers(ctx, name)
 	if err != nil {
 		return err
 	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := r.inspectContainersBatch(ctx, ids, cache); err != nil {
+		return err
+	}
 	for _, id := range ids {
-		var info containerInfo
-		found, err := r.inspect(ctx, "container", id, &info)
-		if err != nil {
-			return err
-		}
-		if !found {
+		cached, _ := cache.getContainer(id)
+		if cached == nil {
 			continue // removed since it was listed
 		}
+		info := *cached
 		container := strings.TrimPrefix(info.Name, "/")
 		if container == "" {
 			container = id

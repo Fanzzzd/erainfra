@@ -67,6 +67,9 @@ func (m *MeshManager) Close() error {
 	if m == nil {
 		return nil
 	}
+	if m.client != nil {
+		_ = m.client.Close()
+	}
 	if m.child != nil {
 		_ = m.child.Close()
 	}

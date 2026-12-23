@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,14 +51,42 @@ type loaded struct {
 	routes   map[string]string // label -> loopback upstream; "" = known App, no reachable Node
 }
 
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+func newProxyBufferPool() *proxyBufferPool {
+	return &proxyBufferPool{
+		pool: sync.Pool{New: func() any {
+			b := make([]byte, 32*1024)
+			return &b
+		}},
+	}
+}
+
+func (bp *proxyBufferPool) Get() []byte {
+	return *bp.pool.Get().(*[]byte)
+}
+
+func (bp *proxyBufferPool) Put(b []byte) {
+	if cap(b) >= 32*1024 {
+		b = b[:32*1024]
+		bp.pool.Put(&b)
+	}
+}
+
 // Proxy is the gateway's http.Handler. It is safe for concurrent use; Reload swaps the table
 // atomically, so a request uses one table from start to finish.
 type Proxy struct {
 	cfg       Config
 	zones     []string
+	dotZones  []string
 	table     atomic.Pointer[loaded]
 	transport *http.Transport
 	rp        *httputil.ReverseProxy
+
+	statMu   sync.Mutex
+	lastStat fs.FileInfo
 
 	mu       sync.Mutex
 	lastErr  string
@@ -83,6 +113,7 @@ func New(cfg Config) (*Proxy, error) {
 			return nil, errors.New("gateway zones must be domain names such as example.com")
 		}
 		p.zones = append(p.zones, z)
+		p.dotZones = append(p.dotZones, "."+z)
 	}
 	if len(p.zones) == 0 {
 		return nil, errors.New("gateway needs at least one zone")
@@ -100,8 +131,9 @@ func New(cfg Config) (*Proxy, error) {
 		DisableCompression: true,
 	}
 	p.rp = &httputil.ReverseProxy{
-		Rewrite:   p.rewrite,
-		Transport: p.transport,
+		Rewrite:    p.rewrite,
+		Transport:  p.transport,
+		BufferPool: newProxyBufferPool(),
 		// Flush every write: server-sent events and long downloads reach the client as the App
 		// produces them. Upgraded connections (WebSocket) are copied raw by ReverseProxy.
 		FlushInterval: -1,
@@ -167,8 +199,8 @@ func (p *Proxy) label(host string) string {
 		host = h
 	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	for _, z := range p.zones {
-		if l, ok := strings.CutSuffix(host, "."+z); ok && ValidLabel(l) {
+	for _, dz := range p.dotZones {
+		if l, ok := strings.CutSuffix(host, dz); ok && ValidLabel(l) {
 			return l
 		}
 	}
@@ -217,15 +249,40 @@ func (p *Proxy) health(w http.ResponseWriter, t *loaded) {
 // Reload reads RoutesFile and swaps in its table if its revision is new. A file that is missing
 // or invalid leaves the last table in place.
 func (p *Proxy) Reload() (changed bool, err error) {
-	t, err := ReadTable(p.cfg.RoutesFile)
+	info, err := os.Stat(p.cfg.RoutesFile)
 	if err != nil {
+		p.statMu.Lock()
+		p.lastStat = nil
+		p.statMu.Unlock()
 		return false, err
 	}
+	p.statMu.Lock()
+	unchanged := p.lastStat != nil &&
+		os.SameFile(p.lastStat, info) &&
+		p.lastStat.Size() == info.Size() &&
+		p.lastStat.ModTime().Equal(info.ModTime()) &&
+		p.table.Load() != nil
+	p.statMu.Unlock()
+	if unchanged {
+		return false, nil
+	}
+
+	t, err := ReadTable(p.cfg.RoutesFile)
+	if err != nil {
+		p.statMu.Lock()
+		p.lastStat = nil
+		p.statMu.Unlock()
+		return false, err
+	}
+	p.statMu.Lock()
+	p.lastStat = info
+	p.statMu.Unlock()
+
 	current := p.table.Load()
 	if current != nil && current.revision == t.Revision {
 		return false, nil
 	}
-	next := &loaded{revision: t.Revision, routes: map[string]string{}}
+	next := &loaded{revision: t.Revision, routes: make(map[string]string, len(t.Routes))}
 	for _, r := range t.Routes {
 		if r.Upstream == nil {
 			next.routes[r.Host] = ""

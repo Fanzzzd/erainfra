@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/rename"
 )
@@ -73,54 +74,161 @@ func (r ShellRunner) DeployAppAdopting(ctx context.Context, app string, services
 	net := app + "-net"
 	// Every name this App's services take must be this App's before anything is replaced, so a
 	// refusal leaves the Node as it was (ownership.go).
+	cache := newDeployInspectCache()
+	containerNames := make([]string, len(services))
 	var mounts []string
-	for _, s := range services {
-		name := app + "-" + s.Name
-		if err := r.ownContainer(ctx, name, app, s.Name, slices.Contains(adopt, name)); err != nil {
-			return "", err
-		}
+	for i, s := range services {
+		containerNames[i] = app + "-" + s.Name
 		mounts = append(mounts, s.Args...) // validated flag/value pairs, so they concatenate
 	}
-	if err := r.ownVolumes(ctx, app, mounts, adopt); err != nil {
+	if err := r.inspectContainersBatch(ctx, containerNames, cache); err != nil {
+		return "", err
+	}
+	for i, s := range services {
+		name := containerNames[i]
+		if err := r.ownContainer(ctx, name, app, s.Name, slices.Contains(adopt, name), cache); err != nil {
+			return "", err
+		}
+	}
+	if err := r.ownVolumes(ctx, app, mounts, adopt, cache); err != nil {
 		return "", err
 	}
 	var b strings.Builder
-	// Ensure the shared network. `network create` errors if it already exists — that's fine on
-	// re-deploy, so only surface a failure when the network still isn't there afterwards.
-	if out, err := r.combinedOutput(exec.CommandContext(ctx, d, "network", "create", net)); err != nil {
-		if exec.CommandContext(ctx, d, "network", "inspect", net).Run() != nil {
-			return string(out), fmt.Errorf("network %s: %w", net, err)
+	// Check whether the shared network already exists first (1 fork on redeploys instead of
+	// failing `network create` and then inspecting). If missing, create it and re-inspect on error
+	// in case another deploy created it concurrently.
+	if exec.CommandContext(ctx, d, "network", "inspect", net).Run() != nil {
+		if out, err := r.combinedOutput(exec.CommandContext(ctx, d, "network", "create", net)); err != nil {
+			if exec.CommandContext(ctx, d, "network", "inspect", net).Run() != nil {
+				return string(out), fmt.Errorf("network %s: %w", net, err)
+			}
 		}
 	}
-	for _, s := range services {
-		name := app + "-" + s.Name
-		if exec.CommandContext(ctx, d, "image", "inspect", s.Image).Run() != nil {
-			if out, err := r.combinedOutput(exec.CommandContext(ctx, d, "pull", s.Image)); err != nil {
-				return b.String() + string(out), fmt.Errorf("pull %s: %w", s.Name, err)
-			} else {
-				b.Write(out)
-			}
-		}
-		run := []string{"run", "-d", "--name", name, "--network", net, "--network-alias", s.Name, "--restart", "unless-stopped"}
-		run = append(run, ownershipLabels(app, s.Name)...)
-		if len(s.Env) > 0 {
-			ef, err := writeEnvFile(s.Env)
-			if err != nil {
-				return b.String(), fmt.Errorf("env-file %s: %w", s.Name, err)
-			}
-			defer removeSecretPath(ef)
-			run = append(run, "--env-file", ef)
-		}
-		run = append(run, s.Args...)
-		run = append(run, s.Image)
-		_ = exec.CommandContext(ctx, d, "rm", "-f", name).Run() // replace this service's prior container
-		out, err := r.combinedOutput(exec.CommandContext(ctx, d, run...))
-		b.Write(out)
+	pullOut, err := r.ensureImages(ctx, d, services)
+	b.WriteString(pullOut)
+	if err != nil {
+		return b.String(), err
+	}
+	if len(services) == 1 {
+		s := services[0]
+		out, err := r.runService(ctx, d, net, app, s, cache.containerExists(containerNames[0]))
+		b.WriteString(out)
 		if err != nil {
-			return b.String(), fmt.Errorf("run %s: %w", s.Name, err)
+			return b.String(), err
 		}
+		return b.String(), nil
+	}
+	outputs := make([]string, len(services))
+	errs := make([]error, len(services))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, s := range services {
+		wg.Add(1)
+		go func(idx int, s Service, replace bool) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			outputs[idx], errs[idx] = r.runService(ctx, d, net, app, s, replace)
+		}(i, s, cache.containerExists(containerNames[i]))
+	}
+	wg.Wait()
+	var firstErr error
+	for i := range services {
+		b.WriteString(outputs[i])
+		if firstErr == nil && errs[i] != nil {
+			firstErr = errs[i]
+		}
+	}
+	if firstErr != nil {
+		return b.String(), firstErr
 	}
 	return b.String(), nil
+}
+
+func (r ShellRunner) ensureImages(ctx context.Context, d string, services []Service) (string, error) {
+	type imgReq struct {
+		image       string
+		serviceName string
+	}
+	var unique []imgReq
+	seen := make(map[string]bool, len(services))
+	for _, s := range services {
+		if !seen[s.Image] {
+			seen[s.Image] = true
+			unique = append(unique, imgReq{image: s.Image, serviceName: s.Name})
+		}
+	}
+	if len(unique) == 1 {
+		req := unique[0]
+		if exec.CommandContext(ctx, d, "image", "inspect", req.image).Run() != nil {
+			out, err := r.combinedOutput(exec.CommandContext(ctx, d, "pull", req.image))
+			if err != nil {
+				return string(out), fmt.Errorf("pull %s: %w", req.serviceName, err)
+			}
+			return string(out), nil
+		}
+		return "", nil
+	}
+	pullCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	outputs := make([]string, len(unique))
+	errs := make([]error, len(unique))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, req := range unique {
+		wg.Add(1)
+		go func(idx int, req imgReq) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-pullCtx.Done():
+				return
+			}
+			if exec.CommandContext(pullCtx, d, "image", "inspect", req.image).Run() != nil {
+				out, err := r.combinedOutput(exec.CommandContext(pullCtx, d, "pull", req.image))
+				outputs[idx] = string(out)
+				if err != nil {
+					errs[idx] = fmt.Errorf("pull %s: %w", req.serviceName, err)
+					cancel()
+				}
+			}
+		}(i, req)
+	}
+	wg.Wait()
+	var b strings.Builder
+	var firstErr error
+	for i := range unique {
+		b.WriteString(outputs[i])
+		if firstErr == nil && errs[i] != nil {
+			firstErr = errs[i]
+		}
+	}
+	return b.String(), firstErr
+}
+
+func (r ShellRunner) runService(ctx context.Context, d, net, app string, s Service, replaceExisting bool) (string, error) {
+	name := app + "-" + s.Name
+	run := []string{"run", "-d", "--name", name, "--network", net, "--network-alias", s.Name, "--restart", "unless-stopped"}
+	run = append(run, ownershipLabels(app, s.Name)...)
+	if len(s.Env) > 0 {
+		ef, err := writeEnvFile(s.Env)
+		if err != nil {
+			return "", fmt.Errorf("env-file %s: %w", s.Name, err)
+		}
+		defer removeSecretPath(ef)
+		run = append(run, "--env-file", ef)
+	}
+	run = append(run, s.Args...)
+	run = append(run, s.Image)
+	if replaceExisting {
+		_ = exec.CommandContext(ctx, d, "rm", "-f", name).Run() // replace this service's prior container
+	}
+	out, err := r.combinedOutput(exec.CommandContext(ctx, d, run...))
+	if err != nil {
+		return string(out), fmt.Errorf("run %s: %w", s.Name, err)
+	}
+	return string(out), nil
 }
 
 // writeEnvFile writes KEY=VALUE lines to a 0600 temp file for `docker run --env-file`.
