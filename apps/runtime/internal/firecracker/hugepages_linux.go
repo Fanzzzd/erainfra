@@ -143,7 +143,7 @@ func configureMachineHugePages(
 			"vm", vmID, "error", patchErr)
 		return nil
 	}
-	if actual == "" || strings.EqualFold(actual, "None") {
+	if strings.EqualFold(actual, "None") {
 		res.Release()
 		slog.Warn("Firecracker huge_pages remained disabled after PATCH error; continuing with 4 KiB/THP",
 			"vm", vmID, "error", patchErr)

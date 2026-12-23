@@ -78,6 +78,57 @@ func TestReadHugePageStats(t *testing.T) {
 	}
 }
 
+func TestReadHugePageStatsReadsResvBeforeFree(t *testing.T) {
+	// Simulate an external consumer that holds 256 reserved pages out of 1024
+	// total (true usable free = 768) and faults all 256 pages right after the
+	// first counter read (dropping both free_hugepages and resv_hugepages from
+	// 1024/256 to 768/0). Reading resv_hugepages before free_hugepages must
+	// never overestimate usable free pages (> 768).
+	freePages := int64(1024)
+	resvPages := int64(256)
+	var readOrder []string
+	faulted := false
+
+	stats, err := readHugePageStatsWith("/fake", func(path string) (int64, error) {
+		name := filepath.Base(path)
+		readOrder = append(readOrder, name)
+		switch name {
+		case "nr_hugepages":
+			return 1024, nil
+		case "resv_hugepages":
+			val := resvPages
+			if !faulted {
+				// External consumer faults all 256 reserved pages immediately
+				// after resv_hugepages is read.
+				freePages -= 256
+				resvPages -= 256
+				faulted = true
+			}
+			return val, nil
+		case "free_hugepages":
+			val := freePages
+			if !faulted {
+				freePages -= 256
+				resvPages -= 256
+				faulted = true
+			}
+			return val, nil
+		default:
+			return 0, errors.New("unexpected file: " + name)
+		}
+	})
+	if err != nil {
+		t.Fatalf("readHugePageStatsWith() error: %v", err)
+	}
+	if len(readOrder) != 3 || readOrder[1] != "resv_hugepages" || readOrder[2] != "free_hugepages" {
+		t.Fatalf("read order = %v, want [nr_hugepages resv_hugepages free_hugepages]", readOrder)
+	}
+	usableFree := max(stats.FreePages-stats.ResvPages, 0)
+	if usableFree > 768 {
+		t.Fatalf("usableFree = %d (free=%d resv=%d), overestimated true 768", usableFree, stats.FreePages, stats.ResvPages)
+	}
+}
+
 func TestHugePagePoolAutoPreventsMAPNoReserveOvercommit(t *testing.T) {
 	// Host has 4096 static 2 MiB pages (8192 MiB). Simulate MAP_NORESERVE
 	// demand paging where free_hugepages stays at 4096 even after VM1 boots.

@@ -154,6 +154,31 @@ func TestConfigureMachineHugePagesAmbiguousFailure(t *testing.T) {
 		}
 	})
 
+	t.Run("ambiguous PATCH with missing or empty huge_pages keeps reservation and aborts boot", func(t *testing.T) {
+		for _, body := range []string{
+			`{"vcpu_count":2,"mem_size_mib":1024}`,
+			`{"vcpu_count":2,"mem_size_mib":1024,"huge_pages":null}`,
+			`{"vcpu_count":2,"mem_size_mib":1024,"huge_pages":""}`,
+		} {
+			pool, res := newPool(t, HugePagesAuto)
+			socket := startFakeFirecrackerSocket(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch {
+					dropConnection(w)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			})
+			if err := configureMachineHugePages(context.Background(), socket, HugePagesAuto, res, "vm-unknown"); err == nil {
+				t.Fatalf("expected error for unknown huge_pages response %s", body)
+			}
+			if pool.CommittedPages() != 512 {
+				t.Fatalf("committed = %d for %s, want 512 kept held until VMM exit", pool.CommittedPages(), body)
+			}
+			res.Release()
+		}
+	})
+
 	t.Run("ambiguous PATCH with failing GET keeps reservation and aborts boot", func(t *testing.T) {
 		pool, res := newPool(t, HugePagesAuto)
 		socket := startFakeFirecrackerSocket(t, func(w http.ResponseWriter, _ *http.Request) {

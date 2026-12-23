@@ -44,20 +44,30 @@ type hugePageStats struct {
 	ResvPages  int64
 }
 
-// readHugePageStats reads nr_hugepages, free_hugepages, and resv_hugepages from
+// readHugePageStats reads nr_hugepages, resv_hugepages, and free_hugepages from
 // a Linux sysfs hugepage directory such as /sys/kernel/mm/hugepages/hugepages-2048kB.
+//
+// resv_hugepages MUST be read before free_hugepages: when an external consumer
+// faults reserved pages between reads, both counters decrease together. Reading
+// resv_hugepages first can only underestimate free-resv, whereas reading
+// free_hugepages first would pair a stale higher free count with a lower resv
+// count and overestimate available capacity.
 func readHugePageStats(dir string) (hugePageStats, error) {
-	total, err := readSysfsInt64(filepath.Join(dir, "nr_hugepages"))
+	return readHugePageStatsWith(dir, readSysfsInt64)
+}
+
+func readHugePageStatsWith(dir string, readInt func(path string) (int64, error)) (hugePageStats, error) {
+	total, err := readInt(filepath.Join(dir, "nr_hugepages"))
 	if err != nil {
 		return hugePageStats{}, fmt.Errorf("read nr_hugepages: %w", err)
 	}
-	free, err := readSysfsInt64(filepath.Join(dir, "free_hugepages"))
-	if err != nil {
-		return hugePageStats{}, fmt.Errorf("read free_hugepages: %w", err)
-	}
-	resv, err := readSysfsInt64(filepath.Join(dir, "resv_hugepages"))
+	resv, err := readInt(filepath.Join(dir, "resv_hugepages"))
 	if err != nil {
 		return hugePageStats{}, fmt.Errorf("read resv_hugepages: %w", err)
+	}
+	free, err := readInt(filepath.Join(dir, "free_hugepages"))
+	if err != nil {
+		return hugePageStats{}, fmt.Errorf("read free_hugepages: %w", err)
 	}
 	if total < 0 || free < 0 || resv < 0 {
 		return hugePageStats{}, fmt.Errorf("invalid hugepage counters: total=%d free=%d resv=%d", total, free, resv)
