@@ -81,9 +81,10 @@ type endpointRefusal struct {
 }
 
 type meshLoop struct {
-	c   *Client
-	o   MeshOptions
-	now func() time.Time
+	c          *Client
+	o          MeshOptions
+	now        func() time.Time
+	readRoutes func(string) (gw.Table, error)
 
 	published     *meshclient.Peer
 	publishedAt   time.Time
@@ -102,12 +103,13 @@ type meshLoop struct {
 	ingress         *MeshIngress // of the applied revision; nil when this Node is not a gateway
 	// tableRevision is the revision ingress came from. m.revision can be cleared to refetch while a
 	// link stays closed; the route table keeps the revision it was applied under.
-	tableRevision string
-	routesFor     string // the revision whose route table is on disk (or reported missing)
-	routesDirty   bool   // true when ingress/tableRevision has changes not yet flushed to RoutesFile
-	lastState     time.Time
-	stateDue      bool
-	lastFailure   map[string]time.Time
+	tableRevision       string
+	routesFor           string // the revision whose route table is on disk (or reported missing)
+	routesDirty         bool   // true when ingress/tableRevision has changes not yet flushed to RoutesFile
+	routesRevokePending bool   // true until pending revocations for desiredIngress are applied
+	lastState           time.Time
+	stateDue            bool
+	lastFailure         map[string]time.Time
 	// closed lists the snapshot's links this Node left closed, for tests and status.
 	closed []closedLink
 }
@@ -128,7 +130,7 @@ func newMeshLoop(c *Client, o MeshOptions) *meshLoop {
 	if o.Logf == nil {
 		o.Logf = oplog.Printf
 	}
-	return &meshLoop{c: c, o: o, now: c.now, lastFailure: map[string]time.Time{}}
+	return &meshLoop{c: c, o: o, now: c.now, readRoutes: gw.ReadTable, lastFailure: map[string]time.Time{}}
 }
 
 // RunMesh keeps the sidecar's address published in Convex and the sidecar converged to Convex's
@@ -216,6 +218,9 @@ func (m *meshLoop) tick(ctx context.Context) {
 		stateApplied = m.syncState(ctx)
 	}
 	if !stateApplied && m.desired != nil {
+		if m.routesRevokePending {
+			m.revokePendingRoutes()
+		}
 		if !m.converged {
 			m.applyPending(ctx)
 		} else if drifted(st, *m.desired) {
@@ -244,10 +249,29 @@ func (m *meshLoop) revokePendingRoutes() {
 	current := m.ingress
 	if !m.applied && m.tableRevision == "" {
 		if m.o.RoutesFile == "" {
+			m.routesRevokePending = false
 			return
 		}
-		tb, err := gw.ReadTable(m.o.RoutesFile)
-		if err != nil || !tb.Gateway {
+		tb, err := m.readRoutes(m.o.RoutesFile)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				m.routesRevokePending = false
+				return
+			}
+			if m.desiredIngress == nil {
+				m.ingress = nil
+				m.tableRevision = revokingRevision(m.desiredRevision)
+				m.routesDirty = true
+				m.routesRevokePending = false
+				m.writeRoutes()
+				return
+			}
+			m.fail("routes", "reading existing gateway route table failed; retrying: %v", err)
+			m.routesRevokePending = true
+			return
+		}
+		if !tb.Gateway {
+			m.routesRevokePending = false
 			return
 		}
 		routes := make([]IngressRoute, len(tb.Routes))
@@ -256,6 +280,7 @@ func (m *meshLoop) revokePendingRoutes() {
 		}
 		current = &MeshIngress{Routes: routes}
 	}
+	m.routesRevokePending = false
 	if m.desiredIngress == nil {
 		if current != nil {
 			m.ingress = nil
@@ -409,6 +434,7 @@ func (m *meshLoop) syncState(ctx context.Context) bool {
 	m.desiredIngress = ingress
 	m.desiredClosed = closed
 	m.converged = false
+	m.routesRevokePending = true
 	if len(closed) > 0 {
 		// Fetch the snapshot again at the next state poll, so a link closed for a transient reason
 		// (the Docker daemon still starting) opens without waiting for Convex to change.
@@ -429,6 +455,7 @@ func (m *meshLoop) applyPending(ctx context.Context) {
 	alreadyApplied := m.applied && m.tableRevision == m.desiredRevision
 	m.converged = true
 	m.applied = true
+	m.routesRevokePending = false
 	m.ingress, m.tableRevision = m.desiredIngress, m.desiredRevision
 	if !alreadyApplied || m.routesFor != m.tableRevision {
 		m.routesDirty = true

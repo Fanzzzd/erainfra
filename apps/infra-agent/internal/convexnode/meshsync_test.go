@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -767,5 +768,189 @@ func TestGatewayRevocationRetriesTransientWriteFailureAndPromotesOnConvergence(t
 	}
 	if changed, err := proxy.Reload(); err != nil || !changed {
 		t.Fatalf("proxy rev2 converged reload = (%v, %v), want (true, nil)", changed, err)
+	}
+}
+
+// After a process restart (!applied, empty tableRevision), a transient ReadTable failure while
+// Sidecar.ApplyDesired keeps failing must not stall gateway route revocations even when Convex
+// answers Unchanged on subsequent polls. Once ReadTable recovers, revoked local App routes are
+// dropped independently of sidecar convergence, and the full table promotes once ApplyDesired
+// succeeds.
+func TestGatewayRevocationRetriesAfterRestartReadError(t *testing.T) {
+	f := newFakeConvex(t)
+	g := newMeshNode(t, f, "gw")
+	routes := filepath.Join(t.TempDir(), "routes.json")
+	g.loop.o.RoutesFile = routes
+
+	localUpstream := "127.0.0.1:8080"
+	web1Upstream := "127.0.0.1:61234"
+	preRestart := gateway.Table{
+		V:        1,
+		Revision: "pre-restart-rev",
+		Gateway:  true,
+		Routes: []gateway.Route{
+			{Host: "localapp", Upstream: &localUpstream},
+			{Host: "web1", Upstream: &web1Upstream},
+		},
+	}
+	if err := gateway.WriteTable(routes, preRestart); err != nil {
+		t.Fatal(err)
+	}
+
+	proxy, err := gateway.New(gateway.Config{Zones: []string{"example.test"}, RoutesFile: routes, Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy initial reload = (%v, %v), want (true, nil)", changed, err)
+	}
+
+	app1, _ := provenPeer(f, "app-1")
+	app2, _ := provenPeer(f, "app-2")
+	// Desired snapshot after restart: localapp is revoked, web1 stays, web2 is new and fails bind.
+	f.gateway(g.credential, true)
+	f.route("web1", app1, 62001, 61234)
+	f.route("web2", app2, 62002, 61235)
+	g.sidecar.SetFailLink("ingress.web2", true)
+
+	failRead := true
+	g.loop.readRoutes = func(path string) (gateway.Table, error) {
+		if failRead {
+			return gateway.Table{}, errors.New("transient read failure")
+		}
+		return gateway.ReadTable(path)
+	}
+
+	// Tick 1: publish and fetch snapshot; ReadTable fails and ApplyDesired fails.
+	g.heartbeat()
+	g.advance(0)
+	g.advance(3 * time.Second)
+
+	if !g.loop.routesRevokePending {
+		t.Fatal("routesRevokePending must stay true after a transient ReadTable failure")
+	}
+	if g.loop.applied || g.loop.tableRevision != "" {
+		t.Fatalf("loop state after tick 1: applied=%v tableRevision=%q", g.loop.applied, g.loop.tableRevision)
+	}
+	tb := readRoutes(t, routes)
+	if tb.Revision != preRestart.Revision || len(tb.Routes) != 2 || upstreamOf(tb, "localapp") != localUpstream || upstreamOf(tb, "web1") != web1Upstream {
+		t.Fatalf("tick 1 unexpectedly modified RoutesFile: %+v", tb)
+	}
+	if g.logged("reading existing gateway route table failed; retrying") != 1 {
+		t.Fatalf("expected transient read failure log, got %q", g.logs)
+	}
+
+	// Tick 2: Convex returns Unchanged, ApplyDesired still fails, ReadTable now succeeds.
+	failRead = false
+	g.advance(10 * time.Second)
+
+	if _, _, full, unchanged := f.counts(); full != 1 || unchanged != 1 {
+		t.Fatalf("state poll counts after tick 2: full=%d unchanged=%d, want 1 and 1", full, unchanged)
+	}
+	if g.loop.routesRevokePending {
+		t.Fatal("routesRevokePending should clear after ReadTable recovers")
+	}
+	if g.loop.applied {
+		t.Fatal("applied must stay false while ApplyDesired is still failing")
+	}
+	tb = readRoutes(t, routes)
+	if !tb.Gateway || len(tb.Routes) != 1 || upstreamOf(tb, "web1") != web1Upstream || upstreamOf(tb, "localapp") != "" || upstreamOf(tb, "web2") != "" {
+		t.Fatalf("tick 2 routes = %+v, want only web1", tb)
+	}
+	if !strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
+		t.Fatalf("tick 2 revision %q must carry revoking suffix", tb.Revision)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy tick 2 revocation reload = (%v, %v), want (true, nil)", changed, err)
+	}
+
+	// Tick 3: ApplyDesired succeeds; full table promotes under <rev>.
+	g.sidecar.SetFailLink("ingress.web2", false)
+	g.advance(time.Second)
+
+	if !g.loop.applied || !g.loop.converged || g.loop.routesRevokePending {
+		t.Fatalf("tick 3 loop state: applied=%v converged=%v revokePending=%v", g.loop.applied, g.loop.converged, g.loop.routesRevokePending)
+	}
+	tb = readRoutes(t, routes)
+	if !tb.Gateway || len(tb.Routes) != 2 || upstreamOf(tb, "web1") != web1Upstream || upstreamOf(tb, "web2") != "127.0.0.1:61235" || upstreamOf(tb, "localapp") != "" {
+		t.Fatalf("tick 3 promoted routes = %+v, want web1 and web2", tb)
+	}
+	if tb.Revision != g.loop.desiredRevision || strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
+		t.Fatalf("tick 3 revision = %q, want %q", tb.Revision, g.loop.desiredRevision)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy tick 3 promoted reload = (%v, %v), want (true, nil)", changed, err)
+	}
+}
+
+// After a process restart, if the Node is demoted from gateway while ReadTable fails with a
+// non-ErrNotExist error and Sidecar.ApplyDesired also fails, RoutesFile must still be overwritten
+// immediately with Gateway:false and empty routes without waiting to parse the stale file.
+func TestGatewayDemotionAfterRestartIgnoresReadError(t *testing.T) {
+	f := newFakeConvex(t)
+	g := newMeshNode(t, f, "gw")
+	routes := filepath.Join(t.TempDir(), "routes.json")
+	g.loop.o.RoutesFile = routes
+
+	localUpstream := "127.0.0.1:8080"
+	web1Upstream := "127.0.0.1:61234"
+	preRestart := gateway.Table{
+		V:        1,
+		Revision: "pre-restart-rev",
+		Gateway:  true,
+		Routes: []gateway.Route{
+			{Host: "localapp", Upstream: &localUpstream},
+			{Host: "web1", Upstream: &web1Upstream},
+		},
+	}
+	if err := gateway.WriteTable(routes, preRestart); err != nil {
+		t.Fatal(err)
+	}
+
+	proxy, err := gateway.New(gateway.Config{Zones: []string{"example.test"}, RoutesFile: routes, Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy initial reload = (%v, %v), want (true, nil)", changed, err)
+	}
+
+	var seenBeforeApply []gateway.Table
+	g.loop.o.Sidecar = applySpySidecar{
+		Sidecar: g.manager,
+		beforeApply: func() {
+			if tb, err := gateway.ReadTable(routes); err == nil {
+				seenBeforeApply = append(seenBeforeApply, tb)
+			}
+		},
+	}
+	g.loop.readRoutes = func(string) (gateway.Table, error) {
+		return gateway.Table{}, errors.New("corrupt routes file")
+	}
+
+	app1, _ := provenPeer(f, "app-1")
+	f.gateway(g.credential, false)
+	f.link("cache", app1, g.credential, 6379, 16379)
+	g.sidecar.SetFailLink("cache", true)
+
+	g.heartbeat()
+	g.advance(0)
+	g.advance(3 * time.Second)
+
+	if g.loop.routesRevokePending || g.loop.routesDirty || g.loop.applied {
+		t.Fatalf("demotion state: revokePending=%v dirty=%v applied=%v", g.loop.routesRevokePending, g.loop.routesDirty, g.loop.applied)
+	}
+	if len(seenBeforeApply) != 1 || seenBeforeApply[0].Gateway || len(seenBeforeApply[0].Routes) != 0 {
+		t.Fatalf("table before ApplyDesired = %+v, want Gateway:false Routes:[]", seenBeforeApply)
+	}
+	tb := readRoutes(t, routes)
+	if tb.Gateway || len(tb.Routes) != 0 {
+		t.Fatalf("demoted routes = %+v, want Gateway:false Routes:[]", tb)
+	}
+	if !strings.HasSuffix(tb.Revision, revokingRevisionSuffix) || tb.Revision == preRestart.Revision {
+		t.Fatalf("demoted revision = %q, want revoking revision", tb.Revision)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy demotion reload = (%v, %v), want (true, nil)", changed, err)
 	}
 }
