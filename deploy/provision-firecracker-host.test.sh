@@ -329,7 +329,7 @@ assert_eq "$(cat "$SYS_DEV/nvme1n1/queue/read_ahead_kb")" '256' 'NVMe immediate 
 UDEV_MIX="$TMP_ROOT/60-mix.rules"
 bash -c ". '$HELPERS'; configure_storage_queues '$UDEV_MIX' '/dev/sdb1' '/dev/sdc' '$SYS_BLK'"
 udev_mix_txt=$(cat "$UDEV_MIX")
-assert_contains "$udev_mix_txt" 'ACTION=="add", KERNEL=="sdb", ATTR{queue/scheduler}="mq-deadline"' 'non-rotational SSD gets mq-deadline as it appears'
+assert_contains "$udev_mix_txt" 'ACTION=="add", KERNEL=="sdb", ATTR{queue/nr_requests}=="?|??|???|10[01]?|102[0-3]", ATTR{queue/scheduler}="mq-deadline"' 'non-rotational SSD below our queue depth gets mq-deadline as it appears'
 assert_contains "$udev_mix_txt" 'KERNEL=="sdc", ATTR{queue/rq_affinity}="2"' 'rotational HDD skips forced SSD scheduler'
 # udev matches with shell patterns, so a case statement checks the ones in the rule.
 below_floor() { # attribute, value

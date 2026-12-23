@@ -514,6 +514,7 @@ switch_scheduler() { # queue directory, scheduler
 configure_storage_queues() {
   local rules_path=$1 data_dev=$2 meta_dev=$3 sys_block=${4:-/sys/class/block}
   local dev real_dev dev_name disk queue_dir sched rule rotational
+  local below_1024='?|??|???|10[01]?|102[0-3]'
   local disks=''
   for dev in "$data_dev" "$meta_dev"; do
     [ -n "$dev" ] || continue
@@ -545,11 +546,13 @@ configure_storage_queues() {
           fi
           ;;
       esac
-      # Only as the device appears: on a later event the switch would reset a queue
-      # depth the operator has raised since.
+      # Only as the device appears, and only below our queue depth: the switch resets
+      # the depth, and the rule after it can restore ours but no higher one. udev reads
+      # an attribute once per event, so both rules must ask the same question.
       if [ -n "$sched" ] && has_sysfs_token "$queue_dir/scheduler" "$sched" &&
          switch_scheduler "$queue_dir" "$sched" >&2; then
-        printf 'ACTION=="add", KERNEL=="%s", ATTR{queue/scheduler}="%s"\n' "$disk" "$sched"
+        printf 'ACTION=="add", KERNEL=="%s", ATTR{queue/nr_requests}=="%s", ATTR{queue/scheduler}="%s"\n' \
+          "$disk" "$below_1024" "$sched"
       fi
       if [ -w "$queue_dir/rq_affinity" ]; then
         printf '2\n' > "$queue_dir/rq_affinity" 2>/dev/null || true
@@ -563,7 +566,7 @@ configure_storage_queues() {
         printf 'ACTION=="add|change", KERNEL=="%s"%s\n' "$disk" "$rule"
       fi
       queue_floor_rule "$disk" "$queue_dir" read_ahead_kb 256 '?|??|1??|2[0-4]?|25[0-5]'
-      queue_floor_rule "$disk" "$queue_dir" nr_requests 1024 '?|??|???|10[01]?|102[0-3]'
+      queue_floor_rule "$disk" "$queue_dir" nr_requests 1024 "$below_1024"
     done <<< "$disks"
   } > "$rules_path"
   chmod 0644 "$rules_path"
