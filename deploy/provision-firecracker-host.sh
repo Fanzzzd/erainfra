@@ -113,8 +113,13 @@ UNINSTALL=0
 UPDATE=0
 UPDATE_ARMED=0
 AGENT_STOPPED=0
+STAGED_RUNTIME=''
 AGENT_UNIT='runner-center-agent.service'
 RC_PREVIOUS_DIR="$RC_LIB_DIR/previous"
+# Present while an update is between its backup and its last readiness check. An
+# update that finds it was cut short, so the backup, not the install, is good.
+UPDATE_MARKER="$RC_PREVIOUS_DIR/update-in-progress"
+HOST_LOCK='/run/runner-center-provision.lock'
 TMP_DIR=''
 
 fail() {
@@ -132,19 +137,29 @@ note() {
 
 # Every way out of an update passes here, a signal and set -e included: an armed
 # update is undone, and an Action Runner Agent this script stopped starts again.
+# A Worker left without its Agent or runtime is a failure whatever came before.
 cleanup() {
+  local status=$?
+  trap '' HUP INT TERM
   if [ "$UPDATE_ARMED" -eq 1 ]; then
     UPDATE_ARMED=0
-    restore_previous_runtime || true
+    [ "$status" -ne 0 ] || status=1
+    if ! restore_previous_runtime; then
+      AGENT_STOPPED=0
+    fi
   fi
   if [ "$AGENT_STOPPED" -eq 1 ]; then
     AGENT_STOPPED=0
-    worker_agent start || printf 'error: start %s for %s by hand\n' "$AGENT_UNIT" "$WORKER_USER" >&2
+    if ! start_worker_agent; then
+      printf 'error: %s of %s did not start; this Worker takes no jobs until it does\n' "$AGENT_UNIT" "$WORKER_USER" >&2
+      status=1
+    fi
   fi
-  [ "$UPDATE" -eq 0 ] || rm -f "$RC_LIB_DIR/runner-center-runtime.new"
+  [ -z "$STAGED_RUNTIME" ] || rm -f "$STAGED_RUNTIME"
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -171,10 +186,11 @@ Usage:
   provision-firecracker-host.sh --uninstall
 
   --update             Replace the runtime, its unit and its network policy on a
-                       provisioned host, and keep every other setting. With
-                       --worker-user it stops that account's Action Runner Agent
-                       first, which waits for running jobs, and starts it again
-                       at the end. A runtime that fails readiness is rolled back.
+                       provisioned host, and keep every other setting. It stops
+                       the Action Runner Agent of --worker-user first, which
+                       waits for running jobs, and starts it again at the end.
+                       Without --worker-user the runtime must already be
+                       stopped. A runtime that fails readiness is rolled back.
   --runtime-binary     runner-center-runtime for this host's architecture,
                        already verified against its published .sha256 sidecar.
   --data-device        Dedicated block device for thin-pool data.
@@ -596,22 +612,85 @@ Then rerun this script. --force-network-reload provisions anyway and ends every
 running job."
 }
 
-worker_agent() { # systemctl verb
-  runuser -u "$WORKER_USER" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$WORKER_USER")" \
-    systemctl --user "$1" "$AGENT_UNIT"
+# One provisioning, update or uninstall at a time: they share the staged binary,
+# the backup and the units. The kernel drops the lock when the script ends.
+lock_host() {
+  exec 9> "$HOST_LOCK"
+  flock -n 9 || fail 'another run of this script is changing this host; wait for it to finish'
 }
 
-# The unit's drop-ins and runtime.env both configure the runtime. Load them the
-# way systemd does, runtime.env last, so what is rendered here is what runs.
+worker_agent() { # systemctl arguments
+  runuser -u "$WORKER_USER" -- env XDG_RUNTIME_DIR="/run/user/$(id -u "$WORKER_USER")" \
+    systemctl --user "$@" "$AGENT_UNIT"
+}
+
+worker_agent_state() {
+  worker_agent show -p ActiveState --value
+}
+
+start_worker_agent() {
+  worker_agent start || return 1
+  sleep 2
+  [ "$(worker_agent_state)" = active ]
+}
+
+# Ends with no Action Runner Agent able to start an Attempt and none running, or
+# fails. An empty process list alone proves nothing: an Agent still claiming can
+# start an Attempt a second later.
+drain_worker() {
+  local state
+  if [ -z "$WORKER_USER" ]; then
+    systemctl is-active --quiet "$RUNTIME_UNIT" &&
+      fail "$RUNTIME_UNIT is running and no --worker-user names the Agent to drain.
+Pass --worker-user, or stop the Agent and then $RUNTIME_UNIT first."
+    refuse_reload_under_running_guests
+    return 0
+  fi
+  [ "$(worker_agent show -p LoadState --value)" = loaded ] ||
+    fail "$WORKER_USER has no $AGENT_UNIT; name the account that runs this Worker's Agent"
+  state=$(worker_agent_state) || fail "could not read the state of $AGENT_UNIT for $WORKER_USER"
+  case "$state" in
+    inactive|failed)
+      refuse_reload_under_running_guests ;;
+    *)
+      note "stopping $AGENT_UNIT for $WORKER_USER; this waits for running jobs"
+      AGENT_STOPPED=1
+      worker_agent stop || fail "could not stop $AGENT_UNIT for $WORKER_USER"
+      state=$(worker_agent_state) || fail "could not read the state of $AGENT_UNIT for $WORKER_USER"
+      case "$state" in
+        inactive|failed) ;;
+        *) fail "$AGENT_UNIT is $state after the stop; nothing changed" ;;
+      esac
+      # The drained Agent has no jobs left. Any VM still up is an idle warm one.
+      ;;
+  esac
+}
+
+# The unit, its drop-ins and every EnvironmentFile configure the runtime. systemd
+# itself resolves them, in a transient unit that prints what it was given, so
+# what is rendered here is what runs.
 load_runtime_environment() {
-  local pair
-  while IFS= read -r pair; do
-    [ -z "$pair" ] || export "${pair?}"
-  done < <(systemctl show -p Environment --value "$RUNTIME_UNIT" | xargs -n 1 printf '%s\n')
-  set -a
-  # shellcheck disable=SC1090
-  . "$RC_RUNTIME_ENV"
-  set +a
+  local environment files file optional pair
+  local -a properties=()
+  environment=$(systemctl show -p Environment --value "$RUNTIME_UNIT") ||
+    fail "could not read the environment of $RUNTIME_UNIT"
+  files=$(systemctl show -p EnvironmentFiles --value "$RUNTIME_UNIT") ||
+    fail "could not read the environment files of $RUNTIME_UNIT"
+  [ -z "$environment" ] || properties+=(-p "Environment=$environment")
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    optional=''
+    case "$file" in *' (ignore_errors=yes)') optional='-' ;; esac
+    properties+=(-p "EnvironmentFile=$optional${file% (ignore_errors=*)}")
+  done <<< "$files"
+  systemd-run --quiet --wait --pipe --collect ${properties[@]+"${properties[@]}"} env -0 \
+    < /dev/null > "$TMP_DIR/environment" ||
+    fail "systemd could not resolve the environment of $RUNTIME_UNIT"
+  while IFS= read -r -d '' pair; do
+    case "$pair" in
+      RC_*|ERAINFRA_*) export "${pair?}" ;;
+    esac
+  done < "$TMP_DIR/environment"
   dual_env_resolve RC_CNI_NAME
   dual_env_resolve RC_NFT_BINARY
   CNI_CONFLIST="$RC_CNI_CONFIG_DIR/10-${RC_CNI_NAME:-runner-center}.conflist"
@@ -629,30 +708,37 @@ runtime_is_ready() { # attempts
   return 1
 }
 
+# Called from a condition, where set -e does not apply, so every step is chained.
 restore_previous_runtime() {
   step 'Rolling back to the previous runtime'
-  systemctl stop "$RUNTIME_UNIT" || true
-  install -o root -g root -m 0755 "$RC_PREVIOUS_DIR/runner-center-runtime" "$RC_LIB_DIR/runner-center-runtime"
-  install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/$RUNTIME_UNIT" "/etc/systemd/system/$RUNTIME_UNIT"
-  install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/conflist" "$CNI_CONFLIST"
-  install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/nftables.rc.conf" "$RC_ETC_DIR/nftables.rc.conf"
-  systemctl daemon-reload
+  if ! { { systemctl stop "$RUNTIME_UNIT" || true; } &&
+    install -o root -g root -m 0755 "$RC_PREVIOUS_DIR/runner-center-runtime" "$RC_LIB_DIR/runner-center-runtime" &&
+    install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/$RUNTIME_UNIT" "/etc/systemd/system/$RUNTIME_UNIT" &&
+    install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/conflist" "$CNI_CONFLIST" &&
+    install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/nftables.rc.conf" "$RC_ETC_DIR/nftables.rc.conf" &&
+    systemctl daemon-reload; }; then
+    printf 'error: the rollback is incomplete, so the runtime and the Agent stay stopped.\n' >&2
+    printf 'The previous files are in %s; fix the error above and rerun --update.\n' "$RC_PREVIOUS_DIR" >&2
+    return 1
+  fi
+  rm -f "$UPDATE_MARKER"
   systemctl restart "$RUNTIME_UNIT" || true
   if runtime_is_ready 10; then
     printf '\nThe previous runtime is back and ready.\n' >&2
   else
+    # Its files are whole. The Agent starts, and its readiness check reports the rest.
     printf '\nerror: the previous runtime is not ready either; see journalctl -u %s\n' "$RUNTIME_UNIT" >&2
-    return 1
   fi
 }
 
 update_runtime() {
-  local new unit_source nft_binary
+  local new path unit_source nft_binary
   step 'Checking the new runtime against this host'
   for path in "$RC_LIB_DIR/runner-center-runtime" "$RC_RUNTIME_ENV" "$RC_ETC_DIR/nftables.rc.conf" \
     "/etc/systemd/system/$RUNTIME_UNIT"; do
     [ -f "$path" ] || fail "$path is missing; --update needs a host this script provisioned"
   done
+  lock_host
   if [ -n "$WORKER_USER" ]; then
     id "$WORKER_USER" >/dev/null 2>&1 || fail "user $WORKER_USER does not exist"
   fi
@@ -663,6 +749,7 @@ update_runtime() {
   [ -f "$CNI_CONFLIST" ] || fail "$CNI_CONFLIST is missing; --update needs a host this script provisioned"
   # Staged beside the installed binary, so the swap is a rename and /tmp may be noexec.
   new="$RC_LIB_DIR/runner-center-runtime.new"
+  STAGED_RUNTIME=$new
   install -o root -g root -m 0755 "$RUNTIME_BINARY" "$new"
   note "installed: $("$RC_LIB_DIR/runner-center-runtime" version)"
   note "new:       $("$new" version)"
@@ -673,21 +760,20 @@ update_runtime() {
     fail "this host's kernel or $nft_binary cannot load the new network policy; nothing changed"
 
   step 'Draining the Worker'
-  if [ -n "$WORKER_USER" ] && worker_agent is-active >/dev/null 2>&1; then
-    note "stopping $AGENT_UNIT for $WORKER_USER; this waits for running jobs"
-    AGENT_STOPPED=1
-    worker_agent stop || fail "could not stop $AGENT_UNIT for $WORKER_USER"
-    # The drained Agent has no jobs left. Any VM still up is an idle warm one.
-  else
-    refuse_reload_under_running_guests
-  fi
+  drain_worker
 
   step 'Replacing the runtime'
   install -d -m 0755 "$RC_PREVIOUS_DIR"
-  cp -p "$RC_LIB_DIR/runner-center-runtime" "$RC_PREVIOUS_DIR/runner-center-runtime"
-  cp -p "/etc/systemd/system/$RUNTIME_UNIT" "$RC_PREVIOUS_DIR/$RUNTIME_UNIT"
-  cp -p "$CNI_CONFLIST" "$RC_PREVIOUS_DIR/conflist"
-  cp -p "$RC_ETC_DIR/nftables.rc.conf" "$RC_PREVIOUS_DIR/nftables.rc.conf"
+  if [ -e "$UPDATE_MARKER" ]; then
+    note "an earlier update was cut short; keeping the backup it made in $RC_PREVIOUS_DIR"
+  else
+    cp -p "$RC_LIB_DIR/runner-center-runtime" "$RC_PREVIOUS_DIR/runner-center-runtime"
+    cp -p "/etc/systemd/system/$RUNTIME_UNIT" "$RC_PREVIOUS_DIR/$RUNTIME_UNIT"
+    cp -p "$CNI_CONFLIST" "$RC_PREVIOUS_DIR/conflist"
+    cp -p "$RC_ETC_DIR/nftables.rc.conf" "$RC_PREVIOUS_DIR/nftables.rc.conf"
+    sync -f "$RC_PREVIOUS_DIR"
+    : > "$UPDATE_MARKER"
+  fi
   UPDATE_ARMED=1
   systemctl stop "$RUNTIME_UNIT"
   mv -f "$new" "$RC_LIB_DIR/runner-center-runtime"
@@ -700,6 +786,7 @@ update_runtime() {
 
   step 'Verifying readiness'
   runtime_is_ready 10 || fail 'the new runtime is not ready; its report is above'
+  rm -f "$UPDATE_MARKER"
   UPDATE_ARMED=0
   note "kept the previous runtime in $RC_PREVIOUS_DIR"
   printf '\n✅ %s is running and ready.\n' "$("$RC_LIB_DIR/runner-center-runtime" version)"
@@ -769,7 +856,14 @@ uninstall() {
   exit 0
 }
 
+if [ "$UPDATE" -eq 1 ]; then
+  [ "$UNINSTALL" -eq 0 ] || fail '--update and --uninstall cannot be combined'
+  [ "$FORCE_NETWORK_RELOAD" -eq 0 ] ||
+    fail '--update drains the Worker and never ends a running job, so it takes no --force-network-reload'
+fi
+
 if [ "$UNINSTALL" -eq 1 ]; then
+  lock_host
   uninstall
 fi
 
@@ -842,6 +936,7 @@ CONTAINERD_BIN=$(command -v containerd || true)
   fail '/dev/kvm is missing. This host cannot provide guest-kernel isolation; use a bare-metal or nested-virtualization-capable machine.'
 note "containerd: $($CONTAINERD_BIN --version)"
 note "kvm: $(ls -l /dev/kvm)"
+lock_host
 refuse_reload_under_running_guests
 
 GO_BIN=$(command -v go || true)

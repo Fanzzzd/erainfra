@@ -423,6 +423,7 @@ reset_update_host() {
   sed -e "s#'/usr/local/lib/runner-center'#'$UP_LIB'#" \
     -e "s#'/etc/runner-center'#'$UP/etc/runner-center'#" \
     -e "s#/etc/systemd/system/#$UP/etc/systemd/system/#g" \
+    -e "s#'/run/runner-center-provision.lock'#'$UP/lock'#" \
     -e 's#^  *sleep [0-9]*$#:#' "$PROVISIONER" > "$UP/provision.sh"
   cp "$STUB_BIN/uname" "$UP_BIN/uname"
   printf '#!/usr/bin/env bash\n[ "${1:-}" = -u ] && [ "$#" -eq 1 ] && echo 0 || echo 1000\n' > "$UP_BIN/id"
@@ -433,16 +434,43 @@ args=()
 while [ "$#" -gt 0 ]; do
   case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac
 done
+# The disk refuses the rollback's copy of the policy.
+[ "$RESTORE_FAILS" = 0 ] || case "${args[*]}" in *previous/nftables.rc.conf*) echo 'install: no space' >&2; exit 1 ;; esac
 exec /usr/bin/install "${args[@]}"
 STUB
+  # The Agent's state lives in a file, so a stop or start is visible to the next question.
   cat > "$UP_BIN/systemctl" <<'STUB'
 #!/usr/bin/env bash
 echo "systemctl $*" >> "$UP_LOG"
 case "$*" in
-  'show -p Environment'*) echo 'RC_NFT_BINARY=nft-pinned RC_CACHE_SERVICE_URL=http://10.0.250.2:8721' ;;
-  '--user is-active'*) [ "$AGENT_ACTIVE" = 1 ] ;;
+  'show -p Environment --value'*) [ "$SHOW_FAILS" = 0 ] || exit 1; echo 'RC_CACHE_SERVICE_URL=http://10.0.250.2:8721' ;;
+  'show -p EnvironmentFiles --value'*)
+    echo "$UP_ROOT/etc/runner-center/runtime.env (ignore_errors=yes)"
+    echo "$UP_ROOT/etc/runner-center/nft.env (ignore_errors=no)" ;;
+  'is-active --quiet runner-center-runtime.service') [ "$RUNTIME_ACTIVE" = 1 ] ;;
+  '--user show -p LoadState'*) [ "$BUS_FAILS" = 0 ] || exit 1; echo loaded ;;
+  '--user show -p ActiveState'*) cat "$UP_ROOT/agent-state" ;;
+  '--user stop'*) echo inactive > "$UP_ROOT/agent-state" ;;
+  '--user start'*) [ "$AGENT_START_FAILS" = 1 ] || echo active > "$UP_ROOT/agent-state" ;;
 esac
 STUB
+  # Stands in for systemd's own resolution: Environment first, then each file in order.
+  cat > "$UP_BIN/systemd-run" <<'STUB'
+#!/usr/bin/env bash
+set -a
+while [ "$1" != env ]; do
+  case "$1" in
+    Environment=*) eval "${1#Environment=}" ;;
+    EnvironmentFile=*) file=${1#EnvironmentFile=}; . "${file#-}" ;;
+  esac
+  shift
+done
+/usr/bin/env | tr '\n' '\0'
+STUB
+  printf '#!/usr/bin/env bash\n[ "$LOCKED" = 0 ]\n' > "$UP_BIN/flock"
+  printf '#!/usr/bin/env bash\n:\n' > "$UP_BIN/sync"
+  echo 'RC_NFT_BINARY=nft-pinned' > "$UP/etc/runner-center/nft.env"
+  echo inactive > "$UP/agent-state"
   cat > "$UP_BIN/runuser" <<'STUB'
 #!/usr/bin/env bash
 while [ "$1" != systemctl ]; do shift; done
@@ -458,11 +486,14 @@ STUB
   : > "$UP/log"
 }
 
-run_update() { # new runtime, then extra flags; reads AGENT_ACTIVE, GUESTS, NFT_REFUSES
+run_update() { # new runtime, then extra flags; reads the stubs' switches
   local binary=$1
   shift
   UP_STATUS=0
-  UP_LOG="$UP/log" AGENT_ACTIVE=${AGENT_ACTIVE:-0} GUESTS=${GUESTS:-0} NFT_REFUSES=${NFT_REFUSES:-0} \
+  [ "${AGENT_ACTIVE:-0}" = 0 ] || echo active > "$UP/agent-state"
+  UP_LOG="$UP/log" UP_ROOT="$UP" SHOW_FAILS=${SHOW_FAILS:-0} RUNTIME_ACTIVE=${RUNTIME_ACTIVE:-1} \
+    BUS_FAILS=${BUS_FAILS:-0} AGENT_START_FAILS=${AGENT_START_FAILS:-0} LOCKED=${LOCKED:-0} \
+    RESTORE_FAILS=${RESTORE_FAILS:-0} GUESTS=${GUESTS:-0} NFT_REFUSES=${NFT_REFUSES:-0} \
     PATH="$UP_BIN:/usr/bin:/bin" bash "$UP/provision.sh" --update --runtime-binary "$binary" \
     --runtime-unit "$UP/new.service" "$@" > "$UP/out" 2>&1 || UP_STATUS=$?
 }
@@ -492,24 +523,65 @@ fake_runtime "$UP/new" 2.0.0 BROKEN
 AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
 assert_eq "$UP_STATUS" 1 '--update fails when the new runtime is not ready'
 assert_eq "$(installed_release)" "$OLD_RELEASE" '--update rolls every file back after a failed readiness check'
-assert_eq "$(tail -n 1 "$UP/log" | cut -d ' ' -f 2,3)" '--user start' '--update starts the Agent after a rollback'
+assert_eq "$(cat "$UP/agent-state")" 'active' '--update starts the Agent after a rollback'
 
 reset_update_host
 fake_runtime "$UP/new" 2.0.0
 NFT_REFUSES=1 AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
 assert_eq "$UP_STATUS" 1 '--update refuses a policy this host cannot load'
 assert_eq "$(installed_release)" "$OLD_RELEASE" '--update changes nothing when the policy check fails'
-assert_not_contains "$(cat "$UP/log")" 'stop' '--update checks the policy before it drains the Worker'
+assert_not_contains "$(cat "$UP/log")" ' stop ' '--update checks the policy before it drains the Worker'
 assert_eq "$(ls "$UP_LIB")" 'runner-center-runtime' '--update leaves no staged binary behind'
+
+# Each of these must stop before the Worker changes. label, expected message, then switches.
+refuses_untouched() {
+  local label=$1 message=$2
+  assert_eq "$UP_STATUS" 1 "--update refuses $label"
+  assert_contains "$(cat "$UP/out")" "$message" "--update says why it refuses $label"
+  assert_eq "$(installed_release)" "$OLD_RELEASE" "--update changes nothing when it refuses $label"
+  assert_not_contains "$(cat "$UP/log")" 'systemctl stop' "--update leaves the runtime running when it refuses $label"
+}
 
 reset_update_host
 fake_runtime "$UP/new" 2.0.0
-GUESTS=1 run_update "$UP/new"
-assert_eq "$UP_STATUS" 1 '--update refuses running guests when it did not drain the Agent'
-assert_eq "$(installed_release)" "$OLD_RELEASE" '--update leaves a busy Worker alone'
-
+run_update "$UP/new"
+refuses_untouched 'a running runtime with no Worker account' 'no --worker-user names the Agent'
+BUS_FAILS=1 AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
+refuses_untouched 'an account whose Agent it cannot read' 'has no runner-center-agent.service'
+echo inactive > "$UP/agent-state"
+GUESTS=1 run_update "$UP/new" --worker-user worker
+refuses_untouched 'guests its Agent did not drain' 'Firecracker VMs are running'
+SHOW_FAILS=1 AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
+refuses_untouched 'an environment systemd cannot report' 'could not read the environment'
+LOCKED=1 AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
+refuses_untouched 'a second concurrent run' 'another run of this script'
 run_update "$UP/new" --hugepages-gib 8
-assert_contains "$(cat "$UP/out")" '--update keeps the settings' '--update refuses provisioning options'
+refuses_untouched 'provisioning options' '--update keeps the settings'
+run_update "$UP/new" --force-network-reload
+refuses_untouched '--force-network-reload' 'takes no --force-network-reload'
+run_update "$UP/new" --uninstall
+refuses_untouched '--uninstall' 'cannot be combined'
+
+RUNTIME_ACTIVE=0 run_update "$UP/new"
+assert_contains "$(cat "$UP/log")" 'systemctl start runner-center-runtime.service' \
+  '--update accepts a runtime stopped by hand without a Worker account'
+
+reset_update_host
+fake_runtime "$UP/new" 2.0.0
+AGENT_ACTIVE=1 AGENT_START_FAILS=1 run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS" 1 '--update fails when the Agent does not come back'
+assert_contains "$(cat "$UP/out")" 'takes no jobs until it does' '--update says the Worker is offline'
+
+reset_update_host
+fake_runtime "$UP/new" 2.0.0 BROKEN
+AGENT_ACTIVE=1 RESTORE_FAILS=1 run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS" 1 '--update fails when a rollback cannot finish'
+assert_contains "$(cat "$UP/out")" 'the rollback is incomplete' '--update reports an incomplete rollback'
+assert_eq "$(cat "$UP/agent-state")" 'inactive' '--update starts no Agent on a mixed install'
+assert_not_contains "$(tail -n 2 "$UP/log")" 'start runner-center-runtime' '--update starts no runtime on a mixed install'
+fake_runtime "$UP/broken" 3.0.0 BROKEN
+AGENT_ACTIVE=1 run_update "$UP/broken" --worker-user worker
+assert_eq "$(installed_release)" "$OLD_RELEASE" 'the next --update still rolls back to the last good release'
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

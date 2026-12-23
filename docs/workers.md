@@ -247,12 +247,14 @@ and keeps every setting the host already has, drop-ins included. In order, it:
 
 1. Renders the new policy and checks that this host's kernel and nftables can load it. A policy
    they refuse stops the update before anything changes.
-2. Stops the account's Action Runner Agent, which waits for its running jobs. Without
-   `--worker-user`, or when that Agent is not running, it refuses while any Firecracker VM runs.
+2. Stops the account's Action Runner Agent, which waits for its running jobs. When that Agent is
+   already stopped, it refuses while any Firecracker VM runs. Without a Worker account it refuses
+   unless the runtime is stopped too, since it cannot tell whether an Agent is still claiming jobs.
 3. Copies the installed files to `/usr/local/lib/runner-center/previous`, swaps in the new ones and
    restarts the runtime.
 4. Runs `preflight`. If the runtime is not ready, it puts the previous files back.
-5. Starts the Agent again, after a rollback too.
+5. Starts the Agent again, after a rollback too, and fails if the Agent does not come up. Only when
+   the previous files cannot be put back do the runtime and the Agent stay stopped.
 
 It does not change the thin-pool, containerd, Firecracker, the guest kernel or the host tuning.
 Re-provision for those.
