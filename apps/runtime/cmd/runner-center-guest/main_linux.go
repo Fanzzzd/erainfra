@@ -492,6 +492,7 @@ func run(ctx context.Context) error {
 	if err := configureLazyWriteback(procSysVM); err != nil {
 		fmt.Fprintf(os.Stderr, "runner-center-guest: %v; keeping the kernel's writeback defaults\n", err)
 	}
+	configureGuestTuning()
 	if err := reportWarmReady(); err != nil {
 		return err
 	}

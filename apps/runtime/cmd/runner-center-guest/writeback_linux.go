@@ -20,21 +20,24 @@ import (
 //
 // The kernel defaults start writeback at 10 % of memory and expire dirty
 // pages after 30 s. These values keep a job's writes in the guest's page cache
-// instead: writeback starts at half of memory, a writer is throttled only at
-// 80 %, and a page waits an hour before age alone sends it to disk. The same
-// probe measured 102 MiB written to the drive instead of 9015 MiB, and the
-// host's io pressure stayed under 5 %. Memory pressure still writes pages back
-// as it always does, so a job that writes more than memory holds runs as it
-// did before rather than failing: no space limit, unlike a tmpfs.
+// instead: writeback starts at 60 % of memory, a writer is throttled only at
+// 85 %, and a page waits an hour before age alone sends it to disk. Lowering
+// vfs_cache_pressure to 25 favors keeping dentries and inodes cached across
+// large dependency trees (node_modules, Rust/Go build trees). The earlier probe
+// measured 102 MiB written to the drive instead of 9015 MiB, and the host's io
+// pressure stayed under 5 %. Memory pressure still writes pages back as it
+// always does, so a job that writes more than memory holds runs as it did
+// before rather than failing: no space limit, unlike a tmpfs.
 var lazyWriteback = []struct {
 	name  string
 	value string
 }{
 	// dirty_ratio first: the kernel clamps a background ratio above it.
-	{"dirty_ratio", "80"},
-	{"dirty_background_ratio", "50"},
+	{"dirty_ratio", "85"},
+	{"dirty_background_ratio", "60"},
 	{"dirty_expire_centisecs", "360000"},
 	{"dirty_writeback_centisecs", "6000"},
+	{"vfs_cache_pressure", "25"},
 }
 
 const procSysVM = "/proc/sys/vm"

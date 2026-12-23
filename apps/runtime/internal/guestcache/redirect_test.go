@@ -283,3 +283,143 @@ func TestStartRedirectRequiresItsInputs(t *testing.T) {
 	}
 	h.assertUntouched()
 }
+
+// Discovery overlaps concurrently with local setup (AddAddress, trust-anchor
+// installation, and sudoers drop-in validation). A barrier where discovery
+// waits for all three local steps to enter before proceeding would deadlock if
+// StartRedirect serialized them.
+func TestStartRedirectOverlapsDiscoveryWithLocalSetup(t *testing.T) {
+	h := newHarness(t)
+	sudoersDir := t.TempDir()
+	cfg := h.config()
+	cfg.SudoersDir = sudoersDir
+
+	addrEntered := make(chan struct{})
+	anchorEntered := make(chan struct{})
+	sudoersEntered := make(chan struct{})
+	release := make(chan struct{})
+
+	baseAdd := cfg.AddAddress
+	cfg.AddAddress = func(ctx context.Context) error {
+		close(addrEntered)
+		<-release
+		return baseAdd(ctx)
+	}
+	cfg.InstallTrustAnchor = func([]byte) error {
+		close(anchorEntered)
+		<-release
+		return nil
+	}
+	cfg.ValidateSudoers = func(context.Context, string) error {
+		close(sudoersEntered)
+		<-release
+		return nil
+	}
+
+	baseDiscover := cfg.Discover
+	cfg.Discover = func(ctx context.Context, host string) (*Upstream, error) {
+		deadline := time.After(3 * time.Second)
+		for _, ch := range []chan struct{}{addrEntered, anchorEntered, sudoersEntered} {
+			select {
+			case <-ch:
+			case <-deadline:
+				return nil, errors.New("local setup did not run concurrently with discovery")
+			}
+		}
+		close(release)
+		return baseDiscover(ctx, host)
+	}
+
+	// ADR 0008 §3 invariant: when Watch runs, the interceptor is already
+	// listening, sudoers is installed, and /etc/hosts is NOT pinned yet.
+	baseWatch := cfg.Watch
+	cfg.Watch = func(ctx context.Context, caPEM []byte) (ContainerWatcher, error) {
+		if !h.listening() {
+			t.Error("watcher started before interceptor was listening")
+		}
+		if _, err := os.Stat(filepath.Join(sudoersDir, sudoersDropIn)); err != nil {
+			t.Errorf("watcher started before sudoers drop-in was installed: %v", err)
+		}
+		if got := h.hosts(); got != guestHosts {
+			t.Errorf("hosts file was pinned before watcher started:\n%q", got)
+		}
+		return baseWatch(ctx, caPEM)
+	}
+
+	r, err := StartRedirect(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop()
+
+	host, _, _ := net.SplitHostPort(h.listenAddr)
+	if want := hostspin.Line(net.ParseIP(host), cacheca.CacheHost); !strings.Contains(h.hosts(), want) {
+		t.Fatalf("guest hosts file not pinned:\n%s", h.hosts())
+	}
+}
+
+// When one concurrent setup step fails after sibling steps already completed
+// side effects (adding the loopback address, installing the sudoers drop-in),
+// StartRedirect unwinds every completed sibling before returning.
+func TestStartRedirectUnwindsConcurrentSiblingsOnPartialFailure(t *testing.T) {
+	for _, failStep := range []string{"discovery", "trust anchor", "sudoers"} {
+		t.Run(failStep, func(t *testing.T) {
+			h := newHarness(t)
+			sudoersDir := t.TempDir()
+			cfg := h.config()
+			cfg.SudoersDir = sudoersDir
+
+			addrDone := make(chan struct{})
+			sudoersDone := make(chan struct{})
+
+			baseAdd := cfg.AddAddress
+			cfg.AddAddress = func(ctx context.Context) error {
+				err := baseAdd(ctx)
+				close(addrDone)
+				return err
+			}
+			cfg.ValidateSudoers = func(context.Context, string) error {
+				if failStep == "sudoers" {
+					<-addrDone
+					return errors.New("visudo rejected drop-in")
+				}
+				return nil
+			}
+
+			origDiscover := cfg.Discover
+			cfg.Discover = func(ctx context.Context, host string) (*Upstream, error) {
+				if failStep == "discovery" {
+					<-addrDone
+					eventually(t, func() bool {
+						_, err := os.Stat(filepath.Join(sudoersDir, sudoersDropIn))
+						return err == nil
+					})
+					return nil, errors.New("upstream dns failed")
+				}
+				return origDiscover(ctx, host)
+			}
+			cfg.InstallTrustAnchor = func([]byte) error {
+				if failStep == "trust anchor" {
+					<-addrDone
+					<-sudoersDone
+					return errors.New("trust store failed")
+				}
+				return nil
+			}
+			if failStep == "trust anchor" {
+				cfg.ValidateSudoers = func(context.Context, string) error {
+					defer close(sudoersDone)
+					return nil
+				}
+			}
+
+			if _, err := StartRedirect(t.Context(), cfg); err == nil {
+				t.Fatalf("StartRedirect succeeded despite %s failure", failStep)
+			}
+			h.assertUntouched()
+			if _, err := os.Stat(filepath.Join(sudoersDir, sudoersDropIn)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("sudoers drop-in left behind after %s failure: %v", failStep, err)
+			}
+		})
+	}
+}

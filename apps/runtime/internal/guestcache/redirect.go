@@ -121,29 +121,110 @@ func StartRedirect(ctx context.Context, cfg RedirectConfig) (_ *Redirect, err er
 			return nil, fmt.Errorf("clear a stale sudoers drop-in: %w", err)
 		}
 	}
-	upstream, err := discover(ctx, cacheca.CacheHost)
-	if err != nil {
-		return nil, err
-	}
+	// Overlap WAN upstream discovery with independent local setup steps
+	// (loopback address, CA mint + trust-anchor install, sudoers drop-in).
+	// All goroutines are joined before inspecting errors or unwinding so a
+	// partial failure cleans up every step that completed.
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	defer cancelSetup()
+
+	var (
+		wg           sync.WaitGroup
+		upstream     *Upstream
+		discoverErr  error
+		addrAdded    bool
+		addrErr      error
+		authority    *cacheca.Authority
+		authErr      error
+		anchorErr    error
+		removeDropIn func()
+		sudoersErr   error
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		u, err := discover(setupCtx, cacheca.CacheHost)
+		if err != nil {
+			discoverErr = err
+			cancelSetup()
+			return
+		}
+		upstream = u
+	}()
+
 	if cfg.AddAddress != nil {
-		if err := cfg.AddAddress(ctx); err != nil {
-			return nil, err
-		}
-		if cfg.RemoveAddress != nil {
-			unwind = append(unwind, cfg.RemoveAddress)
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := cfg.AddAddress(setupCtx); err != nil {
+				addrErr = err
+				cancelSetup()
+				return
+			}
+			addrAdded = true
+		}()
 	}
 
-	var caPEM []byte
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		auth, err := cacheca.Mint(time.Now(), certLifetime)
+		if err != nil {
+			authErr = err
+			cancelSetup()
+			return
+		}
+		if err := cfg.InstallTrustAnchor(auth.TrustAnchorPEM); err != nil {
+			anchorErr = err
+			cancelSetup()
+			return
+		}
+		authority = auth
+	}()
+
+	if cfg.SudoersDir != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			remove, err := InstallSudoersDropIn(setupCtx, cfg.SudoersDir, cfg.ValidateSudoers)
+			if err != nil {
+				sudoersErr = err
+				cancelSetup()
+				return
+			}
+			removeDropIn = remove
+		}()
+	}
+
+	wg.Wait()
+
+	if addrAdded && cfg.RemoveAddress != nil {
+		unwind = append(unwind, cfg.RemoveAddress)
+	}
+	if removeDropIn != nil {
+		unwind = append(unwind, removeDropIn)
+	}
+
+	switch {
+	case discoverErr != nil:
+		return nil, discoverErr
+	case addrErr != nil:
+		return nil, addrErr
+	case authErr != nil:
+		return nil, fmt.Errorf("start interceptor: guestcache: mint authority: %w", authErr)
+	case anchorErr != nil:
+		return nil, fmt.Errorf("start interceptor: guestcache: install trust anchor: %w", anchorErr)
+	case sudoersErr != nil:
+		return nil, sudoersErr
+	}
+
 	interceptor, err := Start(Config{
 		CacheServiceURL: cfg.CacheServiceURL,
 		RunnerToken:     cfg.RunnerToken,
 		GitHubTransport: upstream.Transport(),
-		InstallTrustAnchor: func(pem []byte) error {
-			caPEM = pem
-			return cfg.InstallTrustAnchor(pem)
-		},
-		ListenAddr: cfg.ListenAddr,
+		Authority:       authority,
+		ListenAddr:      cfg.ListenAddr,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start interceptor: %w", err)
@@ -154,19 +235,11 @@ func StartRedirect(ctx context.Context, cfg RedirectConfig) (_ *Redirect, err er
 		_ = interceptor.Close(shutdownCtx)
 	})
 
-	watcher, err := cfg.Watch(ctx, caPEM)
+	watcher, err := cfg.Watch(ctx, authority.TrustAnchorPEM)
 	if err != nil {
 		return nil, fmt.Errorf("watch containers: %w", err)
 	}
 	unwind = append(unwind, watcher.Close)
-
-	if cfg.SudoersDir != "" {
-		removeDropIn, err := InstallSudoersDropIn(ctx, cfg.SudoersDir, cfg.ValidateSudoers)
-		if err != nil {
-			return nil, err
-		}
-		unwind = append(unwind, removeDropIn)
-	}
 
 	if err := hostspin.PinFile(cfg.HostsFile, pinAddr, cacheca.CacheHost); err != nil {
 		return nil, fmt.Errorf("pin %s: %w", cacheca.CacheHost, err)

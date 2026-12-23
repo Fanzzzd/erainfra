@@ -488,10 +488,11 @@ func TestConfigureLazyWritebackWritesEverySetting(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"dirty_ratio":               "80\n",
-		"dirty_background_ratio":    "50\n",
+		"dirty_ratio":               "85\n",
+		"dirty_background_ratio":    "60\n",
 		"dirty_expire_centisecs":    "360000\n",
 		"dirty_writeback_centisecs": "6000\n",
+		"vfs_cache_pressure":        "25\n",
 	}
 	for name, value := range want {
 		got, err := os.ReadFile(filepath.Join(vmDir, name))
@@ -509,7 +510,7 @@ func TestConfigureLazyWritebackWritesEverySetting(t *testing.T) {
 
 func TestConfigureLazyWritebackNamesTheSettingItCouldNotWrite(t *testing.T) {
 	err := configureLazyWriteback(filepath.Join(t.TempDir(), "missing"))
-	if err == nil || !strings.Contains(err.Error(), "vm.dirty_ratio=80") {
-		t.Fatalf("err = %v, want it to name vm.dirty_ratio=80", err)
+	if err == nil || !strings.Contains(err.Error(), "vm.dirty_ratio=85") {
+		t.Fatalf("err = %v, want it to name vm.dirty_ratio=85", err)
 	}
 }

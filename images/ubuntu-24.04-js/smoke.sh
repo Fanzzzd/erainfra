@@ -118,6 +118,13 @@ grep -q 'LANG=C.UTF-8' /usr/local/bin/runner-center-guest
 # conformance job's to measure, the file that sets them is this image's to ship.
 grep -Fxq 'fs.inotify.max_user_watches=655360' /etc/sysctl.d/90-runner-center-hosted-parity.conf
 grep -Fxq 'fs.inotify.max_user_instances=1280' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.ipv4.tcp_slow_start_after_idle=0' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.ipv4.tcp_fastopen=3' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.core.somaxconn=4096' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.core.rmem_max=16777216' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.core.wmem_max=16777216' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.ipv4.tcp_rmem=4096 131072 16777216' /etc/sysctl.d/90-runner-center-hosted-parity.conf
+grep -Fxq 'net.ipv4.tcp_wmem=4096 65536 16777216' /etc/sysctl.d/90-runner-center-hosted-parity.conf
 grep -Fxq 'LimitNOFILE=65536' /etc/systemd/system/runner-center-guest.service
 grep -Fxq 'LimitSTACK=16777216:infinity' /etc/systemd/system/runner-center-guest.service
 # ubuntu-latest leaves LC_ALL unset; setting it here would be a new difference,
