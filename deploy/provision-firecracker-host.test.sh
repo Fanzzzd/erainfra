@@ -408,7 +408,7 @@ UP_CNI="$UP/etc/runner-center/cni/net.d/10-runner-center.conflist"
 UP_POLICY="$UP/etc/runner-center/nftables.rc.conf"
 UP_BIN="$UP/bin"
 
-fake_runtime() { # path version [BROKEN]
+fake_runtime() { # path version [BROKEN|HANGS]
   cat > "$1" <<RUNTIME
 #!/usr/bin/env bash
 # ${3:-healthy}
@@ -416,7 +416,9 @@ case "\$1" in
   version) echo "runner-center-runtime $2" ;;
   render-cni) echo "cni $2 cache=\${RC_CACHE_SERVICE_URL-} egress=\${RC_EGRESS_ALLOW-}" ;;
   render-nftables) echo "policy $2" ;;
-  preflight) ! grep -q '^# BROKEN' "\$0" ;;
+  preflight)
+    ! grep -q '^# HANGS' "\$0" || exec sleep 600
+    ! grep -q '^# BROKEN' "\$0" ;;
 esac
 RUNTIME
   chmod +x "$1"
@@ -435,6 +437,7 @@ reset_update_host() {
     -e "s#'/etc/runner-center'#'$UP/etc/runner-center'#" \
     -e "s#/etc/systemd/system/#$UP/etc/systemd/system/#g" \
     -e "s#'/run/runner-center-provision.lock'#'$UP/lock'#" \
+    -e 's#timeout -k 5 15 #timeout -k 5 1 #' \
     -e 's#^  *sleep [0-9]*$#:#' "$PROVISIONER" > "$UP/provision.sh"
   cp "$STUB_BIN/uname" "$UP_BIN/uname"
   printf '#!/usr/bin/env bash\n[ "${1:-}" = -u ] && [ "$#" -eq 1 ] && echo 0 || echo 1000\n' > "$UP_BIN/id"
@@ -491,6 +494,13 @@ STUB
   echo 'RC_NFT_BINARY=nft-pinned' > "$UP/etc/runner-center/nft.env"
   echo active > "$UP/runtime-state"
   echo inactive > "$UP/agent-state"
+  # macOS has no timeout. An alarm survives exec and ends the command the same way.
+  cat > "$UP_BIN/timeout" <<'STUB'
+#!/usr/bin/env bash
+[ ! -x /usr/bin/timeout ] || exec /usr/bin/timeout "$@"
+shift 2
+exec perl -e 'alarm shift; exec @ARGV' "$@"
+STUB
   cat > "$UP_BIN/runuser" <<'STUB'
 #!/usr/bin/env bash
 while [ "$1" != systemctl ]; do shift; done
@@ -506,6 +516,11 @@ STUB
   : > "$UP/log"
 }
 
+# OUTPUT_CLOSED leaves at once, so the update writes to a pipe nobody reads.
+read_update_output() {
+  [ "${OUTPUT_CLOSED:-0}" = 1 ] || cat > "$UP/out"
+}
+
 run_update() { # new runtime, then extra flags; reads the stubs' switches
   local binary=$1
   shift
@@ -515,7 +530,7 @@ run_update() { # new runtime, then extra flags; reads the stubs' switches
     BUS_FAILS=${BUS_FAILS:-0} AGENT_START_FAILS=${AGENT_START_FAILS:-0} LOCKED=${LOCKED:-0} \
     RESTORE_FAILS=${RESTORE_FAILS:-0} GUESTS=${GUESTS:-0} NFT_REFUSES=${NFT_REFUSES:-0} \
     PATH="$UP_BIN:/usr/bin:/bin" bash "$UP/provision.sh" --update --runtime-binary "$binary" \
-    --runtime-unit "$UP/new.service" "$@" > "$UP/out" 2>&1 || UP_STATUS=$?
+    --runtime-unit "$UP/new.service" "$@" 2>&1 | read_update_output || UP_STATUS=$?
 }
 
 installed_release() {
@@ -544,6 +559,27 @@ AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
 assert_eq "$UP_STATUS" 1 '--update fails when the new runtime is not ready'
 assert_eq "$(installed_release)" "$OLD_RELEASE" '--update rolls every file back after a failed readiness check'
 assert_eq "$(cat "$UP/agent-state")" 'active' '--update starts the Agent after a rollback'
+
+reset_update_host
+fake_runtime "$UP/new" 2.0.0 HANGS
+AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS" 1 '--update fails when the new runtime never answers'
+assert_contains "$(cat "$UP/out")" 'did not finish within' '--update says the readiness check got no answer'
+assert_eq "$(installed_release)" "$OLD_RELEASE" '--update rolls back a runtime that never answers'
+assert_eq "$(cat "$UP/agent-state")" 'active' '--update starts the Agent after a runtime that never answers'
+
+reset_update_host
+fake_runtime "$UP/new" 2.0.0
+AGENT_ACTIVE=1 OUTPUT_CLOSED=1 run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS" 0 '--update finishes when nobody reads its output'
+assert_eq "$(installed_release)" "$NEW_RELEASE" '--update installs the release when nobody reads its output'
+assert_eq "$(cat "$UP/agent-state")" 'active' '--update starts the Agent when nobody reads its output'
+reset_update_host
+fake_runtime "$UP/new" 2.0.0 BROKEN
+AGENT_ACTIVE=1 OUTPUT_CLOSED=1 run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS" 1 '--update still fails a broken runtime when nobody reads its output'
+assert_eq "$(installed_release)" "$OLD_RELEASE" '--update rolls back when nobody reads its output'
+assert_eq "$(cat "$UP/agent-state")" 'active' '--update starts the Agent after an unread rollback'
 
 reset_update_host
 fake_runtime "$UP/new" 2.0.0

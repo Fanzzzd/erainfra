@@ -122,17 +122,23 @@ UPDATE_MARKER="$RC_PREVIOUS_DIR/update-in-progress"
 HOST_LOCK='/run/runner-center-provision.lock'
 TMP_DIR=''
 
+# printf for messages. A reader that went away must not change what this script does.
+# The subshell takes unwritten text with it; bash 3.2 would leak it into the next $(...).
+tell() {
+  (printf "$@") || true
+}
+
 fail() {
-  printf 'error: %s\n' "$1" >&2
+  tell 'error: %s\n' "$1" >&2
   exit 1
 }
 
 step() {
-  printf '\n==> %s\n' "$1"
+  tell '\n==> %s\n' "$1"
 }
 
 note() {
-  printf '    %s\n' "$1"
+  tell '    %s\n' "$1"
 }
 
 # Every way out of an update passes here, a signal and set -e included: an armed
@@ -140,7 +146,9 @@ note() {
 # A Worker left without its Agent or runtime is a failure whatever came before.
 cleanup() {
   local status=$?
-  trap '' HUP INT TERM
+  # Neither a signal, a closed output pipe nor a failed message may cut this short.
+  trap '' HUP INT TERM PIPE
+  set +e
   if [ "$UPDATE_ARMED" -eq 1 ]; then
     UPDATE_ARMED=0
     [ "$status" -ne 0 ] || status=1
@@ -151,7 +159,7 @@ cleanup() {
   if [ "$AGENT_STOPPED" -eq 1 ]; then
     AGENT_STOPPED=0
     if ! start_worker_agent; then
-      printf 'error: %s of %s did not start; this Worker takes no jobs until it does\n' "$AGENT_UNIT" "$WORKER_USER" >&2
+      tell 'error: %s of %s did not start; this Worker takes no jobs until it does\n' "$AGENT_UNIT" "$WORKER_USER" >&2
       status=1
     fi
   fi
@@ -712,13 +720,17 @@ load_runtime_environment() {
   CNI_CONFLIST="$RC_CNI_CONFIG_DIR/10-${RC_CNI_NAME:-runner-center}.conflist"
 }
 
+# preflight has no deadline of its own, and a runtime that accepts a connection and
+# never answers must count as not ready, or no rollback would ever start.
 runtime_is_ready() { # attempts
+  local status
   for _ in $(seq "$1"); do
     sleep 2
-    if systemctl is-active --quiet "$RUNTIME_UNIT" &&
-       "$RC_LIB_DIR/runner-center-runtime" preflight > "$TMP_DIR/preflight" 2>&1; then
-      return 0
-    fi
+    systemctl is-active --quiet "$RUNTIME_UNIT" || continue
+    status=0
+    timeout -k 5 15 "$RC_LIB_DIR/runner-center-runtime" preflight > "$TMP_DIR/preflight" 2>&1 || status=$?
+    [ "$status" -ne 0 ] || return 0
+    [ "$status" -lt 124 ] || printf 'preflight did not finish within 15 seconds\n' >> "$TMP_DIR/preflight"
   done
   cat "$TMP_DIR/preflight" >&2 2>/dev/null || true
   return 1
@@ -734,22 +746,24 @@ restore_previous_runtime() {
     install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/conflist" "$CNI_CONFLIST" &&
     install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/nftables.rc.conf" "$RC_ETC_DIR/nftables.rc.conf" &&
     systemctl daemon-reload; }; then
-    printf 'error: the rollback is incomplete; the Agent stays stopped, and nothing starts the runtime.\n' >&2
-    printf 'The previous files are in %s; fix the error above and rerun --update.\n' "$RC_PREVIOUS_DIR" >&2
+    tell 'error: the rollback is incomplete; the Agent stays stopped, and nothing starts the runtime.\n' >&2
+    tell 'The previous files are in %s; fix the error above and rerun --update.\n' "$RC_PREVIOUS_DIR" >&2
     return 1
   fi
   rm -f "$UPDATE_MARKER"
   systemctl restart "$RUNTIME_UNIT" || true
   if runtime_is_ready 10; then
-    printf '\nThe previous runtime is back and ready.\n' >&2
+    tell '\nThe previous runtime is back and ready.\n' >&2
   else
     # Its files are whole. The Agent starts, and its readiness check reports the rest.
-    printf '\nerror: the previous runtime is not ready either; see journalctl -u %s\n' "$RUNTIME_UNIT" >&2
+    tell '\nerror: the previous runtime is not ready either; see journalctl -u %s\n' "$RUNTIME_UNIT" >&2
   fi
 }
 
 update_runtime() {
   local new path unit_source nft_binary
+  # The terminal or pipe that reads this may close while a drain waits for jobs.
+  trap '' PIPE
   step 'Checking the new runtime against this host'
   for path in "$RC_LIB_DIR/runner-center-runtime" "$RC_RUNTIME_ENV" "$RC_ETC_DIR/nftables.rc.conf" \
     "/etc/systemd/system/$RUNTIME_UNIT"; do
@@ -807,7 +821,7 @@ update_runtime() {
   rm -f "$UPDATE_MARKER"
   UPDATE_ARMED=0
   note "kept the previous runtime in $RC_PREVIOUS_DIR"
-  printf '\n✅ %s is running and ready.\n' "$("$RC_LIB_DIR/runner-center-runtime" version)"
+  tell '\n✅ %s is running and ready.\n' "$("$RC_LIB_DIR/runner-center-runtime" version)"
 }
 
 uninstall() {
