@@ -690,6 +690,8 @@ function RegistrationFooterActions({
 function FleetSummaryTiles({ machines }: { machines: MachineRowData[] | undefined }) {
   const now = useNow(15_000);
   // Quantized to local midnight so 15 s clock ticks never re-subscribe `attempts.runsToday`.
+  // Local midnight is 15-minute aligned in every modern IANA timezone, so `attempts.runsToday`
+  // sums `attemptCountBuckets` with zero reads on `attempts`.
   const startOfTodayMs = useMemo(() => {
     const startOfToday = new Date(now);
     startOfToday.setHours(0, 0, 0, 0);

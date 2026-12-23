@@ -379,6 +379,14 @@ export default defineSchema({
     // push, where a staged index would leave the query unusable until a second deploy.
     .index("by_repo_finishedAt", ["repo", "finishedAt"]),
 
+  // Per-15-minute Attempt creation counts maintained on insert (attemptCounts.ts).
+  // `attempts.runsToday` sums these rows instead of scanning every Attempt created
+  // today. Pruned after 45 days in reconcile.ts.
+  attemptCountBuckets: defineTable({
+    bucketStartMs: v.number(),
+    count: v.number(),
+  }).index("by_bucket_start", ["bucketStartMs"]),
+
   // One bounded resource series per Attempt (at most 360 points per column), replaced whole by
   // every upload from the Worker that ran it. Read only by the Attempt page.
   attemptMetrics: defineTable(attemptMetricsFields).index("by_attempt", ["attemptId"]),

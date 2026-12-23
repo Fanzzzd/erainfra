@@ -2,6 +2,7 @@ import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import { internalMutation } from "./_generated/server";
+import { queryExpiredAttemptCountBuckets } from "./attemptCounts";
 import {
   finishRetirement,
   keepForReturningWorker,
@@ -239,6 +240,7 @@ export const run = internalMutation({
       deliveryBatches,
       terminalAttemptBatches,
       terminalExperimentBatches,
+      expiredAttemptCountBuckets,
     ] = await Promise.all([
       ctx.db
         .query("registrationTokens")
@@ -312,6 +314,7 @@ export const run = internalMutation({
           ]),
         ),
       ),
+      queryExpiredAttemptCountBuckets(ctx, now),
     ]);
     for (const registrationId of new Set(
       [...expiredRegistrations, ...usedRegistrations].map((registration) => registration._id),
@@ -344,6 +347,9 @@ export const run = internalMutation({
       ]) {
         await ctx.db.delete(experiment._id);
       }
+    }
+    for (const bucket of expiredAttemptCountBuckets) {
+      await ctx.db.delete(bucket._id);
     }
 
     let slotsRepaired = 0;

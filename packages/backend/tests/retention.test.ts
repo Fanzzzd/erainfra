@@ -2,6 +2,11 @@ import { convexTest } from "convex-test";
 import { describe, expect, it } from "vitest";
 
 import { internal } from "../convex/_generated/api";
+import {
+  ATTEMPT_COUNT_BUCKET_MS,
+  ATTEMPT_COUNT_BUCKET_RETENTION_MS,
+  attemptBucketStart,
+} from "../convex/attemptCounts";
 import { TERMINAL_WORK_RETENTION_MS } from "../convex/reconcile";
 import schema from "../convex/schema";
 
@@ -111,5 +116,33 @@ describe("Attempt and Experiment retention", () => {
     expect(rows.legacyExperiment).toBeNull();
     expect(rows.recentExperiment).not.toBeNull();
     expect(await t.run((ctx) => ctx.db.query("attemptSecrets").take(10))).toEqual([]);
+  });
+
+  it("prunes attemptCountBuckets older than 45 days while preserving recent buckets", async () => {
+    const t = convexTest(schema, modules);
+    const now = Date.now();
+    const expiredBucketStart =
+      attemptBucketStart(now - ATTEMPT_COUNT_BUCKET_RETENTION_MS) - ATTEMPT_COUNT_BUCKET_MS;
+    const recentBucketStart = attemptBucketStart(now);
+
+    const ids = await t.run(async (ctx) => ({
+      expired: await ctx.db.insert("attemptCountBuckets", {
+        bucketStartMs: expiredBucketStart,
+        count: 42,
+      }),
+      recent: await ctx.db.insert("attemptCountBuckets", {
+        bucketStartMs: recentBucketStart,
+        count: 7,
+      }),
+    }));
+
+    await t.mutation(internal.reconcile.run, {});
+
+    const rows = await t.run(async (ctx) => ({
+      expired: await ctx.db.get(ids.expired),
+      recent: await ctx.db.get(ids.recent),
+    }));
+    expect(rows.expired).toBeNull();
+    expect(rows.recent).toMatchObject({ bucketStartMs: recentBucketStart, count: 7 });
   });
 });

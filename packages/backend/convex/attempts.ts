@@ -2,6 +2,7 @@ import { v } from "convex/values";
 
 import type { Doc } from "./_generated/dataModel";
 import { query } from "./_generated/server";
+import { countAttemptsSince } from "./attemptCounts";
 import { requireDashboardAuth } from "./dashboardAuth";
 import { egressRecordValidator } from "./egress";
 import { runnerCause, runnerCauseValidator } from "./runnerCauses";
@@ -137,21 +138,18 @@ export const list = query({
 });
 
 /**
- * Count of Attempts created at or after `since` (epoch ms), using the built-in
- * `by_creation_time` index. Reads no `machines` rows so Worker heartbeats never invalidate it.
+ * Count of Attempts created at or after `since` (epoch ms). Sums maintained
+ * 15-minute `attemptCountBuckets` rows from the first full bucket at or after
+ * `since`, and performs a bounded `by_creation_time` read on `attempts` only
+ * when `since` is not 15-minute aligned. Reads no `machines` rows so Worker
+ * heartbeats never invalidate it.
  */
 export const runsToday = query({
   args: { since: v.number() },
   returns: v.number(),
   handler: async (ctx, args) => {
     await requireDashboardAuth(ctx);
-    let count = 0;
-    for await (const _ of ctx.db
-      .query("attempts")
-      .withIndex("by_creation_time", (q) => q.gte("_creationTime", args.since))) {
-      count += 1;
-    }
-    return count;
+    return countAttemptsSince(ctx, args.since);
   },
 });
 
