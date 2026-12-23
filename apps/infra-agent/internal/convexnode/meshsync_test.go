@@ -678,7 +678,7 @@ func TestGatewayRevocationsApplyBeforeSidecarFailureAndConverge(t *testing.T) {
 	if !tb.Gateway || len(tb.Routes) != 2 || upstreamOf(tb, "web1") != "127.0.0.1:61234" || upstreamOf(tb, "web2") != "127.0.0.1:61235" {
 		t.Fatalf("converged routes = %+v, want web1 and web2", tb)
 	}
-	if strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
+	if isRevokingRevision(tb.Revision) {
 		t.Fatalf("converged revision %q must not carry revoking suffix", tb.Revision)
 	}
 	if changed, err := proxy.Reload(); err != nil || !changed {
@@ -764,7 +764,7 @@ func TestGatewayRevocationRetriesTransientWriteFailureAndPromotesOnConvergence(t
 	if !tb.Gateway || len(tb.Routes) != 3 || upstreamOf(tb, "localapp") != "127.0.0.1:8081" || upstreamOf(tb, "web1") != "127.0.0.1:61234" || upstreamOf(tb, "web2") != "127.0.0.1:61235" {
 		t.Fatalf("after rev2 convergence routes = %+v, want localapp:8081, web1, web2", tb)
 	}
-	if strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
+	if isRevokingRevision(tb.Revision) {
 		t.Fatalf("converged revision %q must not carry revoking suffix", tb.Revision)
 	}
 	if changed, err := proxy.Reload(); err != nil || !changed {
@@ -858,8 +858,8 @@ func TestGatewayRevocationRetriesAfterRestartReadError(t *testing.T) {
 	if !tb.Gateway || len(tb.Routes) != 1 || upstreamOf(tb, "web1") != web1Upstream || upstreamOf(tb, "localapp") != "" || upstreamOf(tb, "web2") != "" {
 		t.Fatalf("tick 2 routes = %+v, want only web1", tb)
 	}
-	if !strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
-		t.Fatalf("tick 2 revision %q must carry revoking suffix", tb.Revision)
+	if !strings.HasPrefix(tb.Revision, g.loop.desiredRevision+revokingRevisionSuffix+"-") {
+		t.Fatalf("tick 2 revision %q must carry revoking prefix %q", tb.Revision, g.loop.desiredRevision+revokingRevisionSuffix+"-")
 	}
 	if changed, err := proxy.Reload(); err != nil || !changed {
 		t.Fatalf("proxy tick 2 revocation reload = (%v, %v), want (true, nil)", changed, err)
@@ -876,7 +876,7 @@ func TestGatewayRevocationRetriesAfterRestartReadError(t *testing.T) {
 	if !tb.Gateway || len(tb.Routes) != 2 || upstreamOf(tb, "web1") != web1Upstream || upstreamOf(tb, "web2") != "127.0.0.1:61235" || upstreamOf(tb, "localapp") != "" {
 		t.Fatalf("tick 3 promoted routes = %+v, want web1 and web2", tb)
 	}
-	if tb.Revision != g.loop.desiredRevision || strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
+	if tb.Revision != g.loop.desiredRevision || isRevokingRevision(tb.Revision) {
 		t.Fatalf("tick 3 revision = %q, want %q", tb.Revision, g.loop.desiredRevision)
 	}
 	if changed, err := proxy.Reload(); err != nil || !changed {
@@ -948,7 +948,7 @@ func TestGatewayDemotionAfterRestartIgnoresReadError(t *testing.T) {
 	if tb.Gateway || len(tb.Routes) != 0 {
 		t.Fatalf("demoted routes = %+v, want Gateway:false Routes:[]", tb)
 	}
-	if !strings.HasSuffix(tb.Revision, revokingRevisionSuffix) || tb.Revision == preRestart.Revision {
+	if !strings.HasPrefix(tb.Revision, g.loop.desiredRevision+revokingRevisionSuffix+"-") || tb.Revision == preRestart.Revision {
 		t.Fatalf("demoted revision = %q, want revoking revision", tb.Revision)
 	}
 	if changed, err := proxy.Reload(); err != nil || !changed {
@@ -1050,8 +1050,9 @@ func TestGatewayMissingRoutesFileAfterRestartRevokesProxyRoutes(t *testing.T) {
 		if !tb.Gateway || len(tb.Routes) != 0 {
 			t.Fatalf("revoking routes = %+v, want Gateway:true Routes:[]", tb)
 		}
-		if tb.Revision != revokingRevision(g2.loop.desiredRevision) {
-			t.Fatalf("revoking revision = %q, want %q", tb.Revision, revokingRevision(g2.loop.desiredRevision))
+		wantRevoking := revokingRevision(g2.loop.desiredRevision, &MeshIngress{})
+		if tb.Revision != wantRevoking || !strings.HasPrefix(tb.Revision, g2.loop.desiredRevision+revokingRevisionSuffix+"-") {
+			t.Fatalf("revoking revision = %q, want %q", tb.Revision, wantRevoking)
 		}
 		if changed, err := proxy.Reload(); err != nil || !changed {
 			t.Fatalf("proxy revoking reload = (%v, %v), want (true, nil)", changed, err)
@@ -1069,7 +1070,7 @@ func TestGatewayMissingRoutesFileAfterRestartRevokesProxyRoutes(t *testing.T) {
 			t.Fatalf("state polls = full:%d->%d unchanged:%d->%d", fullBefore, fullAfter, unchangedBefore, unchangedAfter)
 		}
 		tb = readRoutes(t, routes)
-		if !tb.Gateway || len(tb.Routes) != 0 || tb.Revision != revokingRevision(g2.loop.desiredRevision) {
+		if !tb.Gateway || len(tb.Routes) != 0 || tb.Revision != wantRevoking {
 			t.Fatalf("routes during unchanged retries = %+v", tb)
 		}
 		if code, _ := serveHost(t, proxy, "localapp.example.test"); code != http.StatusNotFound {
@@ -1088,7 +1089,7 @@ func TestGatewayMissingRoutesFileAfterRestartRevokesProxyRoutes(t *testing.T) {
 		if !tb.Gateway || len(tb.Routes) != 2 || upstreamOf(tb, "web1") != "127.0.0.1:61234" || upstreamOf(tb, "web2") != "127.0.0.1:61235" || upstreamOf(tb, "localapp") != "" {
 			t.Fatalf("promoted routes = %+v, want web1 and web2", tb)
 		}
-		if tb.Revision != g2.loop.desiredRevision || strings.HasSuffix(tb.Revision, revokingRevisionSuffix) {
+		if tb.Revision != g2.loop.desiredRevision || isRevokingRevision(tb.Revision) {
 			t.Fatalf("promoted revision = %q, want %q", tb.Revision, g2.loop.desiredRevision)
 		}
 		if changed, err := proxy.Reload(); err != nil || !changed {
@@ -1175,8 +1176,9 @@ func TestGatewayMissingRoutesFileAfterRestartRevokesProxyRoutes(t *testing.T) {
 		if tb.Gateway || len(tb.Routes) != 0 {
 			t.Fatalf("demoted routes = %+v, want Gateway:false Routes:[]", tb)
 		}
-		if tb.Revision != revokingRevision(g2.loop.desiredRevision) {
-			t.Fatalf("demoted revision = %q, want %q", tb.Revision, revokingRevision(g2.loop.desiredRevision))
+		wantDemoted := revokingRevision(g2.loop.desiredRevision, nil)
+		if tb.Revision != wantDemoted || !strings.HasPrefix(tb.Revision, g2.loop.desiredRevision+revokingRevisionSuffix+"-") {
+			t.Fatalf("demoted revision = %q, want %q", tb.Revision, wantDemoted)
 		}
 		if changed, err := proxy.Reload(); err != nil || !changed {
 			t.Fatalf("proxy demotion reload = (%v, %v), want (true, nil)", changed, err)
@@ -1211,4 +1213,151 @@ func TestGatewayMissingRoutesFileAfterRestartRevokesProxyRoutes(t *testing.T) {
 			t.Fatalf("proxy converged demotion reload = (%v, %v), want (true, nil)", changed, err)
 		}
 	})
+}
+
+// If a gateway proxy loads a revoking table with retained routes (<rev>-revoking-<hash1>),
+// RoutesFile then disappears, and Infra Agent restarts against the exact same desired snapshot
+// <rev> while Sidecar.ApplyDesired still fails, the replacement empty revoking table must carry
+// a distinct revision (<rev>-revoking-<hash2>) so gateway.Proxy.Reload does not skip reloading
+// it and leaves no stale routes served.
+func TestGatewayReloadsEmptyRevokingTableAfterSameRevisionFileLoss(t *testing.T) {
+	serveHost := func(t *testing.T, p *gateway.Proxy, host string) (int, string) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+"/", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+
+	localApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("local-app-ok"))
+	}))
+	t.Cleanup(localApp.Close)
+	localPort := portOf(t, localApp.Listener.Addr().String())
+
+	web1App := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("web1-ok"))
+	}))
+	t.Cleanup(web1App.Close)
+	web1Port := portOf(t, web1App.Listener.Addr().String())
+
+	f := newFakeConvex(t)
+	routes := filepath.Join(t.TempDir(), "routes.json")
+	g1 := newMeshNode(t, f, "gw")
+	g1.loop.o.RoutesFile = routes
+
+	app1, _ := provenPeer(f, "app-1")
+	app2, _ := provenPeer(f, "app-2")
+
+	// Step 1: Gateway has localapp + web1, then rev2 revokes localapp and adds failing web2.
+	f.gateway(g1.credential, true)
+	f.route("localapp", g1.credential, localPort, 0)
+	f.route("web1", app1, 62001, web1Port)
+
+	g1.heartbeat()
+	g1.advance(0)
+	g1.advance(3 * time.Second)
+
+	proxy, err := gateway.New(gateway.Config{Zones: []string{"example.test"}, RoutesFile: routes, Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy rev1 reload = (%v, %v), want (true, nil)", changed, err)
+	}
+	if code, body := serveHost(t, proxy, "localapp.example.test"); code != http.StatusOK || body != "local-app-ok" {
+		t.Fatalf("rev1 localapp = (%d, %q), want (200, local-app-ok)", code, body)
+	}
+	if code, body := serveHost(t, proxy, "web1.example.test"); code != http.StatusOK || body != "web1-ok" {
+		t.Fatalf("rev1 web1 = (%d, %q), want (200, web1-ok)", code, body)
+	}
+
+	f.unroute("localapp")
+	f.route("web2", app2, 62002, 61235)
+	g1.sidecar.SetFailLink("ingress.web2", true)
+	g1.advance(10 * time.Second)
+
+	rev2 := g1.loop.desiredRevision
+	tb := readRoutes(t, routes)
+	revokingWithWeb1 := tb.Revision
+	if !tb.Gateway || len(tb.Routes) != 1 || upstreamOf(tb, "web1") != fmt.Sprintf("127.0.0.1:%d", web1Port) {
+		t.Fatalf("rev2 revoking routes = %+v, want only web1", tb)
+	}
+	if !strings.HasPrefix(revokingWithWeb1, rev2+revokingRevisionSuffix+"-") {
+		t.Fatalf("rev2 revoking revision = %q, want prefix %q", revokingWithWeb1, rev2+revokingRevisionSuffix+"-")
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy rev2 revoking reload = (%v, %v), want (true, nil)", changed, err)
+	}
+	if code, body := serveHost(t, proxy, "web1.example.test"); code != http.StatusOK || body != "web1-ok" {
+		t.Fatalf("rev2 revoking web1 = (%d, %q), want (200, web1-ok)", code, body)
+	}
+	if code, _ := serveHost(t, proxy, "localapp.example.test"); code != http.StatusNotFound {
+		t.Fatalf("rev2 revoking localapp = %d, want 404", code)
+	}
+
+	// Step 2: Delete RoutesFile; proxy.Reload fails and keeps serving web1 from memory.
+	if err := os.Remove(routes); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := proxy.Reload(); changed || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("proxy reload after remove = (%v, %v), want (false, ErrNotExist)", changed, err)
+	}
+	if code, body := serveHost(t, proxy, "web1.example.test"); code != http.StatusOK || body != "web1-ok" {
+		t.Fatalf("stale web1 after remove = (%d, %q), want (200, web1-ok)", code, body)
+	}
+
+	// Step 3: Restart Infra Agent against the exact same desired snapshot rev2 while
+	// ApplyDesired still fails; RoutesFile gets an empty table with a distinct revision.
+	g2 := newMeshNode(t, f, "gw")
+	g2.loop.o.RoutesFile = routes
+	g2.sidecar.SetFailLink("ingress.web2", true)
+	g2.heartbeat()
+	g2.advance(0)
+	g2.advance(3 * time.Second)
+
+	if g2.loop.desiredRevision != rev2 {
+		t.Fatalf("restarted desiredRevision = %q, want exact same %q", g2.loop.desiredRevision, rev2)
+	}
+	tb = readRoutes(t, routes)
+	revokingEmpty := tb.Revision
+	if !tb.Gateway || len(tb.Routes) != 0 {
+		t.Fatalf("restarted empty revoking routes = %+v, want Gateway:true Routes:[]", tb)
+	}
+	if !strings.HasPrefix(revokingEmpty, rev2+revokingRevisionSuffix+"-") {
+		t.Fatalf("restarted revoking revision = %q, want prefix %q", revokingEmpty, rev2+revokingRevisionSuffix+"-")
+	}
+	if revokingEmpty == revokingWithWeb1 {
+		t.Fatalf("empty revoking table reused retained-route revision %q; proxy would skip reload", revokingEmpty)
+	}
+
+	// Step 4: proxy.Reload must NOT skip the empty revoking table, and web1 must answer 404.
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy reload empty revoking table = (%v, %v), want (true, nil)", changed, err)
+	}
+	if code, _ := serveHost(t, proxy, "web1.example.test"); code != http.StatusNotFound {
+		t.Fatalf("web1 after empty revoking reload = %d, want 404", code)
+	}
+
+	// Step 5: Clear ApplyDesired failure and verify full promotion to plain rev2.
+	g2.sidecar.SetFailLink("ingress.web2", false)
+	g2.advance(time.Second)
+
+	tb = readRoutes(t, routes)
+	if !tb.Gateway || len(tb.Routes) != 2 || upstreamOf(tb, "web1") != fmt.Sprintf("127.0.0.1:%d", web1Port) || upstreamOf(tb, "web2") != "127.0.0.1:61235" || upstreamOf(tb, "localapp") != "" {
+		t.Fatalf("promoted routes = %+v, want web1 and web2", tb)
+	}
+	if tb.Revision != rev2 || isRevokingRevision(tb.Revision) {
+		t.Fatalf("promoted revision = %q, want plain %q", tb.Revision, rev2)
+	}
+	if changed, err := proxy.Reload(); err != nil || !changed {
+		t.Fatalf("proxy promoted reload = (%v, %v), want (true, nil)", changed, err)
+	}
+	if code, body := serveHost(t, proxy, "web1.example.test"); code != http.StatusOK || body != "web1-ok" {
+		t.Fatalf("promoted web1 = (%d, %q), want (200, web1-ok)", code, body)
+	}
+	if code, _ := serveHost(t, proxy, "localapp.example.test"); code != http.StatusNotFound {
+		t.Fatalf("promoted localapp = %d, want 404", code)
+	}
 }

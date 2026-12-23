@@ -2,6 +2,7 @@ package convexnode
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -237,8 +238,36 @@ func (m *meshLoop) tick(ctx context.Context) {
 
 const revokingRevisionSuffix = "-revoking"
 
-func revokingRevision(revision string) string {
-	return revision + revokingRevisionSuffix
+func isRevokingRevision(rev string) bool {
+	return strings.Contains(rev, revokingRevisionSuffix)
+}
+
+// revokingRevision derives a deterministic revision string for an interim revoking route table
+// from the desired snapshot revision and the table's gateway flag and routes. Including a digest
+// of the table contents ensures gateway.Proxy.Reload never skips a replacement revoking table
+// (for example, an empty table written after RoutesFile disappears during a same-revision
+// restart) while keeping identical revoking tables idempotent.
+func revokingRevision(revision string, ingress *MeshIngress) string {
+	h := sha256.New()
+	if ingress == nil {
+		_, _ = h.Write([]byte("0\n"))
+	} else {
+		_, _ = h.Write([]byte("1\n"))
+		routes := slices.Clone(ingress.Routes)
+		slices.SortFunc(routes, func(a, b IngressRoute) int {
+			return strings.Compare(a.Host, b.Host)
+		})
+		for _, r := range routes {
+			_, _ = fmt.Fprintf(h, "%d:%s:", len(r.Host), r.Host)
+			if r.Upstream == nil {
+				_, _ = h.Write([]byte("nil\n"))
+			} else {
+				_, _ = fmt.Fprintf(h, "%d:%s\n", len(*r.Upstream), *r.Upstream)
+			}
+		}
+	}
+	sum := h.Sum(nil)
+	return fmt.Sprintf("%s%s-%x", revision, revokingRevisionSuffix, sum[:6])
 }
 
 // revokePendingRoutes flushes route removals, route modifications, and gateway demotions to
@@ -263,7 +292,7 @@ func (m *meshLoop) revokePendingRoutes() {
 				} else {
 					m.ingress = &MeshIngress{}
 				}
-				m.tableRevision = revokingRevision(m.desiredRevision)
+				m.tableRevision = revokingRevision(m.desiredRevision, m.ingress)
 				m.routesDirty = true
 				m.routesRevokePending = false
 				m.writeRoutes()
@@ -287,7 +316,7 @@ func (m *meshLoop) revokePendingRoutes() {
 	if m.desiredIngress == nil {
 		if current != nil {
 			m.ingress = nil
-			m.tableRevision = revokingRevision(m.desiredRevision)
+			m.tableRevision = revokingRevision(m.desiredRevision, m.ingress)
 			m.routesDirty = true
 			m.writeRoutes()
 		}
@@ -301,7 +330,7 @@ func (m *meshLoop) revokePendingRoutes() {
 		return
 	}
 	m.ingress = &MeshIngress{Routes: retained}
-	m.tableRevision = revokingRevision(m.desiredRevision)
+	m.tableRevision = revokingRevision(m.desiredRevision, m.ingress)
 	m.routesDirty = true
 	m.writeRoutes()
 }
@@ -337,7 +366,7 @@ func sameIngressRoute(a, b IngressRoute) bool {
 // is retried on the next tick; the proxy keeps the previous table until one succeeds.
 func (m *meshLoop) writeRoutes() {
 	if m.o.RoutesFile == "" {
-		if m.ingress != nil && !strings.HasSuffix(m.tableRevision, revokingRevisionSuffix) {
+		if m.ingress != nil && !isRevokingRevision(m.tableRevision) {
 			m.o.Logf("connect-convex: WARNING: Convex marks this Node a gateway, but ERAINFRA_GATEWAY_ROUTES_FILE is not set, so no gateway proxy receives its %d routes", len(m.ingress.Routes))
 		}
 		m.routesFor = m.tableRevision
@@ -358,7 +387,7 @@ func (m *meshLoop) writeRoutes() {
 	m.routesDirty = false
 	if t.Gateway {
 		m.o.Logf("connect-convex: gateway route table %s written (%d routes)", shortRevision(m.tableRevision), len(t.Routes))
-	} else if strings.HasSuffix(m.tableRevision, revokingRevisionSuffix) {
+	} else if isRevokingRevision(m.tableRevision) {
 		m.o.Logf("connect-convex: gateway route table %s cleared", shortRevision(m.tableRevision))
 	}
 }
@@ -482,12 +511,12 @@ func (m *meshLoop) applyPending(ctx context.Context) {
 }
 
 func shortRevision(r string) string {
-	base, revoking := strings.CutSuffix(r, revokingRevisionSuffix)
+	base, rest, revoking := strings.Cut(r, revokingRevisionSuffix)
 	if len(base) > 12 {
 		base = base[:12]
 	}
 	if revoking {
-		return base + revokingRevisionSuffix
+		return base + revokingRevisionSuffix + rest
 	}
 	return base
 }
