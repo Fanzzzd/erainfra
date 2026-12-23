@@ -68,11 +68,15 @@ func TestProfileEnvReadsEitherName(t *testing.T) {
 func TestRuntimeConfigReadsTheNewNames(t *testing.T) {
 	isolate(t)
 	t.Setenv("ERAINFRA_THIN_POOL", "erainfra-pool")
+	t.Setenv("ERAINFRA_HUGEPAGES", "2m")
 	t.Setenv("ERAINFRA_EGRESS_ALLOW", "10.0.0.0/8, registry.npmjs.org")
 	t.Setenv("RC_NAMESERVERS", "1.1.1.1")
 	config := runtimeConfig()
 	if config.ThinPoolName != "erainfra-pool" {
 		t.Fatalf("ThinPoolName = %q, want the ERAINFRA_THIN_POOL value", config.ThinPoolName)
+	}
+	if config.HugePages != "2m" {
+		t.Fatalf("HugePages = %q, want the ERAINFRA_HUGEPAGES value", config.HugePages)
 	}
 	if strings.Join(config.Network.AllowedDestinations, ",") != "10.0.0.0/8,registry.npmjs.org" {
 		t.Fatalf("AllowedDestinations = %v", config.Network.AllowedDestinations)
@@ -82,6 +86,12 @@ func TestRuntimeConfigReadsTheNewNames(t *testing.T) {
 	}
 	if runtimeSocket() != "/run/runner-center/runtime.sock" {
 		t.Fatalf("with neither name set the socket must stay where every host has it, got %q", runtimeSocket())
+	}
+
+	isolate(t)
+	t.Setenv("RC_HUGEPAGES", "off")
+	if got := runtimeConfig().HugePages; got != "off" {
+		t.Fatalf("HugePages with RC_HUGEPAGES = %q, want \"off\"", got)
 	}
 }
 

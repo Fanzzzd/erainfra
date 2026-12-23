@@ -17,7 +17,6 @@ import (
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/jobmetrics"
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/runnerexit"
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/testreport"
-	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/errdefs"
 	fc "github.com/firecracker-microvm/firecracker-go-sdk"
@@ -29,22 +28,25 @@ const vmmExitTimeout = 30 * time.Second
 
 type machineLease struct {
 	machine *fc.Machine
-	client  *containerd.Client
 	// namespace is carried because releasing a lease is a namespaced containerd
 	// call and cleanup runs on a context the caller supplied.
 	namespace    string
 	releaseLease func(context.Context) error
 	// forgetRoot takes the guest's root out of the runtime's live roots. It
 	// runs before releaseLease, so a live root's blocks are always still held.
-	forgetRoot   func()
-	cancelVMM    context.CancelFunc
-	console      *os.File
-	consolePath  string
-	workDir      string
-	resultToken  string
-	onCleanup    func()
-	cleanupOnce  sync.Once
-	cleanupError error
+	forgetRoot func()
+	// releaseHugePages and releaseCPUs return the VM's host memory and CPU
+	// reservations only after the VMM process has exited.
+	releaseHugePages func()
+	releaseCPUs      func()
+	cancelVMM        context.CancelFunc
+	console          *os.File
+	consolePath      string
+	workDir          string
+	resultToken      string
+	onCleanup        func()
+	cleanupOnce      sync.Once
+	cleanupError     error
 	// egress, guestAddress and egressOwner identify the guest's per-guest
 	// egress state; egressRecord is what teardown collected from it.
 	egress       *egress.Guard
@@ -168,6 +170,7 @@ func (l *machineLease) Cancel(ctx context.Context) error {
 func (l *machineLease) cleanup(ctx context.Context, stop bool) error {
 	l.cleanupOnce.Do(func() {
 		var cleanupErrors []error
+		vmmExited := !stop
 		if stop {
 			if err := l.machine.StopVMM(); err != nil {
 				cleanupErrors = append(cleanupErrors, fmt.Errorf("stop Firecracker VM: %w", err))
@@ -180,12 +183,15 @@ func (l *machineLease) cleanup(ctx context.Context, stop bool) error {
 			// error here is the VMM's own exit status, which is a signal after
 			// StopVMM and therefore expected; only failing to exit matters.
 			exitContext, cancelExit := context.WithTimeout(context.WithoutCancel(ctx), vmmExitTimeout)
-			if err := l.machine.Wait(exitContext); errors.Is(err, context.DeadlineExceeded) {
+			waitErr := l.machine.Wait(exitContext)
+			cancelExit()
+			if errors.Is(waitErr, context.DeadlineExceeded) {
 				cleanupErrors = append(cleanupErrors, fmt.Errorf( //nolint:staticcheck // ST1005: Firecracker is a product name
 					"Firecracker VM did not exit within %s of being stopped", vmmExitTimeout,
 				))
+			} else {
+				vmmExited = true
 			}
-			cancelExit()
 		}
 		if l.guestAddress.IsValid() {
 			// SDK Wait includes CNI release, so the address may already have been
@@ -201,6 +207,21 @@ func (l *machineLease) cleanup(ctx context.Context, stop bool) error {
 			}
 		}
 		l.cancelVMM()
+		if !vmmExited {
+			killContext, cancelKill := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if waitErr := l.machine.Wait(killContext); !errors.Is(waitErr, context.DeadlineExceeded) {
+				vmmExited = true
+			}
+			cancelKill()
+		}
+		if vmmExited {
+			if l.releaseHugePages != nil {
+				l.releaseHugePages()
+			}
+			if l.releaseCPUs != nil {
+				l.releaseCPUs()
+			}
+		}
 		if err := l.console.Close(); err != nil {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("close console log: %w", err))
 		}
@@ -210,9 +231,6 @@ func (l *machineLease) cleanup(ctx context.Context, stop bool) error {
 		leaseContext := namespaces.WithNamespace(ctx, l.namespace)
 		if err := l.releaseLease(leaseContext); err != nil && !errdefs.IsNotFound(err) {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("release containerd lease: %w", err))
-		}
-		if err := l.client.Close(); err != nil {
-			cleanupErrors = append(cleanupErrors, fmt.Errorf("close containerd client: %w", err))
 		}
 		if err := os.RemoveAll(l.workDir); err != nil {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("remove Attempt directory: %w", err))

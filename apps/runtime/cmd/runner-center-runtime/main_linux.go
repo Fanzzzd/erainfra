@@ -467,6 +467,7 @@ func runtimeConfig() firecracker.Config {
 	setIfPresent(&config.WorkDir, "RC_RUNTIME_DIR")
 	setIfPresent(&config.NftBinary, "RC_NFT_BINARY")
 	setIfPresent(&config.ThinPoolName, "RC_THIN_POOL")
+	setIfPresent(&config.HugePages, "RC_HUGEPAGES")
 	setIfPresent(&config.Network.Name, "RC_CNI_NAME")
 	setIfPresent(&config.Network.Subnet, "RC_NETWORK_SUBNET")
 	if value := strings.TrimSpace(dualenv.Value("RC_EGRESS_MODE")); value != "" {

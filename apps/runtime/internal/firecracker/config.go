@@ -73,6 +73,10 @@ type Config struct {
 	// from GitHub only what the repository's seed in the cache service lacks.
 	// It needs the cache service, which holds the seeds.
 	GitMirror bool
+	// HugePages controls 2 MiB hugepage backing for Firecracker guest RAM
+	// (RC_HUGEPAGES / ERAINFRA_HUGEPAGES): "" or "auto" (default), "2m", or
+	// "off".
+	HugePages string
 }
 
 func DefaultConfig() Config {
@@ -117,6 +121,7 @@ func DefaultConfig() Config {
 		// more root should decline work rather than fail a job mid-run.
 		MinPoolFreeMiB: 8 * 1024,
 		StartBudget:    admission.DefaultBudget(),
+		HugePages:      HugePagesAuto,
 	}
 }
 
@@ -176,6 +181,9 @@ func (c Config) Validate() error {
 	}
 	if c.GitMirror && c.CacheServiceURL == "" {
 		return errors.New("RC_GIT_MIRROR needs RC_CACHE_SERVICE_URL: the cache service holds the seeds the mirror starts from")
+	}
+	if _, err := normalizeHugePagesMode(c.HugePages); err != nil {
+		return fmt.Errorf("RC_HUGEPAGES: %w", err)
 	}
 	return nil
 }

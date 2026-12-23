@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,11 @@ type Runtime struct {
 	egress *egress.Guard
 	// admission spaces Attempt starts out within config.StartBudget.
 	admission *admission.Gate
+	// hugePages tracks committed 2 MiB hugepage reservations across all live
+	// and parked microVMs so MAP_NORESERVE never overcommits the host pool.
+	hugePages *hugePagePool
+	// cpus assigns disjoint, single-NUMA, SMT-aligned CPU sets to microVMs.
+	cpus *cpuAllocator
 
 	recoveryMu   sync.Mutex
 	activeMu     sync.Mutex
@@ -56,8 +62,9 @@ type Runtime struct {
 }
 
 // containerdClient returns a shared, lazily opened containerd gRPC client so
-// Preflight, prepareImage, and recover do not dial and close a new Unix socket
-// connection on every call. gRPC transparently reconnects on socket restart.
+// Preflight, prepareImage, bootVM, and recover do not dial and close a new
+// Unix socket connection on every call. gRPC transparently reconnects on
+// socket restart.
 func (r *Runtime) containerdClient() (*containerd.Client, error) {
 	r.containerdMu.Lock()
 	defer r.containerdMu.Unlock()
@@ -200,6 +207,12 @@ func New(config Config) (*Runtime, error) {
 		return nil, err
 	}
 	runtime.admission = gate
+	hugePages, err := newHugePagePool(config.HugePages, readHostHugePages)
+	if err != nil {
+		return nil, fmt.Errorf("configure hugepages: %w", err)
+	}
+	runtime.hugePages = hugePages
+	runtime.cpus = newCPUAllocator(discoverCPUTopology(defaultSysfsRoot, goruntime.NumCPU()))
 	runtime.pool = newWarmPoolManager(runtime.newWarmSlot)
 	return runtime, nil
 }
