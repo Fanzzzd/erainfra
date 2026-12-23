@@ -54,7 +54,12 @@ RC_GROUP='runner-center'
 THIN_POOL='runner-center-thinpool'
 CONTAINERD_UNIT='runner-center-containerd.service'
 THINPOOL_UNIT='runner-center-thinpool.service'
+HOST_TUNE_UNIT='runner-center-host-tune.service'
 RUNTIME_UNIT='runner-center-runtime.service'
+SYSCTL_CONF='/etc/sysctl.d/99-runner-center.conf'
+MODULES_CONF='/etc/modules-load.d/runner-center.conf'
+UDEV_STORAGE_RULES='/etc/udev/rules.d/60-runner-center-storage.rules'
+HOST_TUNE_SCRIPT="$RC_LIB_DIR/host-tune.sh"
 CONTAINERD_STATE='/run/runner-center-containerd'
 CONTAINERD_ROOT="$RC_STATE_DIR/containerd"
 CONTAINERD_SOCKET="$CONTAINERD_STATE/containerd.sock"
@@ -93,6 +98,8 @@ MIN_POOL_FREE_MIB=''
 # GB with RAMInBytes, so 96GB is 96 GiB. This only sizes NEW base snapshots;
 # reprovisioning never resizes an existing thin device or its filesystem.
 BASE_IMAGE_SIZE='96GB'
+HUGEPAGES_GIB=''
+CPU_GOVERNOR=''
 RUNTIME_UNIT_FILE=''
 FORCE_NETWORK_RELOAD=0
 UNINSTALL=0
@@ -131,6 +138,8 @@ Usage:
                                 [--nameservers IP[,IP...]]
                                 [--min-pool-free-mib N]
                                 [--base-image-size SIZE]
+                                [--hugepages-gib GIB]
+                                [--cpu-governor performance|schedutil|powersave]
                                 [--runtime-unit PATH]
                                 [--force-network-reload]
   provision-firecracker-host.sh --uninstall
@@ -152,6 +161,12 @@ Usage:
   --worker-user        Unprivileged account running the EraInfra Worker.
                        It is added to the runner-center group so it can reach
                        the runtime socket. Log out and back in afterwards.
+  --hugepages-gib      Reserve GIB GiB of static 2 MiB HugePages (at most 80%
+                       of host MemTotal) and write RC_HUGEPAGES=auto to
+                       runtime.env.
+  --cpu-governor       Optional CPU frequency governor to apply via
+                       runner-center-host-tune.service when cpufreq exists
+                       (performance, schedutil, or powersave).
   --force-network-reload
                        Provision even though Firecracker VMs are running.
                        Reloading the job network policy empties every running
@@ -175,6 +190,8 @@ while [ "$#" -gt 0 ]; do
     --nameservers) [ "$#" -ge 2 ] || fail "$1 requires a value"; NAMESERVERS=$2; shift 2 ;;
     --min-pool-free-mib) [ "$#" -ge 2 ] || fail "$1 requires a value"; MIN_POOL_FREE_MIB=$2; shift 2 ;;
     --base-image-size) [ "$#" -ge 2 ] || fail "$1 requires a value"; BASE_IMAGE_SIZE=$2; shift 2 ;;
+    --hugepages-gib) [ "$#" -ge 2 ] || fail "$1 requires a value"; HUGEPAGES_GIB=$2; shift 2 ;;
+    --cpu-governor) [ "$#" -ge 2 ] || fail "$1 requires a value"; CPU_GOVERNOR=$2; shift 2 ;;
     --runtime-unit) [ "$#" -ge 2 ] || fail "$1 requires a value"; RUNTIME_UNIT_FILE=$2; shift 2 ;;
     --force-network-reload) FORCE_NETWORK_RELOAD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -193,6 +210,265 @@ esac
 
 sha256_of() {
   sha256sum "$1" | cut -d ' ' -f 1
+}
+
+has_sysfs_token() {
+  local file=$1 token=$2 padded
+  [ -r "$file" ] || return 1
+  padded=" $(tr '\t\r\n' '   ' < "$file" | tr -d '[]') "
+  case "$padded" in
+    *" $token "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_hugepages_gib() {
+  local gib=$1 meminfo_path=${2:-/proc/meminfo}
+  local mem_total_kib max_kib requested_kib
+  [ -n "$gib" ] || return 0
+  case "$gib" in
+    ''|0*|*[!0-9]*) fail '--hugepages-gib takes a positive whole number of GiB' ;;
+  esac
+  [ -r "$meminfo_path" ] || fail "cannot read $meminfo_path to validate --hugepages-gib"
+  mem_total_kib=$(awk '/^MemTotal:/ { print $2; exit }' "$meminfo_path")
+  case "$mem_total_kib" in
+    ''|*[!0-9]*) fail "could not parse MemTotal from $meminfo_path" ;;
+  esac
+  [ "$mem_total_kib" -gt 0 ] || fail "invalid MemTotal in $meminfo_path"
+  requested_kib=$((gib * 1024 * 1024))
+  max_kib=$((mem_total_kib * 80 / 100))
+  if [ "$requested_kib" -gt "$max_kib" ]; then
+    fail "$(
+      printf '%s GiB exceeds 80%% of host MemTotal (%d GiB total, %d GiB max for --hugepages-gib)' \
+        "$gib" "$((mem_total_kib / 1024 / 1024))" "$((max_kib / 1024 / 1024))"
+    )"
+  fi
+}
+
+validate_cpu_governor() {
+  local mode=$1
+  [ -n "$mode" ] || return 0
+  case "$mode" in
+    performance|schedutil|powersave) ;;
+    *) fail "--cpu-governor must be performance, schedutil, or powersave (got: $mode)" ;;
+  esac
+}
+
+write_host_modules() {
+  local conf_path=$1 has_bbr=${2:-0}
+  {
+    printf 'dm_thin_pool\n'
+    printf 'tun\n'
+    printf 'veth\n'
+    printf 'nf_tables\n'
+    if [ "$has_bbr" -eq 1 ]; then
+      printf 'tcp_bbr\n'
+    fi
+  } > "$conf_path"
+}
+
+emit_sysctl_if_present() {
+  local key=$1 value=$2 proc_sys=${3:-/proc/sys}
+  local rel_path
+  rel_path=$(printf '%s' "$key" | tr '.' '/')
+  if [ -e "$proc_sys/$rel_path" ]; then
+    printf '%s = %s\n' "$key" "$value"
+  fi
+}
+
+write_host_sysctls() {
+  local conf_path=$1 has_bbr=${2:-0} hugepages_gib=${3:-} proc_sys=${4:-/proc/sys}
+  local conntrack_cur=''
+  if [ -n "$hugepages_gib" ] && [ ! -e "$proc_sys/vm/nr_hugepages" ]; then
+    fail "$proc_sys/vm/nr_hugepages is unavailable on this kernel; cannot configure --hugepages-gib"
+  fi
+  {
+    cat <<'SYSCTL'
+# Guests reach the internet through the host, so forwarding is required. Every
+# private and host-bound destination is denied by the runner-center nftables
+# table, not by leaving forwarding off.
+#
+# IPv6 is deliberately left as the host has it. The runtime turns it off on the
+# host side of each guest link as the guest boots (net.ipv6.conf.<veth>), and
+# the table drops IPv6 arriving on those links. Setting it here for "all" or
+# "default" would take IPv6 from the host and from every Docker container.
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.forwarding = 1
+SYSCTL
+    emit_sysctl_if_present 'net.core.rmem_max' '33554432' "$proc_sys"
+    emit_sysctl_if_present 'net.core.wmem_max' '33554432' "$proc_sys"
+    emit_sysctl_if_present 'net.ipv4.tcp_rmem' '4096 131072 33554432' "$proc_sys"
+    emit_sysctl_if_present 'net.ipv4.tcp_wmem' '4096 65536 33554432' "$proc_sys"
+    emit_sysctl_if_present 'net.core.netdev_max_backlog' '16384' "$proc_sys"
+    emit_sysctl_if_present 'net.ipv4.tcp_max_syn_backlog' '8192' "$proc_sys"
+    emit_sysctl_if_present 'net.core.somaxconn' '8192' "$proc_sys"
+    emit_sysctl_if_present 'net.ipv4.tcp_fastopen' '3' "$proc_sys"
+    emit_sysctl_if_present 'net.ipv4.tcp_slow_start_after_idle' '0' "$proc_sys"
+    emit_sysctl_if_present 'net.ipv4.tcp_tw_reuse' '1' "$proc_sys"
+    emit_sysctl_if_present 'kernel.sched_autogroup_enabled' '0' "$proc_sys"
+    emit_sysctl_if_present 'vm.max_map_count' '262144' "$proc_sys"
+    emit_sysctl_if_present 'fs.inotify.max_user_watches' '655360' "$proc_sys"
+    emit_sysctl_if_present 'fs.inotify.max_user_instances' '1280' "$proc_sys"
+    emit_sysctl_if_present 'vm.vfs_cache_pressure' '50' "$proc_sys"
+    if [ "$has_bbr" -eq 1 ]; then
+      emit_sysctl_if_present 'net.core.default_qdisc' 'fq' "$proc_sys"
+      emit_sysctl_if_present 'net.ipv4.tcp_congestion_control' 'bbr' "$proc_sys"
+    fi
+    if [ -r "$proc_sys/net/netfilter/nf_conntrack_max" ]; then
+      conntrack_cur=$(tr -d '[:space:]' < "$proc_sys/net/netfilter/nf_conntrack_max")
+      case "$conntrack_cur" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$conntrack_cur" -lt 262144 ]; then
+            printf 'net.netfilter.nf_conntrack_max = 262144\n'
+          fi
+          ;;
+      esac
+    fi
+    if [ -n "$hugepages_gib" ]; then
+      printf 'vm.nr_hugepages = %d\n' "$((hugepages_gib * 512))"
+    fi
+  } > "$conf_path"
+}
+
+resolve_block_disks() {
+  local name=$1 sys_block=${2:-/sys/class/block} depth=${3:-0}
+  local entry canonical parent_dir slave slave_name has_slaves=0
+  [ "$depth" -lt 8 ] || return 0
+  entry="$sys_block/$name"
+  [ -e "$entry" ] || return 0
+  if [ -e "$entry/partition" ]; then
+    canonical=$(readlink -f "$entry" 2>/dev/null || printf '%s' "$entry")
+    parent_dir=$(dirname "$canonical")
+    if [ -d "$parent_dir/queue" ]; then
+      printf '%s\n' "$(basename "$parent_dir")"
+    fi
+    return 0
+  fi
+  if [ -d "$entry/slaves" ]; then
+    for slave in "$entry"/slaves/*; do
+      [ -e "$slave" ] || continue
+      has_slaves=1
+      slave_name=$(basename "$slave")
+      resolve_block_disks "$slave_name" "$sys_block" "$((depth + 1))"
+    done
+    if [ "$has_slaves" -eq 1 ]; then
+      return 0
+    fi
+  fi
+  if [ -d "$entry/queue" ]; then
+    printf '%s\n' "$name"
+  fi
+}
+
+configure_storage_queues() {
+  local rules_path=$1 data_dev=$2 meta_dev=$3 sys_block=${4:-/sys/class/block}
+  local dev real_dev dev_name disk queue_dir sched rule rotational
+  local disks=''
+  for dev in "$data_dev" "$meta_dev"; do
+    [ -n "$dev" ] || continue
+    real_dev=$(readlink -f "$dev" 2>/dev/null || printf '%s' "$dev")
+    dev_name=$(basename "$real_dev")
+    disks=$(printf '%s\n%s\n' "$disks" "$(resolve_block_disks "$dev_name" "$sys_block")")
+  done
+  disks=$(printf '%s\n' "$disks" | awk 'NF && !seen[$0]++')
+  [ -n "$disks" ] || return 0
+
+  {
+    printf '# Generated by provision-firecracker-host.sh. Removed by --uninstall.\n'
+    printf '# Block queue tuning for dedicated EraInfra thin-pool devices.\n'
+    while IFS= read -r disk; do
+      [ -n "$disk" ] || continue
+      case "$disk" in
+        *[!a-zA-Z0-9_-]*) continue ;;
+      esac
+      queue_dir="$sys_block/$disk/queue"
+      [ -d "$queue_dir" ] || continue
+      rule=''
+      sched=''
+      case "$disk" in
+        nvme*) sched='none' ;;
+        *)
+          if [ -r "$queue_dir/rotational" ]; then
+            rotational=$(tr -d '[:space:]' < "$queue_dir/rotational")
+            [ "$rotational" = '0' ] && sched='mq-deadline'
+          fi
+          ;;
+      esac
+      if [ -n "$sched" ] && has_sysfs_token "$queue_dir/scheduler" "$sched"; then
+        printf '%s\n' "$sched" > "$queue_dir/scheduler" 2>/dev/null || true
+        rule="$rule, ATTR{queue/scheduler}=\"$sched\""
+      fi
+      if [ -w "$queue_dir/rq_affinity" ]; then
+        printf '2\n' > "$queue_dir/rq_affinity" 2>/dev/null || true
+        rule="$rule, ATTR{queue/rq_affinity}=\"2\""
+      fi
+      if [ -w "$queue_dir/add_random" ]; then
+        printf '0\n' > "$queue_dir/add_random" 2>/dev/null || true
+        rule="$rule, ATTR{queue/add_random}=\"0\""
+      fi
+      if [ -w "$queue_dir/read_ahead_kb" ]; then
+        printf '256\n' > "$queue_dir/read_ahead_kb" 2>/dev/null || true
+        rule="$rule, ATTR{queue/read_ahead_kb}=\"256\""
+      fi
+      if [ -w "$queue_dir/nr_requests" ] && printf '1024\n' > "$queue_dir/nr_requests" 2>/dev/null; then
+        rule="$rule, ATTR{queue/nr_requests}=\"1024\""
+      fi
+      if [ -n "$rule" ]; then
+        printf 'ACTION=="add|change", KERNEL=="%s"%s\n' "$disk" "$rule"
+      fi
+    done <<< "$disks"
+  } > "$rules_path"
+  chmod 0644 "$rules_path"
+}
+
+write_host_tune_script() {
+  local script_path=$1 cpu_governor=${2:-}
+  cat > "$script_path" <<HOSTTUNE
+#!/usr/bin/env bash
+# Apply boot-persistent EraInfra host memory and CPU frequency defaults.
+# Generated by provision-firecracker-host.sh; removed by --uninstall.
+set -euo pipefail
+
+SYS_ROOT=\${1:-/sys}
+CPU_GOVERNOR='$cpu_governor'
+
+has_token() {
+  local file=\$1 token=\$2 padded
+  [ -r "\$file" ] || return 1
+  padded=" \$(tr '\\t\\r\\n' '   ' < "\$file" | tr -d '[]') "
+  case "\$padded" in
+    *" \$token "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+thp_enabled="\$SYS_ROOT/kernel/mm/transparent_hugepage/enabled"
+if [ -w "\$thp_enabled" ] && has_token "\$thp_enabled" 'madvise'; then
+  printf 'madvise\\n' > "\$thp_enabled" 2>/dev/null || true
+fi
+
+thp_defrag="\$SYS_ROOT/kernel/mm/transparent_hugepage/defrag"
+if [ -w "\$thp_defrag" ]; then
+  if has_token "\$thp_defrag" 'defer+madvise'; then
+    printf 'defer+madvise\\n' > "\$thp_defrag" 2>/dev/null || true
+  elif has_token "\$thp_defrag" 'madvise'; then
+    printf 'madvise\\n' > "\$thp_defrag" 2>/dev/null || true
+  fi
+fi
+
+if [ -n "\$CPU_GOVERNOR" ]; then
+  for gov_file in "\$SYS_ROOT"/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+    [ -w "\$gov_file" ] || continue
+    avail_file="\$(dirname "\$gov_file")/scaling_available_governors"
+    if [ -r "\$avail_file" ] && ! has_token "\$avail_file" "\$CPU_GOVERNOR"; then
+      continue
+    fi
+    printf '%s\\n' "\$CPU_GOVERNOR" > "\$gov_file" 2>/dev/null || true
+  done
+fi
+HOSTTUNE
+  chmod 0755 "$script_path"
 }
 
 download_verified() {
@@ -238,11 +514,17 @@ running job."
 
 uninstall() {
   step 'Stopping and removing EraInfra services'
-  for unit in "$RUNTIME_UNIT" "$CONTAINERD_UNIT" "$THINPOOL_UNIT"; do
+  for unit in "$RUNTIME_UNIT" "$CONTAINERD_UNIT" "$THINPOOL_UNIT" "$HOST_TUNE_UNIT"; do
     systemctl disable --now "$unit" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$unit"
   done
+  rm -f "/etc/systemd/system/$RUNTIME_UNIT.d/10-network-policy.conf"
+  rmdir "/etc/systemd/system/$RUNTIME_UNIT.d" 2>/dev/null || true
   systemctl daemon-reload || true
+
+  step 'Removing host kernel, module and storage tuning'
+  rm -f "$SYSCTL_CONF" "$MODULES_CONF" "$UDEV_STORAGE_RULES"
+  udevadm control --reload-rules >/dev/null 2>&1 || true
 
   step 'Removing the job network policy'
   nft delete table inet runner-center >/dev/null 2>&1 || true
@@ -274,6 +556,7 @@ uninstall() {
   # `/install --role controller` keeps beside these, and an uninstall must not
   # take a Profile's job intake down with the Worker.
   rm -f "$RC_LIB_DIR/runner-center-runtime" "$RC_LIB_DIR/thinpool-setup.sh"
+  rm -f "$HOST_TUNE_SCRIPT"
   rm -f /usr/local/bin/firecracker "$RC_ETC_DIR/thinpool.env" "$RC_RUNTIME_ENV" \
     "$RC_ETC_DIR/containerd.toml"
   # Take the private directory trees with them, rather than leaving a skeleton
@@ -299,6 +582,8 @@ fi
 
 [ -n "$RUNTIME_BINARY" ] || { usage >&2; fail '--runtime-binary is required'; }
 [ -x "$RUNTIME_BINARY" ] || fail "$RUNTIME_BINARY is not an executable file"
+validate_hugepages_gib "$HUGEPAGES_GIB"
+validate_cpu_governor "$CPU_GOVERNOR"
 # df needs a path that exists. The pool directory is created later, so measure
 # the filesystem that will actually hold it by walking up to its first existing
 # ancestor.
@@ -369,27 +654,28 @@ step 'Loading kernel modules and enabling forwarding'
 for module in kvm dm_thin_pool tun veth nf_tables; do
   modprobe "$module" 2>/dev/null || note "module $module is builtin or unavailable"
 done
+HAS_BBR=0
+if modprobe tcp_bbr 2>/dev/null &&
+   has_sysfs_token /proc/sys/net/ipv4/tcp_available_congestion_control bbr; then
+  HAS_BBR=1
+fi
 install -d -m 0755 /etc/modules-load.d
-cat > /etc/modules-load.d/runner-center.conf <<'MODULES'
-dm_thin_pool
-tun
-veth
-nf_tables
-MODULES
+write_host_modules "$MODULES_CONF" "$HAS_BBR"
 install -d -m 0755 /etc/sysctl.d
-cat > /etc/sysctl.d/99-runner-center.conf <<'SYSCTL'
-# Guests reach the internet through the host, so forwarding is required. Every
-# private and host-bound destination is denied by the runner-center nftables
-# table, not by leaving forwarding off.
-#
-# IPv6 is deliberately left as the host has it. The runtime turns it off on the
-# host side of each guest link as the guest boots (net.ipv6.conf.<veth>), and
-# the table drops IPv6 arriving on those links. Setting it here for "all" or
-# "default" would take IPv6 from the host and from every Docker container.
-net.ipv4.ip_forward = 1
-net.ipv4.conf.all.forwarding = 1
-SYSCTL
-sysctl --quiet --load /etc/sysctl.d/99-runner-center.conf
+write_host_sysctls "$SYSCTL_CONF" "$HAS_BBR" "$HUGEPAGES_GIB"
+sysctl --quiet --load "$SYSCTL_CONF"
+if [ -n "$HUGEPAGES_GIB" ]; then
+  wanted_pages=$((HUGEPAGES_GIB * 512))
+  actual_pages=$(tr -d '[:space:]' < /proc/sys/vm/nr_hugepages 2>/dev/null || printf '0')
+  case "$actual_pages" in
+    ''|*[!0-9]*) actual_pages=0 ;;
+  esac
+  if [ "$actual_pages" -lt "$wanted_pages" ]; then
+    note "allocated $actual_pages of $wanted_pages static 2 MiB HugePages (fragmented host RAM; reboot to allocate the full pool)"
+  else
+    note "reserved $actual_pages static 2 MiB HugePages (${HUGEPAGES_GIB} GiB)"
+  fi
+fi
 
 step "Creating the $RC_GROUP group and state directories"
 getent group "$RC_GROUP" >/dev/null || groupadd --system "$RC_GROUP"
@@ -490,6 +776,13 @@ RC_POOL_BACKING=device
 RC_POOL_DATA_DEVICE=$DATA_DEVICE
 RC_POOL_META_DEVICE=$META_DEVICE
 POOLENV
+  install -d -m 0755 /etc/udev/rules.d
+  configure_storage_queues "$UDEV_STORAGE_RULES" "$DATA_DEVICE" "$META_DEVICE"
+  udevadm control --reload-rules >/dev/null 2>&1 || true
+fi
+if [ -n "$FILE_POOL_GIB" ] && [ -f "$UDEV_STORAGE_RULES" ]; then
+  rm -f "$UDEV_STORAGE_RULES"
+  udevadm control --reload-rules >/dev/null 2>&1 || true
 fi
 chmod 0600 "$RC_ETC_DIR/thinpool.env"
 
@@ -618,10 +911,36 @@ ExecStart=$RC_LIB_DIR/thinpool-setup.sh
 WantedBy=multi-user.target
 UNIT
 
+step 'Configuring host memory and CPU frequency defaults'
+write_host_tune_script "$HOST_TUNE_SCRIPT" "$CPU_GOVERNOR"
+cat > "/etc/systemd/system/$HOST_TUNE_UNIT" <<UNIT
+[Unit]
+Description=EraInfra host memory and CPU tuning
+Documentation=https://github.com/Fanzzzd/EraInfra
+DefaultDependencies=no
+After=local-fs.target
+Before=$RUNTIME_UNIT
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$HOST_TUNE_SCRIPT
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 step 'Configuring the dedicated containerd instance'
 # A separate containerd keeps the devmapper snapshotter, the image content store
 # and the namespace away from whatever else this host runs. Nothing here touches
 # /etc/containerd/config.toml, so Docker on the same machine is unaffected.
+#
+# async_remove = true moves dmsetup remove/delete out of containerd's
+# snapshotter lock and into Cleanup(). Verified against containerd v2.4.2:
+# DB.GarbageCollect() still waits for Cleanup() before leases.SynchronousDelete
+# returns, so Preflight sees freed thin-pool space immediately while concurrent
+# VM snapshot Prepares do not stall behind teardown.
+#
 # discard_blocks stays off. Deleting a thin device already frees its blocks for
 # the pool to reuse; a discard first only shrinks the sparse backing file. On a
 # 96 GiB snapshot that blkdiscard ran long enough to stall the pool, and every
@@ -640,6 +959,7 @@ disabled_plugins = ["io.containerd.grpc.v1.cri"]
   pool_name = "$THIN_POOL"
   root_path = "$CONTAINERD_ROOT/devmapper"
   base_image_size = "$BASE_IMAGE_SIZE"
+  async_remove = true
   discard_blocks = false
 CONTAINERD
 chmod 0600 "$RC_ETC_DIR/containerd.toml"
@@ -659,6 +979,9 @@ RestartSec=5s
 Delegate=yes
 KillMode=process
 LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
 TasksMax=infinity
 OOMScoreAdjust=-999
 
@@ -678,6 +1001,7 @@ step 'Writing the runtime environment'
   [ -n "$EGRESS_ALLOW" ] && printf 'RC_EGRESS_ALLOW=%s\n' "$EGRESS_ALLOW"
   [ -n "$NAMESERVERS" ] && printf 'RC_NAMESERVERS=%s\n' "$NAMESERVERS"
   [ -n "$MIN_POOL_FREE_MIB" ] && printf 'RC_MIN_POOL_FREE_MIB=%s\n' "$MIN_POOL_FREE_MIB"
+  [ -n "$HUGEPAGES_GIB" ] && printf 'RC_HUGEPAGES=auto\n'
   true
 } > "$RC_RUNTIME_ENV"
 chmod 0644 "$RC_RUNTIME_ENV"
@@ -727,6 +1051,7 @@ It ships beside this script in the repository and as its own release asset
 --runtime-unit ./runner-center-runtime.service."
 install -o root -g root -m 0644 "$unit_source" "/etc/systemd/system/$RUNTIME_UNIT"
 systemctl daemon-reload
+systemctl enable --now "$HOST_TUNE_UNIT"
 systemctl enable --now "$THINPOOL_UNIT"
 systemctl enable --now "$CONTAINERD_UNIT"
 # containerd needs a moment before its introspection API answers.

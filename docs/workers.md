@@ -176,6 +176,10 @@ Useful flags: `--file-backed-pool GIB` (32 minimum) backs the thin-pool with spa
 evaluation only (never in production: a full backing filesystem then fails every running job at
 once), and `--pool-dir PATH` puts those files on a data filesystem when the root filesystem is
 nearly full;
+`--hugepages-gib GIB` reserves static 2 MiB HugePages (capped at 80% of host MemTotal) in
+`/etc/sysctl.d/99-runner-center.conf` and sets `RC_HUGEPAGES=auto` in `runtime.env`;
+`--cpu-governor performance|schedutil|powersave` sets the cpufreq governor on hosts that expose
+`/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`;
 `--force-network-reload` provisions even with Firecracker VMs running, which the script otherwise
 refuses because reloading the table strips their per-guest sets and restarting the runtime ends
 them;
@@ -183,6 +187,34 @@ them;
 override for every guest on this Worker, on top of each Profile's own egress (see
 [Egress policy](job-isolation.md#egress-policy)); `--network-subnet` moves the guest range if it collides with the
 host's.
+
+### Host tuning
+
+`deploy/provision-firecracker-host.sh` applies standard Linux KVM host settings in separate files
+that `--uninstall` removes:
+
+- **Kernel sysctls (`/etc/sysctl.d/99-runner-center.conf`)**: enables IPv4 forwarding while leaving
+  host IPv6 untouched, raises TCP/socket buffers and listen backlogs (`rmem_max`/`wmem_max` to
+  32 MiB, `somaxconn`/`tcp_max_syn_backlog` to 8192, `netdev_max_backlog` to 16384), enables TCP
+  Fast Open and `tcp_tw_reuse`, disables `tcp_slow_start_after_idle` and `sched_autogroup_enabled`,
+  sets `vm.vfs_cache_pressure=50`, `vm.max_map_count=262144`, `fs.inotify.max_user_watches=655360`,
+  and `fs.inotify.max_user_instances=1280`. Each optional key is written only when its `/proc/sys`
+  entry exists. When `tcp_bbr` loads and appears in `tcp_available_congestion_control`, it also
+  enables `fq` + `bbr` and adds `tcp_bbr` to `/etc/modules-load.d/runner-center.conf`. When
+  conntrack is loaded with a limit below 262144, it raises `net.netfilter.nf_conntrack_max` to 262144. Passing `--hugepages-gib GIB` adds `vm.nr_hugepages` (`GIB * 512`).
+- **THP and CPU governor (`runner-center-host-tune.service`)**: sets transparent huge pages to
+  `madvise` with `defer+madvise` defrag at boot and immediately, and applies `--cpu-governor` when
+  set and supported by cpufreq.
+- **Dedicated thin-pool block queues (`/etc/udev/rules.d/60-runner-center-storage.rules`)**: for
+  `--data-device` and `--meta-device` (skipped for `--file-backed-pool`), resolves the backing
+  block disks and sets `queue/scheduler` to `none` on NVMe or `mq-deadline` on non-rotational
+  SATA/SCSI SSDs, `rq_affinity=2`, `add_random=0`, `read_ahead_kb=256`, and `nr_requests=1024`
+  where the device accepts it.
+- **Services and devmapper**: `runner-center-runtime.service` and `runner-center-containerd.service`
+  run with `LimitMEMLOCK=infinity` (for `io_uring` and HugePages/KVM memory pinning) and
+  `IOSchedulingClass=best-effort` (`IOSchedulingPriority=0`). `containerd.toml` enables
+  `async_remove = true` so snapshot teardown does not hold the snapshotter lock during `dmsetup`
+  removal while keeping `discard_blocks = false`.
 
 Log out and back in after the group change, then run `rc doctor`. The user-owned release binary is
 only a socket client; the systemd service never executes files from `~/.runner-center`. Two operator

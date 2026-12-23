@@ -30,6 +30,12 @@ LockPersonality=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
 LimitNOFILE=1048576
+# Firecracker io_uring rings and HugePages/KVM memory pinning need unlimited
+# locked memory. Best-effort priority 0 keeps VM storage responsive without
+# starving host system tasks.
+LimitMEMLOCK=infinity
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
 # Explicit host-side process admission. A guest cannot exhaust host PIDs across
 # the VM boundary, but the runtime's own VMM and CNI processes are bounded here
 # so one Worker can never starve the machine.
