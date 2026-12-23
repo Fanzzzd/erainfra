@@ -3,12 +3,22 @@
 // deployment URL differs. The protocol is in convex/src/browser/sync/protocol.ts.
 //
 // Each connection is a SyncSession with three versions the client checks on every Transition: its
-// query set, its identity, and a timestamp. A query re-runs when a commit writes a table it read.
-// Convex tracks reads per index range; per table re-runs more often but returns the same values.
+// query set, its identity, and a timestamp. A query re-runs only when a commit touches an ID it
+// read or writes an index key inside a range it scanned.
 
 import { convexToJson, jsonToConvex, type JSONValue, type Value } from "convex/values";
 
 import type { Identity, QueryOutcome, Runtime } from "../runtime/runtime.ts";
+import {
+  cloneCommitChange,
+  createReadSet,
+  EMPTY_COMMIT_CHANGE,
+  mergeCommitChange,
+  readSetOverlaps,
+  type CommitChange,
+  type MutableCommitChange,
+  type ReadSet,
+} from "../store/store.ts";
 
 /** The part of a WebSocket a session uses. */
 export interface SyncSocket {
@@ -63,16 +73,18 @@ type Modification =
 type Subscription = {
   udfPath: string;
   args: Value;
-  reads: ReadonlySet<string>;
+  reads: ReadSet;
   /** The last result sent, as JSON text, so an unchanged re-run sends nothing. */
   last: string | null;
 };
 
+const tsBytes = new Uint8Array(8);
+const tsView = new DataView(tsBytes.buffer);
+
 /** Convex encodes a u64 as 8 little-endian bytes in base64. */
 function encodeTs(ts: bigint): string {
-  const bytes = new Uint8Array(8);
-  new DataView(bytes.buffer).setBigUint64(0, ts, true);
-  return btoa(String.fromCharCode(...bytes));
+  tsView.setBigUint64(0, ts, true);
+  return btoa(String.fromCharCode(...tsBytes));
 }
 
 const encodeVersion = (v: Version) => ({
@@ -121,9 +133,9 @@ export class SyncServer {
     // Nanoseconds since the epoch, as Convex's timestamps are. Starting from the clock keeps them
     // increasing across restarts of the object, so a reconnecting client never sees time go back.
     this.ts = BigInt(this.now()) * 1_000_000n;
-    runtime.store.onCommit((tables) => {
+    runtime.store.onCommit((change) => {
       this.advance();
-      for (const session of this.sessions) session.invalidate(tables);
+      for (const session of this.sessions) session.invalidate(change);
     });
   }
 
@@ -157,8 +169,10 @@ export class SyncSession {
   private identity: Identity = null;
   private readonly queries = new Map<number, Subscription>();
   private chain: Promise<void> = Promise.resolve();
-  /** Tables written since the last refresh; null when no refresh is queued. */
-  private stale: Set<string> | null = null;
+  /** Number of operations queued or in flight on `this.chain`. */
+  private busy = 0;
+  /** Changes committed since the last refresh; null when no refresh is queued. */
+  private stale: MutableCommitChange | null = null;
   /**
    * Set after a mutation response. The client resolves a mutation only when a Transition arrives
    * after its response, so the next refresh sends one even if no query changed.
@@ -183,22 +197,41 @@ export class SyncSession {
 
   close(): void {
     this.closed = true;
+    this.stale = null;
     this.onClose();
   }
 
-  /** Called after each commit with the tables it wrote. */
-  invalidate(tables: ReadonlySet<string>): void {
+  private anySubscriptionOverlaps(change: CommitChange): boolean {
+    for (const sub of this.queries.values()) {
+      if (readSetOverlaps(sub.reads, change)) return true;
+    }
+    return false;
+  }
+
+  /** Called after each commit with its scoped change set. */
+  invalidate(change: CommitChange): void {
     if (this.closed) return;
+    // Fast path: when idle and no Transition is owed, drop commits that touch nothing this
+    // session subscribes to without allocating or queuing a refresh turn.
+    if (this.busy === 0 && !this.owesTransition && !this.stale) {
+      if (!this.anySubscriptionOverlaps(change)) return;
+    }
     if (this.stale) {
-      for (const t of tables) this.stale.add(t);
+      mergeCommitChange(this.stale, change);
       return;
     }
-    this.stale = new Set(tables);
+    this.stale = cloneCommitChange(change);
     void this.enqueue(() => this.refresh());
   }
 
   private enqueue(job: () => Promise<void>): Promise<void> {
-    const next = this.chain.then(job).catch((err: unknown) => this.fatal((err as Error).message));
+    this.busy++;
+    const next = this.chain
+      .then(job)
+      .catch((err: unknown) => this.fatal((err as Error).message))
+      .finally(() => {
+        this.busy--;
+      });
     this.chain = next;
     return next;
   }
@@ -244,11 +277,16 @@ export class SyncSession {
   }
 
   private async refresh(): Promise<void> {
-    const tables = this.stale ?? new Set<string>();
+    if (this.closed) return;
+    const change = this.stale;
     this.stale = null;
-    const ids = [...this.queries]
-      .filter(([, s]) => [...s.reads].some((t) => tables.has(t)))
-      .map(([id]) => id);
+    const ids: number[] = [];
+    if (change && (change.tables.size > 0 || change.ids.size > 0)) {
+      for (const [id, sub] of this.queries) {
+        if (readSetOverlaps(sub.reads, change)) ids.push(id);
+      }
+    }
+    if (ids.length === 0 && !this.owesTransition) return;
     const mods = ids.length ? await this.rerun(ids, false) : [];
     if (mods.length > 0 || this.owesTransition) this.transition(mods, {});
     this.owesTransition = false;
@@ -285,7 +323,7 @@ export class SyncSession {
         this.queries.set(m.queryId, {
           udfPath: m.udfPath,
           args: jsonToConvex(m.args[0] ?? {}),
-          reads: new Set(),
+          reads: createReadSet(),
           last: null,
         });
         added.push(m.queryId);
@@ -338,7 +376,7 @@ export class SyncSession {
         logLines: [],
       });
       this.owesTransition = true;
-      this.invalidate(new Set());
+      this.invalidate(EMPTY_COMMIT_CHANGE);
     } catch (err) {
       this.send({
         type: "MutationResponse",

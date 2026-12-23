@@ -19,11 +19,15 @@ import { SyncServer, type SyncSession } from "../src/sync/session.ts";
 import { nodeSql } from "../src/testing/nodeSql.ts";
 
 const schema = defineSchema({
-  notes: defineTable({ text: v.string() }),
+  notes: defineTable({ text: v.string(), group: v.optional(v.string()) }).index("by_group", [
+    "group",
+  ]),
   other: defineTable({ n: v.number() }),
 });
 
 let listRuns = 0;
+const groupRuns = new Map<string, number>();
+const getRuns = new Map<string, number>();
 const modules = {
   notes: {
     list: queryGeneric({
@@ -31,6 +35,25 @@ const modules = {
       handler: async (ctx) => {
         listRuns++;
         return (await ctx.db.query("notes").collect()).map((n) => n.text);
+      },
+    }),
+    byGroup: queryGeneric({
+      args: { group: v.string() },
+      handler: async (ctx, { group }) => {
+        groupRuns.set(group, (groupRuns.get(group) ?? 0) + 1);
+        return (
+          await ctx.db
+            .query("notes")
+            .withIndex("by_group", (q) => q.eq("group", group))
+            .collect()
+        ).map((n) => n.text);
+      },
+    }),
+    byId: queryGeneric({
+      args: { id: v.id("notes") },
+      handler: async (ctx, { id }) => {
+        getRuns.set(id, (getRuns.get(id) ?? 0) + 1);
+        return (await ctx.db.get(id))?.text ?? null;
       },
     }),
     whoami: queryGeneric({
@@ -44,8 +67,24 @@ const modules = {
       },
     }),
     add: mutationGeneric({
-      args: { text: v.string() },
-      handler: async (ctx, { text }) => ctx.db.insert("notes", { text }),
+      args: { text: v.string(), group: v.optional(v.string()) },
+      handler: async (ctx, { text, group }) =>
+        ctx.db.insert("notes", group === undefined ? { text } : { text, group }),
+    }),
+    patchNote: mutationGeneric({
+      args: { id: v.id("notes"), text: v.optional(v.string()), group: v.optional(v.string()) },
+      handler: async (ctx, { id, text, group }) => {
+        const patch: Record<string, string> = {};
+        if (text !== undefined) patch.text = text;
+        if (group !== undefined) patch.group = group;
+        await ctx.db.patch(id, patch);
+      },
+    }),
+    removeNote: mutationGeneric({
+      args: { id: v.id("notes") },
+      handler: async (ctx, { id }) => {
+        await ctx.db.delete(id);
+      },
     }),
     addOther: mutationGeneric({
       args: {},
@@ -127,11 +166,12 @@ function nextValue<T>(
   client: ConvexClient,
   name: string,
   ok: (value: T) => boolean = () => true,
+  args: Record<string, unknown> = {},
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const unsubscribe = client.onUpdate(
       ref("query", name),
-      {},
+      args,
       (value: T) => {
         if (!ok(value)) return;
         unsubscribe();
@@ -233,5 +273,85 @@ describe("the sync protocol with Convex's ConvexClient", () => {
     await client.close();
     clients.length = 0;
     expect(server.size).toBe(0);
+  });
+
+  test("range-scoped invalidation skips disjoint index ranges and tracks cross-range moves", async () => {
+    const { client } = setup();
+    groupRuns.clear();
+    client.onUpdate(ref("query", "notes:byGroup"), { group: "a" }, () => {});
+    client.onUpdate(ref("query", "notes:byGroup"), { group: "b" }, () => {});
+    await nextValue<string[]>(client, "notes:byGroup", () => true, { group: "a" });
+    await nextValue<string[]>(client, "notes:byGroup", () => true, { group: "b" });
+
+    const aRunsBefore = groupRuns.get("a") ?? 0;
+    const bRunsBefore = groupRuns.get("b") ?? 0;
+
+    // Insert into group "b": only "b" re-runs, never "a".
+    const idB = (await client.mutation(ref("mutation", "notes:add"), {
+      text: "b1",
+      group: "b",
+    })) as string;
+    await nextValue<string[]>(client, "notes:byGroup", (value) => value.includes("b1"), {
+      group: "b",
+    });
+    expect(groupRuns.get("a") ?? 0).toBe(aRunsBefore);
+    expect((groupRuns.get("b") ?? 0) - bRunsBefore).toBeGreaterThanOrEqual(1);
+
+    // Patch non-indexed field `text` on doc in group "b": still re-runs "b", not "a".
+    const aRunsBeforePatch = groupRuns.get("a") ?? 0;
+    await client.mutation(ref("mutation", "notes:patchNote"), { id: idB, text: "b1-edited" });
+    await nextValue<string[]>(client, "notes:byGroup", (value) => value.includes("b1-edited"), {
+      group: "b",
+    });
+    expect(groupRuns.get("a") ?? 0).toBe(aRunsBeforePatch);
+
+    // Move doc from group "b" to group "a": BOTH ranges must update (oldKey and newKey).
+    await client.mutation(ref("mutation", "notes:patchNote"), { id: idB, group: "a" });
+    expect(
+      await nextValue<string[]>(client, "notes:byGroup", (value) => value.includes("b1-edited"), {
+        group: "a",
+      }),
+    ).toEqual(["b1-edited"]);
+    expect(
+      await nextValue<string[]>(client, "notes:byGroup", (value) => value.length === 0, {
+        group: "b",
+      }),
+    ).toEqual([]);
+  });
+
+  test("point-get invalidation skips writes to other IDs in the same table", async () => {
+    const { client } = setup();
+    getRuns.clear();
+    const idA = (await client.mutation(ref("mutation", "notes:add"), { text: "alpha" })) as string;
+    const idB = (await client.mutation(ref("mutation", "notes:add"), { text: "beta" })) as string;
+
+    client.onUpdate(ref("query", "notes:byId"), { id: idA }, () => {});
+    client.onUpdate(ref("query", "notes:byId"), { id: idB }, () => {});
+    expect(
+      await nextValue<string | null>(client, "notes:byId", (value) => value === "alpha", {
+        id: idA,
+      }),
+    ).toBe("alpha");
+    expect(
+      await nextValue<string | null>(client, "notes:byId", (value) => value === "beta", {
+        id: idB,
+      }),
+    ).toBe("beta");
+
+    const aRunsBefore = getRuns.get(idA) ?? 0;
+    // Patching idB must not re-run the idA subscription.
+    await client.mutation(ref("mutation", "notes:patchNote"), { id: idB, text: "beta-2" });
+    expect(
+      await nextValue<string | null>(client, "notes:byId", (value) => value === "beta-2", {
+        id: idB,
+      }),
+    ).toBe("beta-2");
+    expect(getRuns.get(idA) ?? 0).toBe(aRunsBefore);
+
+    // Deleting idA must re-run idA and deliver null.
+    await client.mutation(ref("mutation", "notes:removeNote"), { id: idA });
+    expect(
+      await nextValue<string | null>(client, "notes:byId", (value) => value === null, { id: idA }),
+    ).toBeNull();
   });
 });

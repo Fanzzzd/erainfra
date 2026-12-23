@@ -11,13 +11,20 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { actionGeneric, mutationGeneric, queryGeneric } from "convex/server";
 import { convexToJson, jsonToConvex, type JSONValue, type Value } from "convex/values";
 
-import { prefixRange } from "../store/keys.ts";
 import { planFromSerialized, type SerializedQuery } from "../store/serialized.ts";
 import type { Sql } from "../store/sql.ts";
-import { Store, type Row, type SchemaInfo, type Transaction } from "../store/store.ts";
-import { CRON_STATE, cronSpecs, type CronSpec, enqueueDueCrons, nextCronDue } from "./crons.ts";
+import {
+  Store,
+  type RawRow,
+  type ReadSet,
+  type Row,
+  type SchemaInfo,
+  type Transaction,
+} from "../store/store.ts";
+import { CRON_STATE, cronSpecs } from "./crons.ts";
 import { Files, STORAGE, UPLOADS, type FileStore } from "./files.ts";
 import { FunctionError, asFunctionError, rethrowable } from "./functionError.ts";
+import { SCHEDULED, Scheduler } from "./scheduler.ts";
 import { checkJson, type JsonValidator } from "./validateJson.ts";
 
 export { FunctionError } from "./functionError.ts";
@@ -33,8 +40,8 @@ export type Modules = Record<string, Record<string, unknown>>;
 export type Identity = Record<string, JSONValue> | null;
 
 export type QueryOutcome =
-  | { ok: true; value: Value; reads: ReadonlySet<string> }
-  | { ok: false; error: FunctionError; reads: ReadonlySet<string> };
+  | { ok: true; value: Value; reads: ReadSet }
+  | { ok: false; error: FunctionError; reads: ReadSet };
 
 export type RuntimeOptions = {
   modules: Modules;
@@ -54,6 +61,8 @@ export type RuntimeOptions = {
   staticCatchAll?: boolean;
 };
 
+type QueryStream = { raw: true; iter: Iterator<RawRow> } | { raw: false; iter: Iterator<Row> };
+
 type Invocation = {
   runtime: Runtime;
   kind: Kind;
@@ -62,7 +71,8 @@ type Invocation = {
   udfPath: string;
   requestId: string;
   scheduledFunctionId: string | null;
-  streams: Map<string, Iterator<Row>>;
+  streams: Map<string, QueryStream>;
+  streamSeq: number;
 };
 
 type RegisteredFunction = {
@@ -99,7 +109,7 @@ function installGlobalConvex(): void {
     },
     async asyncSyscall(op: string, args: string): Promise<string> {
       const inv = currentInvocation(op);
-      return JSON.stringify(await inv.runtime.asyncSyscall(inv, op, JSON.parse(args)));
+      return inv.runtime.asyncSyscallJson(inv, op, JSON.parse(args));
     },
     // Actions pass Blobs through jsSyscall, unserialized (storage_impl.js in convex).
     jsSyscall(op: string, args: Record<string, unknown>): Promise<unknown> {
@@ -111,8 +121,6 @@ function installGlobalConvex(): void {
 
 /** Set on the 404 for a path no HTTP route matches, so a host can fall back to static files. */
 export const NO_ROUTE = "X-EraInfra-No-Route";
-
-const SCHEDULED = "_scheduled_functions";
 
 /** System tables and the indexes the runtime needs on them. */
 export function withSystemTables(schema: SchemaInfo): SchemaInfo {
@@ -148,19 +156,46 @@ export class Runtime {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly now: () => number;
   private readonly files: Files;
-  private readonly crons: CronSpec[];
+  private readonly scheduler: Scheduler;
+  private readonly resolvedCache = new Map<
+    string,
+    { fn: RegisteredFunction; path: string; kind: Kind }
+  >();
+  private readonly argValidatorCache = new WeakMap<RegisteredFunction, JsonValidator>();
+  private readonly returnValidatorCache = new WeakMap<RegisteredFunction, JsonValidator | null>();
 
   constructor(private readonly options: RuntimeOptions) {
     installGlobalConvex();
     this.store = new Store(options.sql, withSystemTables(options.schema));
     this.now = options.now ?? Date.now;
-    this.crons = cronSpecs(options.modules);
+    const crons = cronSpecs(options.modules);
     this.files = new Files({
       store: this.store,
       serialized: (fn) => this.serialized(fn),
       now: () => this.now(),
       siteUrl: options.siteUrl,
       files: options.files,
+    });
+    this.scheduler = new Scheduler({
+      store: this.store,
+      crons,
+      now: () => this.now(),
+      setAlarm: options.setAlarm,
+      serialized: (fn) => this.serialized(fn),
+      resolveSchedulable: (udfPath) => {
+        const { fn } = this.resolve(udfPath);
+        return { isMutation: Boolean(fn.isMutation), isAction: Boolean(fn.isAction) };
+      },
+      runScheduledMutation: async (id, udfPath, args, beforeCommit) => {
+        const { fn, path } = this.resolve(udfPath);
+        await this.serialized(() =>
+          this.transaction("mutation", fn, path, args, null, id, beforeCommit),
+        );
+      },
+      runScheduledAction: async (id, udfPath, args) => {
+        const { fn, path } = this.resolve(udfPath);
+        await this.invokeAction(fn, path, args, null, id);
+      },
     });
   }
 
@@ -176,7 +211,9 @@ export class Runtime {
 
   // ---- function lookup ----------------------------------------------------------------------
 
-  private resolve(udfPath: string): { fn: RegisteredFunction; path: string } {
+  private resolve(udfPath: string): { fn: RegisteredFunction; path: string; kind: Kind } {
+    const cached = this.resolvedCache.get(udfPath);
+    if (cached) return cached;
     const [modulePart, exportName = "default"] = udfPath.split(":");
     const path = normalizeModulePath(modulePart);
     const mod = this.options.modules[path];
@@ -184,7 +221,9 @@ export class Runtime {
     if (!fn || (typeof fn.exportArgs !== "function" && !fn.isHttp)) {
       throw new Error(`Could not find function "${udfPath}"`);
     }
-    return { fn, path: `${path}:${exportName}` };
+    const resolved = { fn, path: `${path}:${exportName}`, kind: this.kindOf(fn) };
+    this.resolvedCache.set(udfPath, resolved);
+    return resolved;
   }
 
   private kindOf(fn: RegisteredFunction): Kind {
@@ -208,8 +247,7 @@ export class Runtime {
     args: Value,
     opts: { identity?: Identity; expect?: Kind; publicOnly?: boolean } = {},
   ): Promise<Value> {
-    const { fn, path } = this.resolve(udfPath);
-    const kind = this.kindOf(fn);
+    const { fn, path, kind } = this.resolve(udfPath);
     if (opts.expect && opts.expect !== kind)
       throw new Error(`"${udfPath}" is a ${kind}, not a ${opts.expect}`);
     if (opts.publicOnly && !fn.isPublic)
@@ -221,7 +259,7 @@ export class Runtime {
 
   /**
    * Runs public queries for live subscriptions, all against one snapshot. Each result carries the
-   * tables its query read, so a commit to any other table cannot change it.
+   * scoped read set (IDs and index ranges) its query read, so unrelated commits skip it.
    */
   runQueries(
     queries: readonly { udfPath: string; args: Value }[],
@@ -239,9 +277,9 @@ export class Runtime {
           const inv = this.invocation("query", tx, identity, path, null);
           const value = await this.call(fn, "query", inv, args);
           this.checkReturns(fn, path, value, tx);
-          out.push({ ok: true, value, reads: tx.reads });
+          out.push({ ok: true, value, reads: tx.readSet });
         } catch (err) {
-          out.push({ ok: false, error: asFunctionError(err), reads: tx.reads });
+          out.push({ ok: false, error: asFunctionError(err), reads: tx.readSet });
         }
       }
       return out;
@@ -254,7 +292,7 @@ export class Runtime {
       const tx = this.store.begin();
       const result = await fn(tx);
       tx.commit();
-      this.armAlarm();
+      this.scheduler.maybeArmAlarm(tx.writes);
       return result;
     });
   }
@@ -326,6 +364,7 @@ export class Runtime {
       requestId: newRequestId(),
       scheduledFunctionId,
       streams: new Map(),
+      streamSeq: 0,
     };
   }
 
@@ -335,7 +374,11 @@ export class Runtime {
     args: Value,
     tx: Transaction | null,
   ): void {
-    const validator = JSON.parse(fn.exportArgs()) as JsonValidator;
+    let validator = this.argValidatorCache.get(fn);
+    if (!validator) {
+      validator = JSON.parse(fn.exportArgs()) as JsonValidator;
+      this.argValidatorCache.set(fn, validator);
+    }
     const err = checkJson(validator, args, "args", (id) => this.tableOfId(id, tx));
     if (err) throw new Error(`ArgumentValidationError in ${path}: ${err}`);
   }
@@ -346,9 +389,12 @@ export class Runtime {
     result: Value,
     tx: Transaction | null,
   ): void {
-    const exported = fn.exportReturns?.();
-    if (!exported) return;
-    const validator = JSON.parse(exported) as JsonValidator | null;
+    let validator = this.returnValidatorCache.get(fn);
+    if (validator === undefined) {
+      const exported = fn.exportReturns?.();
+      validator = exported ? (JSON.parse(exported) as JsonValidator | null) : null;
+      this.returnValidatorCache.set(fn, validator);
+    }
     if (!validator) return;
     const err = checkJson(validator, result, "return value", (id) => this.tableOfId(id, tx));
     if (err) throw new Error(`ReturnsValidationError in ${path}: ${err}`);
@@ -402,7 +448,7 @@ export class Runtime {
     if (kind === "mutation") {
       beforeCommit?.(tx);
       tx.commit();
-      this.armAlarm();
+      this.scheduler.maybeArmAlarm(tx.writes);
     }
     return result;
   }
@@ -429,8 +475,7 @@ export class Runtime {
     udfPath: string,
     args: Value,
   ): Promise<Value> {
-    const { fn, path } = this.resolve(udfPath);
-    const calleeKind = this.kindOf(fn);
+    const { fn, path, kind: calleeKind } = this.resolve(udfPath);
     if (calleeKind !== kind) throw new Error(`"${udfPath}" is a ${calleeKind}, not a ${kind}`);
     if (inv.kind === "query" && kind === "mutation")
       throw new Error("A query cannot run a mutation");
@@ -474,10 +519,19 @@ export class Runtime {
           this.store,
           args.query as unknown as SerializedQuery,
         );
-        const rows = tx.scan(plan);
-        const limited = limit === null ? rows : take(rows, limit);
-        const queryId = `${inv.streams.size + 1}:${crypto.randomUUID()}`;
-        inv.streams.set(queryId, limited[Symbol.iterator]());
+        const queryId = String(++inv.streamSeq);
+        const effLimit = limit === null ? undefined : limit;
+        if (!plan.hasFilter) {
+          inv.streams.set(queryId, {
+            raw: true,
+            iter: tx.scanRaw(plan, undefined, effLimit)[Symbol.iterator](),
+          });
+        } else {
+          inv.streams.set(queryId, {
+            raw: false,
+            iter: tx.scan(plan, undefined, effLimit)[Symbol.iterator](),
+          });
+        }
         return { queryId };
       }
       case "1.0/queryCleanup":
@@ -488,6 +542,47 @@ export class Runtime {
       default:
         throw new Error(`Convex syscall ${op} is not supported on the Cloudflare platform`);
     }
+  }
+
+  /** Fast JSON-returning wrapper for async syscalls that avoids redundant parse/stringify cycles. */
+  async asyncSyscallJson(
+    inv: Invocation,
+    op: string,
+    args: Record<string, JSONValue>,
+  ): Promise<string> {
+    if (op === "1.0/queryStreamNext") {
+      const stream = inv.streams.get(args.queryId as string);
+      if (!stream) throw new Error("query stream is closed");
+      if (stream.raw) {
+        const next = stream.iter.next();
+        return next.done
+          ? '{"value":null,"done":true}'
+          : `{"value":${next.value.rawJson},"done":false}`;
+      }
+      const next = stream.iter.next();
+      return next.done
+        ? '{"value":null,"done":true}'
+        : JSON.stringify({ value: convexToJson(next.value.doc), done: false });
+    }
+    if (op === "1.0/get") {
+      const tx = this.requireTx(inv, op);
+      const id = jsonToConvex(args.id) as string;
+      const table = args.table as string | undefined;
+      const raw = tx.getRaw(table, id, Boolean(args.isSystem));
+      return raw ?? "null";
+    }
+    if (op === "1.0/queryPage") {
+      const tx = this.requireTx(inv, op);
+      const { plan } = planFromSerialized(this.store, args.query as unknown as SerializedQuery);
+      if (!plan.hasFilter) {
+        const res = tx.pageRaw(plan, {
+          numItems: args.pageSize as number,
+          cursor: (args.cursor as string | null) ?? null,
+        });
+        return `{"page":[${res.pageRaw.join(",")}],"isDone":${res.isDone},"continueCursor":${JSON.stringify(res.continueCursor)},"splitCursor":null,"pageStatus":null}`;
+      }
+    }
+    return JSON.stringify(await this.asyncSyscall(inv, op, args));
   }
 
   /** Asynchronous syscalls. */
@@ -508,21 +603,19 @@ export class Runtime {
       }
       case "1.0/insert": {
         const tx = this.requireMutation(inv, op);
-        const id = await tx.insert(args.table as string, jsonToConvex(args.value) as never);
+        const id = tx.insertOwned(args.table as string, jsonToConvex(args.value) as never);
         return { _id: id };
       }
       case "1.0/shallowMerge": {
         const tx = this.requireMutation(inv, op);
         const value = patchFromJson(args.value as Record<string, JSONValue>);
-        if (args.table) await tx.patch(args.table, args.id, value);
-        else await tx.patch(args.id, value);
+        tx.patchOwned(args.table as string | undefined, args.id as string, value);
         return {};
       }
       case "1.0/replace": {
         const tx = this.requireMutation(inv, op);
         const value = jsonToConvex(args.value) as never;
-        if (args.table) await tx.replace(args.table, args.id, value);
-        else await tx.replace(args.id, value);
+        tx.replaceOwned(args.table as string | undefined, args.id as string, value);
         return {};
       }
       case "1.0/remove": {
@@ -534,7 +627,13 @@ export class Runtime {
       case "1.0/queryStreamNext": {
         const stream = inv.streams.get(args.queryId as string);
         if (!stream) throw new Error("query stream is closed");
-        const next = stream.next();
+        if (stream.raw) {
+          const next = stream.iter.next();
+          return next.done
+            ? { value: null, done: true }
+            : { value: JSON.parse(next.value.rawJson) as JSONValue, done: false };
+        }
+        const next = stream.iter.next();
         return next.done
           ? { value: null, done: true }
           : { value: convexToJson(next.value.doc), done: false };
@@ -556,17 +655,7 @@ export class Runtime {
       }
       case "1.0/count": {
         const tx = this.requireTx(inv, op);
-        let n = 0;
-        for (const _ of tx.scan({
-          table: args.table as string,
-          index: "by_creation_time",
-          lo: "",
-          hi: "g",
-          desc: false,
-          matches: () => true,
-        }))
-          n++;
-        return n;
+        return tx.count(args.table as string);
       }
 
       // -- auth and metadata --
@@ -612,8 +701,7 @@ export class Runtime {
         const kind = op.slice("1.0/actions/".length) as Kind;
         const udfPath = this.udfPathOf(args);
         const udfArgs = jsonToConvex(args.args);
-        const { fn, path } = this.resolve(udfPath);
-        const calleeKind = this.kindOf(fn);
+        const { fn, path, kind: calleeKind } = this.resolve(udfPath);
         if (calleeKind !== kind) throw new Error(`"${udfPath}" is a ${calleeKind}, not a ${kind}`);
         try {
           const result =
@@ -630,24 +718,24 @@ export class Runtime {
 
       // -- scheduler --
       case "1.0/schedule":
-        return this.schedule(this.requireMutation(inv, op), args);
+        return this.scheduler.schedule(this.requireMutation(inv, op), this.udfPathOf(args), args);
       case "1.0/actions/schedule":
         return this.serialized(async () => {
           const tx = this.store.begin();
-          const id = this.schedule(tx, args);
+          const id = this.scheduler.schedule(tx, this.udfPathOf(args), args);
           tx.commit();
-          this.armAlarm();
+          this.scheduler.maybeArmAlarm(tx.writes);
           return id;
         });
       case "1.0/cancel_job":
-        this.cancel(this.requireMutation(inv, op), args.id);
+        this.scheduler.cancel(this.requireMutation(inv, op), args.id);
         return {};
       case "1.0/actions/cancel_job":
         await this.serialized(async () => {
           const tx = this.store.begin();
-          this.cancel(tx, args.id);
+          this.scheduler.cancel(tx, args.id);
           tx.commit();
-          this.armAlarm();
+          this.scheduler.maybeArmAlarm(tx.writes);
         });
         return {};
 
@@ -717,68 +805,14 @@ export class Runtime {
 
   // ---- scheduler ----------------------------------------------------------------------------
 
-  private schedule(tx: Transaction, args: Record<string, JSONValue>): JSONValue {
-    const udfPath = this.udfPathOf(args);
-    const { fn } = this.resolve(udfPath);
-    if (!fn.isMutation && !fn.isAction)
-      throw new Error(`"${udfPath}" is not a mutation or an action`);
-    const id = tx.insertSystem(SCHEDULED, {
-      name: udfPath,
-      args: [jsonToConvex(args.args)],
-      scheduledTime: (args.ts as number) * 1000,
-      state: { kind: "pending" },
-    });
-    return convexToJson(id);
-  }
-
-  private cancel(tx: Transaction, idJson: JSONValue): void {
-    const id = jsonToConvex(idJson) as string;
-    const found = tx.writes.get(id) ?? this.store.readDoc(id);
-    const state = (found?.doc as { state?: { kind: string } } | null)?.state?.kind;
-    if (state === "pending" || state === "inProgress")
-      tx.patchSystem(id, { state: { kind: "canceled" } });
-  }
-
-  private nextDue(): number | null {
-    const tx = this.store.begin();
-    const next = tx
-      .scan({
-        table: SCHEDULED,
-        index: "by_state_time",
-        ...prefixRange(["pending"]),
-        desc: false,
-        matches: () => true,
-      })
-      .next();
-    const scheduled = next.done ? null : (next.value.doc.scheduledTime as number);
-    const cron = nextCronDue(tx, this.crons, this.now());
-    if (scheduled === null) return cron;
-    if (cron === null) return scheduled;
-    return Math.min(scheduled, cron);
-  }
-
   /** When the earliest pending scheduled function is due, or null if none is pending. */
   nextScheduledTime(): number | null {
-    const next = this.store
-      .begin()
-      .scan({
-        table: SCHEDULED,
-        index: "by_state_time",
-        ...prefixRange(["pending"]),
-        desc: false,
-        matches: () => true,
-      })
-      .next();
-    return next.done ? null : (next.value.doc.scheduledTime as number);
-  }
-
-  private armAlarm(): void {
-    this.options.setAlarm?.(this.nextDue());
+    return this.scheduler.nextScheduledTime();
   }
 
   /** Arms the alarm for whatever is due next. A host calls this once when it starts. */
   start(): void {
-    this.armAlarm();
+    this.scheduler.armAlarm(true);
   }
 
   /**
@@ -786,94 +820,19 @@ export class Runtime {
    * Object calls this from `alarm()`. Mutations run exactly once: the state change commits in
    * the mutation's own transaction. Actions run at most once: they are marked in progress first.
    */
-  async runDue(opts: { ignoreTime?: boolean; crons?: boolean } = {}): Promise<number> {
-    let ran = 0;
-    if (opts.crons !== false) {
-      await this.serialized(async () => {
-        const tx = this.store.begin();
-        enqueueDueCrons(tx, this.crons, this.now(), SCHEDULED);
-        tx.commit();
-      });
-    }
-    for (;;) {
-      const due = await this.serialized(async () => {
-        const tx = this.store.begin();
-        const next = tx
-          .scan({
-            table: SCHEDULED,
-            index: "by_state_time",
-            ...prefixRange(["pending"]),
-            desc: false,
-            matches: () => true,
-          })
-          .next();
-        if (next.done) return null;
-        if (!opts.ignoreTime && (next.value.doc.scheduledTime as number) > this.now()) return null;
-        return next.value.doc;
-      });
-      if (!due) break;
-      ran++;
-      await this.runScheduled(due._id as string, due.name as string, (due.args as Value[])[0]);
-    }
-    this.armAlarm();
-    return ran;
-  }
-
-  private async runScheduled(id: string, udfPath: string, args: Value): Promise<void> {
-    let fn: RegisteredFunction;
-    let path: string;
-    try {
-      ({ fn, path } = this.resolve(udfPath));
-    } catch (err) {
-      await this.finish(id, { kind: "failed", error: String((err as Error).message) });
-      return;
-    }
-    if (fn.isMutation) {
-      try {
-        await this.serialized(() =>
-          this.transaction("mutation", fn, path, args, null, id, (tx) =>
-            tx.patchSystem(id, { state: { kind: "success" }, completedTime: this.now() }),
-          ),
-        );
-      } catch (err) {
-        await this.finish(id, { kind: "failed", error: (err as Error).message });
-      }
-      return;
-    }
-    await this.finish(id, { kind: "inProgress" }, false);
-    try {
-      await this.invokeAction(fn, path, args, null, id);
-      await this.finish(id, { kind: "success" });
-    } catch (err) {
-      await this.finish(id, { kind: "failed", error: (err as Error).message });
-    }
-  }
-
-  private finish(id: string, state: Record<string, JSONValue>, completed = true): Promise<void> {
-    return this.serialized(async () => {
-      const tx = this.store.begin();
-      tx.patchSystem(id, completed ? { state, completedTime: this.now() } : { state });
-      tx.commit();
-    });
+  runDue(opts: { ignoreTime?: boolean; crons?: boolean } = {}): Promise<number> {
+    return this.scheduler.runDue(opts);
   }
 }
 
 // Convex encodes a patch's `undefined` fields as { $undefined: null } so they can travel as JSON.
 function patchFromJson(value: Record<string, JSONValue>): Record<string, Value | undefined> {
   const out: Record<string, Value | undefined> = {};
-  for (const [k, v] of Object.entries(value)) {
+  for (const k in value) {
+    const v = value[k];
     const isUndefined =
       typeof v === "object" && v !== null && !Array.isArray(v) && "$undefined" in v;
     out[k] = isUndefined ? undefined : jsonToConvex(v);
   }
   return out;
-}
-
-function* take<T>(it: Iterable<T>, n: number): Generator<T> {
-  if (n <= 0) return;
-  let i = 0;
-  for (const x of it) {
-    yield x;
-    if (++i >= n) return;
-  }
 }

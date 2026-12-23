@@ -8,6 +8,7 @@ import { encodeKey, prefixEnd } from "./keys.ts";
 export type Doc = Record<string, Value | undefined>;
 
 export function fieldValue(doc: Doc, path: string): Value | undefined {
+  if (!path.includes(".")) return doc[path];
   let current: Value | undefined = doc;
   for (const part of path.split(".")) {
     if (typeof current !== "object" || current === null || Array.isArray(current)) return undefined;

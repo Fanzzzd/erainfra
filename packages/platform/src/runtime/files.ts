@@ -5,7 +5,7 @@
 import type { JSONValue, Value } from "convex/values";
 
 import { prefixRange } from "../store/keys.ts";
-import type { Store, Transaction } from "../store/store.ts";
+import { ALWAYS_TRUE, type Store, type Transaction } from "../store/store.ts";
 
 export const STORAGE = "_storage";
 export const UPLOADS = "_storage_uploads";
@@ -54,6 +54,7 @@ export class Files {
   }
 
   private row(tx: Transaction | null, id: string): Record<string, Value | undefined> | null {
+    tx?.recordIdRead(id);
     const found = tx?.writes.get(id) ?? this.host.store.readDoc(id);
     if (!found || found.table !== STORAGE || !found.doc) return null;
     return found.doc;
@@ -78,13 +79,18 @@ export class Files {
     return this.host.serialized(async () => {
       const tx = this.host.store.begin();
       const row = tx
-        .scan({
-          table: UPLOADS,
-          index: "by_token",
-          ...prefixRange([token]),
-          desc: false,
-          matches: () => true,
-        })
+        .scan(
+          {
+            table: UPLOADS,
+            index: "by_token",
+            ...prefixRange([token]),
+            desc: false,
+            hasFilter: false,
+            matches: ALWAYS_TRUE,
+          },
+          undefined,
+          1,
+        )
         .next();
       if (row.done || (row.value.doc.expiresAt as number) < this.host.now()) return null;
       tx.writes.set(row.value.doc._id as string, { table: UPLOADS, doc: null });

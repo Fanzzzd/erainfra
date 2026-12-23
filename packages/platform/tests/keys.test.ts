@@ -76,4 +76,26 @@ describe("encodeKey", { timeout: 30_000 }, () => {
   test("is hex only, so a prefix plus g bounds every key with that prefix", () => {
     expect(encodeKey(["x", 1, null, undefined, [1n], { a: true }])).toMatch(/^[0-9a-f]+$/);
   });
+
+  test("handles UTF-8, NUL escapes, -0/+0, bigint bounds, and scratch buffer growth", () => {
+    // -0 must sort strictly before +0, matching compareValues(-0, 0) < 0.
+    expect(encodeKey([-0]) < encodeKey([0])).toBe(true);
+    // Embedded NUL escapes preserve prefix order ("a" < "a\0" < "a\0b").
+    expect(encodeKey(["a"]) < encodeKey(["a\u0000"])).toBe(true);
+    expect(encodeKey(["a\u0000"]) < encodeKey(["a\u0000b"])).toBe(true);
+    // Mixed ASCII + multi-byte UTF-8 and embedded NUL after non-ASCII.
+    expect(encodeKey(["ascii-é-\u0000-😀"])).toMatch(/^[0-9a-f]+$/);
+    expect(encodeKey(["ascii-é"]) < encodeKey(["ascii-é\u0000"])).toBe(true);
+    // Bigint extremes.
+    const minI64 = -(2n ** 63n);
+    const maxI64 = 2n ** 63n - 1n;
+    expect(encodeKey([minI64]) < encodeKey([0n])).toBe(true);
+    expect(encodeKey([0n]) < encodeKey([maxI64])).toBe(true);
+    // Exceed initial 4096-byte scratch buffer and verify subsequent small keys reset cleanly.
+    const huge = "x".repeat(10_000);
+    const hugeKey = encodeKey([huge, "tail"]);
+    expect(hugeKey).toMatch(/^[0-9a-f]+$/);
+    expect(hugeKey.length).toBeGreaterThan(20_000);
+    expect(encodeKey(["small"])).toBe("06736d616c6c0000");
+  });
 });

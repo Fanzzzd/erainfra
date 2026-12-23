@@ -25,6 +25,7 @@ function check(
   value: Value | undefined,
   path: string,
   tableOf: IdTableOf,
+  root: boolean,
 ): string | null {
   switch (validator.kind) {
     case "any":
@@ -54,18 +55,22 @@ function check(
     }
     case "array": {
       if (!Array.isArray(value)) return `${path} must be an array`;
+      const element = validator.element as AnyValidator;
       for (let i = 0; i < value.length; i++) {
-        const err = check(validator.element as AnyValidator, value[i], `${path}[${i}]`, tableOf);
+        const err = check(element, value[i], `${path}[${i}]`, tableOf, false);
         if (err) return err;
       }
       return null;
     }
     case "record": {
       if (!isPlainObject(value)) return `${path} must be an object`;
-      for (const [k, v] of Object.entries(value)) {
-        const keyErr = check(validator.key as AnyValidator, k, `${path} key ${k}`, tableOf);
+      const keyVal = validator.key as AnyValidator;
+      const valVal = validator.value as AnyValidator;
+      for (const k in value) {
+        if (root && (k === "_id" || k === "_creationTime")) continue;
+        const keyErr = check(keyVal, k, `${path} key ${k}`, tableOf, false);
         if (keyErr) return keyErr;
-        const err = check(validator.value as AnyValidator, v, `${path}.${k}`, tableOf);
+        const err = check(valVal, value[k], `${path}.${k}`, tableOf, false);
         if (err) return err;
       }
       return null;
@@ -73,16 +78,18 @@ function check(
     case "object": {
       if (!isPlainObject(value)) return `${path} must be an object`;
       const fields = validator.fields ?? {};
-      for (const [name, field] of Object.entries(fields)) {
+      for (const name in fields) {
+        const field = fields[name];
         const v = value[name];
         if (v === undefined) {
           if (field.isOptional === "optional") continue;
           return `${path}.${name} is required`;
         }
-        const err = check(field, v, `${path}.${name}`, tableOf);
+        const err = check(field, v, `${path}.${name}`, tableOf, false);
         if (err) return err;
       }
-      for (const name of Object.keys(value)) {
+      for (const name in value) {
+        if (root && (name === "_id" || name === "_creationTime")) continue;
         if (!(name in fields) && value[name] !== undefined) {
           return `${path}.${name} is not in the schema`;
         }
@@ -90,8 +97,9 @@ function check(
       return null;
     }
     case "union": {
-      for (const member of validator.members ?? []) {
-        if (check(member, value, path, tableOf) === null) return null;
+      const members = validator.members ?? [];
+      for (let i = 0; i < members.length; i++) {
+        if (check(members[i], value, path, tableOf, root) === null) return null;
       }
       return `${path} matches no member of its union`;
     }
@@ -107,7 +115,6 @@ export function validateDocument(
   doc: Record<string, Value | undefined>,
   tableOf: IdTableOf,
 ): void {
-  const { _id: _ignoredId, _creationTime: _ignoredTime, ...fields } = doc;
-  const err = check(validator as AnyValidator, fields, table, tableOf);
+  const err = check(validator as AnyValidator, doc, table, tableOf, true);
   if (err) throw new Error(`Document does not match the schema: ${err}`);
 }
