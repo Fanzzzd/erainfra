@@ -120,6 +120,8 @@ RC_PREVIOUS_DIR="$RC_LIB_DIR/previous"
 # update that finds it was cut short, so the backup, not the install, is good.
 UPDATE_MARKER="$RC_PREVIOUS_DIR/update-in-progress"
 HOST_LOCK='/run/runner-center-provision.lock'
+UPDATE_LOG='/run/runner-center-update.log'
+OUTPUT_DETACHED=0
 TMP_DIR=''
 
 # printf for messages. A reader that went away must not change what this script does.
@@ -167,6 +169,8 @@ cleanup() {
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
+  # The relay needs a moment to show the last lines.
+  [ "$OUTPUT_DETACHED" -eq 0 ] || sleep 1
   exit "$status"
 }
 trap cleanup EXIT
@@ -470,9 +474,17 @@ resolve_block_disks() {
   fi
 }
 
+# Prints the larger of a queue attribute's own value and ours: a host tuned higher keeps its value.
+queue_floor() { # attribute file, our value
+  local current
+  current=$(tr -d '[:space:]' < "$1" 2>/dev/null) || current=''
+  case "$current" in ''|*[!0-9]*) current=0 ;; esac
+  if [ "$current" -gt "$2" ]; then printf '%s' "$current"; else printf '%s' "$2"; fi
+}
+
 configure_storage_queues() {
   local rules_path=$1 data_dev=$2 meta_dev=$3 sys_block=${4:-/sys/class/block}
-  local dev real_dev dev_name disk queue_dir sched rule rotational
+  local dev real_dev dev_name disk queue_dir sched rule rotational value
   local disks=''
   for dev in "$data_dev" "$meta_dev"; do
     [ -n "$dev" ] || continue
@@ -517,11 +529,15 @@ configure_storage_queues() {
         rule="$rule, ATTR{queue/add_random}=\"0\""
       fi
       if [ -w "$queue_dir/read_ahead_kb" ]; then
-        printf '256\n' > "$queue_dir/read_ahead_kb" 2>/dev/null || true
-        rule="$rule, ATTR{queue/read_ahead_kb}=\"256\""
+        value=$(queue_floor "$queue_dir/read_ahead_kb" 256)
+        printf '%s\n' "$value" > "$queue_dir/read_ahead_kb" 2>/dev/null || true
+        rule="$rule, ATTR{queue/read_ahead_kb}=\"$value\""
       fi
-      if [ -w "$queue_dir/nr_requests" ] && printf '1024\n' > "$queue_dir/nr_requests" 2>/dev/null; then
-        rule="$rule, ATTR{queue/nr_requests}=\"1024\""
+      if [ -w "$queue_dir/nr_requests" ]; then
+        value=$(queue_floor "$queue_dir/nr_requests" 1024)
+        if printf '%s\n' "$value" > "$queue_dir/nr_requests" 2>/dev/null; then
+          rule="$rule, ATTR{queue/nr_requests}=\"$value\""
+        fi
       fi
       if [ -n "$rule" ]; then
         printf 'ACTION=="add|change", KERNEL=="%s"%s\n' "$disk" "$rule"
@@ -720,6 +736,17 @@ load_runtime_environment() {
   CNI_CONFLIST="$RC_CNI_CONFIG_DIR/10-${RC_CNI_NAME:-runner-center}.conflist"
 }
 
+# Everything the script and its commands print from here on goes to a file, which
+# never blocks and never closes. A relay copies it to the caller. A paused
+# terminal, a stalled pipe or a lost connection then holds up only the relay, not
+# a Worker whose Agent is stopped. The relay must not keep the host lock.
+detach_output() {
+  : > "$UPDATE_LOG"
+  tail -n +1 -f -s 0.2 --pid=$$ "$UPDATE_LOG" 9>&- &
+  OUTPUT_DETACHED=1
+  exec >> "$UPDATE_LOG" 2>&1
+}
+
 # preflight has no deadline of its own, and a runtime that accepts a connection and
 # never answers must count as not ready, or no rollback would ever start.
 runtime_is_ready() { # attempts
@@ -761,7 +788,7 @@ restore_previous_runtime() {
 }
 
 update_runtime() {
-  local new path unit_source nft_binary
+  local new path unit_source nft_binary new_version
   # The terminal or pipe that reads this may close while a drain waits for jobs.
   trap '' PIPE
   step 'Checking the new runtime against this host'
@@ -783,12 +810,16 @@ update_runtime() {
   STAGED_RUNTIME=$new
   install -o root -g root -m 0755 "$RUNTIME_BINARY" "$new"
   note "installed: $("$RC_LIB_DIR/runner-center-runtime" version)"
-  note "new:       $("$new" version)"
+  new_version=$("$new" version) || fail 'the new runtime could not report its version'
+  note "new:       $new_version"
   "$new" render-cni > "$TMP_DIR/conflist" || fail 'the new runtime could not render the CNI configuration'
   "$new" render-nftables > "$TMP_DIR/nftables" || fail 'the new runtime could not render the nftables ruleset'
   nft_binary=${RC_NFT_BINARY:-nft}
   "$nft_binary" -c -f "$TMP_DIR/nftables" ||
     fail "this host's kernel or $nft_binary cannot load the new network policy; nothing changed"
+
+  note "a copy of everything below goes to $UPDATE_LOG"
+  detach_output
 
   step 'Draining the Worker'
   drain_worker
@@ -821,7 +852,7 @@ update_runtime() {
   rm -f "$UPDATE_MARKER"
   UPDATE_ARMED=0
   note "kept the previous runtime in $RC_PREVIOUS_DIR"
-  tell '\n✅ %s is running and ready.\n' "$("$RC_LIB_DIR/runner-center-runtime" version)"
+  tell '\n✅ %s is running and ready.\n' "$new_version"
 }
 
 uninstall() {

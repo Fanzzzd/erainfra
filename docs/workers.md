@@ -219,7 +219,7 @@ that `--uninstall` removes:
   `--data-device` and `--meta-device` (skipped for `--file-backed-pool`), resolves the backing
   block disks and sets `queue/scheduler` to `none` on NVMe or `mq-deadline` on non-rotational
   SATA/SCSI SSDs, `rq_affinity=2`, `add_random=0`, `read_ahead_kb=256`, and `nr_requests=1024`
-  where the device accepts it.
+  where the device accepts it. A higher `read_ahead_kb` or `nr_requests` the host already has stays.
 - **Services and devmapper**: `runner-center-runtime.service` and `runner-center-containerd.service`
   run with `LimitMEMLOCK=infinity` (for `io_uring` and HugePages/KVM memory pinning) and
   `IOSchedulingClass=best-effort` (`IOSchedulingPriority=0`). `containerd.toml` enables
@@ -256,6 +256,9 @@ and keeps every setting the host already has, drop-ins included. In order, it:
 4. Runs `preflight`. If the runtime is not ready, it puts the previous files back.
 5. Starts the Agent again, after a rollback too, and fails if the Agent does not come up. Only when
    the previous files cannot be put back do the runtime and the Agent stay stopped.
+
+From step 2 on, everything it prints also goes to `/run/runner-center-update.log`. A lost terminal
+does not lose the report.
 
 It does not change the thin-pool, containerd, Firecracker, the guest kernel or the host tuning.
 Re-provision for those.

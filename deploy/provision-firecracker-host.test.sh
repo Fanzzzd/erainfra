@@ -83,7 +83,7 @@ HELPERS="$TMP_ROOT/helpers.sh"
   for fn in has_sysfs_token validate_hugepages_gib validate_cpu_governor \
     write_host_modules emit_sysctl_if_present raise_sysctl_if_present write_host_forwarding_sysctls \
     write_host_tuning_sysctls apply_optional_sysctls \
-    resolve_block_disks configure_storage_queues write_host_tune_script; do
+    resolve_block_disks queue_floor configure_storage_queues write_host_tune_script; do
     extract_fn "$fn"
     printf '\n'
   done
@@ -302,8 +302,8 @@ printf '[bfq] mq-deadline none\n' > "$SYS_DEV/sdc/queue/scheduler"
 printf '1\n' > "$SYS_DEV/sdc/queue/rotational"
 printf '1\n' > "$SYS_DEV/sdc/queue/rq_affinity"
 printf '1\n' > "$SYS_DEV/sdc/queue/add_random"
-printf '128\n' > "$SYS_DEV/sdc/queue/read_ahead_kb"
-printf '128\n' > "$SYS_DEV/sdc/queue/nr_requests"
+printf '4096\n' > "$SYS_DEV/sdc/queue/read_ahead_kb"
+printf '2048\n' > "$SYS_DEV/sdc/queue/nr_requests"
 
 ln -s "$SYS_DEV/nvme1n1" "$SYS_BLK/nvme1n1"
 ln -s "$SYS_DEV/nvme1n1/nvme1n1p1" "$SYS_BLK/nvme1n1p1"
@@ -331,6 +331,10 @@ bash -c ". '$HELPERS'; configure_storage_queues '$UDEV_MIX' '/dev/sdb1' '/dev/sd
 udev_mix_txt=$(cat "$UDEV_MIX")
 assert_contains "$udev_mix_txt" 'KERNEL=="sdb", ATTR{queue/scheduler}="mq-deadline"' 'non-rotational SSD gets mq-deadline'
 assert_contains "$udev_mix_txt" 'KERNEL=="sdc", ATTR{queue/rq_affinity}="2"' 'rotational HDD skips forced SSD scheduler'
+assert_contains "$udev_mix_txt" 'ATTR{queue/read_ahead_kb}="4096", ATTR{queue/nr_requests}="2048"' \
+  'the udev rule keeps queue limits the host set higher'
+assert_eq "$(cat "$SYS_DEV/sdc/queue/read_ahead_kb") $(cat "$SYS_DEV/sdc/queue/nr_requests")" '4096 2048' \
+  'queue limits the host set higher are not lowered'
 assert_eq "$(cat "$SYS_DEV/sdb/queue/scheduler")" 'mq-deadline' 'SSD immediate apply wrote mq-deadline'
 assert_eq "$(cat "$SYS_DEV/sdc/queue/scheduler")" '[bfq] mq-deadline none' 'HDD scheduler left untouched'
 
@@ -408,7 +412,7 @@ UP_CNI="$UP/etc/runner-center/cni/net.d/10-runner-center.conflist"
 UP_POLICY="$UP/etc/runner-center/nftables.rc.conf"
 UP_BIN="$UP/bin"
 
-fake_runtime() { # path version [BROKEN|HANGS]
+fake_runtime() { # path version [BROKEN|HANGS|VERBOSE]
   cat > "$1" <<RUNTIME
 #!/usr/bin/env bash
 # ${3:-healthy}
@@ -418,6 +422,8 @@ case "\$1" in
   render-nftables) echo "policy $2" ;;
   preflight)
     ! grep -q '^# HANGS' "\$0" || exec sleep 600
+    # More than a pipe holds.
+    ! grep -q '^# VERBOSE' "\$0" || { head -c 1048576 /dev/zero | tr '\\0' x; exit 1; }
     ! grep -q '^# BROKEN' "\$0" ;;
 esac
 RUNTIME
@@ -437,6 +443,7 @@ reset_update_host() {
     -e "s#'/etc/runner-center'#'$UP/etc/runner-center'#" \
     -e "s#/etc/systemd/system/#$UP/etc/systemd/system/#g" \
     -e "s#'/run/runner-center-provision.lock'#'$UP/lock'#" \
+    -e "s#'/run/runner-center-update.log'#'$UP/update.log'#" \
     -e 's#timeout -k 5 15 #timeout -k 5 1 #' \
     -e 's#^  *sleep [0-9]*$#:#' "$PROVISIONER" > "$UP/provision.sh"
   cp "$STUB_BIN/uname" "$UP_BIN/uname"
@@ -501,6 +508,14 @@ STUB
 shift 2
 exec perl -e 'alarm shift; exec @ARGV' "$@"
 STUB
+  # macOS tail knows no --pid. Copying the log once the script ends is enough there.
+  cat > "$UP_BIN/tail" <<'STUB'
+#!/usr/bin/env bash
+! /usr/bin/tail --version >/dev/null 2>&1 || exec /usr/bin/tail "$@"
+for arg in "$@"; do case "$arg" in --pid=*) pid=${arg#--pid=} ;; esac; done
+while kill -0 "$pid" 2>/dev/null; do /bin/sleep 0.1; done
+exec cat "$arg"
+STUB
   cat > "$UP_BIN/runuser" <<'STUB'
 #!/usr/bin/env bash
 while [ "$1" != systemctl ]; do shift; done
@@ -516,9 +531,15 @@ STUB
   : > "$UP/log"
 }
 
-# OUTPUT_CLOSED leaves at once, so the update writes to a pipe nobody reads.
+# closed: the reader leaves at once. stuck: it keeps the pipe open and reads nothing
+# until the update has ended, or for 60 seconds at most.
 read_update_output() {
-  [ "${OUTPUT_CLOSED:-0}" = 1 ] || cat > "$UP/out"
+  case "${OUTPUT:-read}" in
+    closed) ;;
+    stuck) for _ in $(seq 600); do [ ! -e "$UP/ended" ] || break; sleep 0.1; done
+      [ -e "$UP/ended" ] || echo 'blocked on its output' > "$UP/blocked" ;;
+    *) cat > "$UP/out" ;;
+  esac
 }
 
 run_update() { # new runtime, then extra flags; reads the stubs' switches
@@ -526,11 +547,16 @@ run_update() { # new runtime, then extra flags; reads the stubs' switches
   shift
   UP_STATUS=0
   [ "${AGENT_ACTIVE:-0}" = 0 ] || echo active > "$UP/agent-state"
-  UP_LOG="$UP/log" UP_ROOT="$UP" SHOW_FAILS=${SHOW_FAILS:-0} STATE_FAILS=${STATE_FAILS:-0} STOP_FAILS_AFTER=${STOP_FAILS_AFTER:-never} \
-    BUS_FAILS=${BUS_FAILS:-0} AGENT_START_FAILS=${AGENT_START_FAILS:-0} LOCKED=${LOCKED:-0} \
-    RESTORE_FAILS=${RESTORE_FAILS:-0} GUESTS=${GUESTS:-0} NFT_REFUSES=${NFT_REFUSES:-0} \
-    PATH="$UP_BIN:/usr/bin:/bin" bash "$UP/provision.sh" --update --runtime-binary "$binary" \
-    --runtime-unit "$UP/new.service" "$@" 2>&1 | read_update_output || UP_STATUS=$?
+  rm -f "$UP/ended"
+  {
+    UP_LOG="$UP/log" UP_ROOT="$UP" SHOW_FAILS=${SHOW_FAILS:-0} STATE_FAILS=${STATE_FAILS:-0} STOP_FAILS_AFTER=${STOP_FAILS_AFTER:-never} \
+      BUS_FAILS=${BUS_FAILS:-0} AGENT_START_FAILS=${AGENT_START_FAILS:-0} LOCKED=${LOCKED:-0} \
+      RESTORE_FAILS=${RESTORE_FAILS:-0} GUESTS=${GUESTS:-0} NFT_REFUSES=${NFT_REFUSES:-0} \
+      PATH="$UP_BIN:/usr/bin:/bin" bash "$UP/provision.sh" --update --runtime-binary "$binary" \
+      --runtime-unit "$UP/new.service" "$@" 2>&1 || UP_STATUS=$?
+    : > "$UP/ended"
+    exit "$UP_STATUS"
+  } | read_update_output || UP_STATUS=$?
 }
 
 installed_release() {
@@ -570,16 +596,25 @@ assert_eq "$(cat "$UP/agent-state")" 'active' '--update starts the Agent after a
 
 reset_update_host
 fake_runtime "$UP/new" 2.0.0
-AGENT_ACTIVE=1 OUTPUT_CLOSED=1 run_update "$UP/new" --worker-user worker
+AGENT_ACTIVE=1 OUTPUT=closed run_update "$UP/new" --worker-user worker
 assert_eq "$UP_STATUS" 0 '--update finishes when nobody reads its output'
 assert_eq "$(installed_release)" "$NEW_RELEASE" '--update installs the release when nobody reads its output'
 assert_eq "$(cat "$UP/agent-state")" 'active' '--update starts the Agent when nobody reads its output'
 reset_update_host
 fake_runtime "$UP/new" 2.0.0 BROKEN
-AGENT_ACTIVE=1 OUTPUT_CLOSED=1 run_update "$UP/new" --worker-user worker
+AGENT_ACTIVE=1 OUTPUT=closed run_update "$UP/new" --worker-user worker
 assert_eq "$UP_STATUS" 1 '--update still fails a broken runtime when nobody reads its output'
 assert_eq "$(installed_release)" "$OLD_RELEASE" '--update rolls back when nobody reads its output'
 assert_eq "$(cat "$UP/agent-state")" 'active' '--update starts the Agent after an unread rollback'
+
+reset_update_host
+fake_runtime "$UP/new" 2.0.0 VERBOSE
+AGENT_ACTIVE=1 OUTPUT=stuck run_update "$UP/new" --worker-user worker
+assert_eq "$UP_STATUS" 1 '--update fails a broken runtime when its output is stuck'
+assert_eq "$([ ! -e "$UP/blocked" ] || cat "$UP/blocked")" '' '--update does not wait for a stuck reader'
+assert_eq "$(installed_release)" "$OLD_RELEASE" '--update rolls back when its output is stuck'
+assert_eq "$(cat "$UP/agent-state")" 'active' '--update starts the Agent when its output is stuck'
+assert_contains "$(cat "$UP/update.log")" 'The previous runtime is back and ready.' '--update keeps a log nobody has to read'
 
 reset_update_host
 fake_runtime "$UP/new" 2.0.0
