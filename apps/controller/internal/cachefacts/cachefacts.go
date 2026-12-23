@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Fanzzzd/erainfra/apps/controller/internal/httpclient"
 )
 
 // factsPath and adminHeader mirror the cache service's admin endpoint. They are a
@@ -103,7 +105,7 @@ func New(baseURL string, signingKey []byte, ttl time.Duration) (*Client, error) 
 		baseURL:    baseURL,
 		signingKey: append([]byte(nil), signingKey...),
 		ttl:        ttl,
-		http:       &http.Client{Timeout: 10 * time.Second},
+		http:       httpclient.New(10 * time.Second),
 		now:        time.Now,
 	}, nil
 }

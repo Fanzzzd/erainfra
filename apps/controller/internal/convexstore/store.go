@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/fleet"
+	"github.com/Fanzzzd/erainfra/apps/controller/internal/httpclient"
 )
 
 const maxResponseBytes = 1 << 20
@@ -46,7 +47,7 @@ func New(baseURL, token string, client *http.Client) (*Store, error) {
 		return nil, errors.New("controller token is required")
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = httpclient.New(20 * time.Second)
 	}
 	return &Store{
 		baseURL: strings.TrimRight(parsed.String(), "/"),

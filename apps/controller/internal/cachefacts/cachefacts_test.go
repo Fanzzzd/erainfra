@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/Fanzzzd/erainfra/apps/controller/internal/httpclient"
 )
 
 var testKey = []byte("erainfra-cache-service-signing-key-0123456789")
@@ -174,5 +176,19 @@ func TestPendingHintsSignsAndDecodes(t *testing.T) {
 	}
 	if len(hints) != 1 || hints[0] != (Hint{Runner: "rc-p-1", Repository: "o/r", RunID: 7, RunAttempt: 2}) {
 		t.Fatalf("hints = %#v", hints)
+	}
+}
+
+func TestNewUsesPooledTransport(t *testing.T) {
+	client, err := New("https://cache.example.com", testKey, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := client.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport = %T, want *http.Transport", client.http.Transport)
+	}
+	if tr.MaxIdleConnsPerHost != httpclient.MaxIdleConnsPerHost {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want %d", tr.MaxIdleConnsPerHost, httpclient.MaxIdleConnsPerHost)
 	}
 }

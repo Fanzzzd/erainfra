@@ -3,9 +3,12 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,28 +44,31 @@ func (f *fakeCache) facts() []cachefacts.Facts {
 }
 
 type fakeStore struct {
-	// mu guards started, which the Scaler also appends to from the goroutine
-	// that sends the run's head branch.
-	mu           sync.Mutex
-	active       []fleet.Attempt
-	cleanups     []fleet.RunnerCleanup
-	cleaned      []fleet.RunnerCleanup
-	created      []fleet.NewAttempt
-	cancelled    []string
-	started      []fleet.JobStarted
-	completed    []fleet.JobCompleted
-	createError  error
-	cancelError  error
-	startedError error
+	mu             sync.Mutex
+	active         []fleet.Attempt
+	cleanups       []fleet.RunnerCleanup
+	cleaned        []fleet.RunnerCleanup
+	created        []fleet.NewAttempt
+	cancelled      []string
+	started        []fleet.JobStarted
+	completed      []fleet.JobCompleted
+	createError    error
+	cancelError    error
+	startedError   error
+	completedError error
 }
 
 func (f *fakeStore) RegisterProfile(context.Context, fleet.ProfileSpec) error { return nil }
 
 func (f *fakeStore) ListActiveAttempts(context.Context, string) ([]fleet.Attempt, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return append([]fleet.Attempt(nil), f.active...), nil
 }
 
 func (f *fakeStore) ListRunnerCleanups(context.Context, string) ([]fleet.RunnerCleanup, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return append([]fleet.RunnerCleanup(nil), f.cleanups...), nil
 }
 
@@ -71,11 +77,15 @@ func (f *fakeStore) CompleteRunnerCleanup(
 	_ string,
 	cleanup fleet.RunnerCleanup,
 ) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.cleaned = append(f.cleaned, cleanup)
 	return nil
 }
 
 func (f *fakeStore) CreateAttempt(_ context.Context, attempt fleet.NewAttempt) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.createError != nil {
 		return f.createError
 	}
@@ -90,6 +100,8 @@ func (f *fakeStore) CreateAttempt(_ context.Context, attempt fleet.NewAttempt) e
 }
 
 func (f *fakeStore) CancelAttempt(_ context.Context, _, runnerName, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.cancelError != nil {
 		return f.cancelError
 	}
@@ -120,11 +132,14 @@ func (f *fakeStore) startedEvents(first bool) []fleet.JobStarted {
 }
 
 func (f *fakeStore) MarkJobCompleted(_ context.Context, event fleet.JobCompleted) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.completed = append(f.completed, event)
-	return nil
+	return f.completedError
 }
 
 type fakeIssuer struct {
+	mu          sync.Mutex
 	nextID      int64
 	generated   []string
 	removed     []int64
@@ -133,6 +148,8 @@ type fakeIssuer struct {
 }
 
 func (f *fakeIssuer) GenerateJIT(_ context.Context, runnerName string) (JITConfig, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.generateErr != nil {
 		return JITConfig{}, f.generateErr
 	}
@@ -142,13 +159,18 @@ func (f *fakeIssuer) GenerateJIT(_ context.Context, runnerName string) (JITConfi
 }
 
 func (f *fakeIssuer) RemoveRunner(_ context.Context, runnerID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.removed = append(f.removed, runnerID)
 	return f.removeErr
 }
 
 func names(values ...string) func() (string, error) {
+	var mu sync.Mutex
 	index := 0
 	return func() (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		value := values[index]
 		index++
 		return value, nil
@@ -186,14 +208,18 @@ func TestScalerReconcilesDesiredCountDurably(t *testing.T) {
 	if actual != 2 {
 		t.Fatalf("actual runners = %d, want 2", actual)
 	}
-	if !reflect.DeepEqual(issuer.generated, []string{"erainfra-4vcpu-ubuntu-2404-a", "erainfra-4vcpu-ubuntu-2404-b"}) {
+	generated := slices.Clone(issuer.generated)
+	slices.Sort(generated)
+	if !reflect.DeepEqual(generated, []string{"erainfra-4vcpu-ubuntu-2404-a", "erainfra-4vcpu-ubuntu-2404-b"}) {
 		t.Fatalf("generated runners = %v", issuer.generated)
 	}
 	if len(store.created) != 2 {
 		t.Fatalf("created attempts = %d, want 2", len(store.created))
 	}
-	if store.created[0].EncodedJITConfig != "secret-for-erainfra-4vcpu-ubuntu-2404-a" {
-		t.Fatal("JIT configuration was not handed to the durable store")
+	for _, attempt := range store.created {
+		if attempt.EncodedJITConfig != "secret-for-"+attempt.RunnerName {
+			t.Fatalf("JIT configuration for %q = %q", attempt.RunnerName, attempt.EncodedJITConfig)
+		}
 	}
 }
 
@@ -254,10 +280,14 @@ func TestScalerCapsDemandAndKeepsRunningAttempts(t *testing.T) {
 	if actual != 1 {
 		t.Fatalf("actual runners = %d, want 1", actual)
 	}
-	if !reflect.DeepEqual(store.cancelled, []string{"new-idle", "old-idle"}) {
-		t.Fatalf("cancelled = %v, want newest idle attempts first", store.cancelled)
+	cancelled := slices.Clone(store.cancelled)
+	slices.Sort(cancelled)
+	if !reflect.DeepEqual(cancelled, []string{"new-idle", "old-idle"}) {
+		t.Fatalf("cancelled = %v, want newest idle attempts", store.cancelled)
 	}
-	if !reflect.DeepEqual(issuer.removed, []int64{3, 2}) {
+	removed := slices.Clone(issuer.removed)
+	slices.Sort(removed)
+	if !reflect.DeepEqual(removed, []int64{2, 3}) {
 		t.Fatalf("removed runner ids = %v", issuer.removed)
 	}
 }
@@ -516,5 +546,239 @@ func TestScalerSkipsAJobCompletedThatNoRunnerTook(t *testing.T) {
 	}
 	if len(store.completed) != 0 {
 		t.Fatalf("completed events = %#v, want none sent", store.completed)
+	}
+}
+
+type concurrencyTracker struct {
+	inFlight atomic.Int64
+	peak     atomic.Int64
+}
+
+func (c *concurrencyTracker) enter() {
+	cur := c.inFlight.Add(1)
+	for {
+		old := c.peak.Load()
+		if cur <= old || c.peak.CompareAndSwap(old, cur) {
+			return
+		}
+	}
+}
+
+func (c *concurrencyTracker) leave() {
+	c.inFlight.Add(-1)
+}
+
+type concurrentStore struct {
+	*fakeStore
+	delay          time.Duration
+	tracker        *concurrencyTracker
+	cleanupsDone   atomic.Int64
+	cleanupsWanted int64
+	orderViolated  atomic.Bool
+	failCreateName string
+}
+
+func (s *concurrentStore) CompleteRunnerCleanup(ctx context.Context, profile string, cleanup fleet.RunnerCleanup) error {
+	s.tracker.enter()
+	defer s.tracker.leave()
+	time.Sleep(s.delay)
+	err := s.fakeStore.CompleteRunnerCleanup(ctx, profile, cleanup)
+	s.cleanupsDone.Add(1)
+	return err
+}
+
+func (s *concurrentStore) ListActiveAttempts(ctx context.Context, profile string) ([]fleet.Attempt, error) {
+	if s.cleanupsDone.Load() < s.cleanupsWanted {
+		s.orderViolated.Store(true)
+	}
+	return s.fakeStore.ListActiveAttempts(ctx, profile)
+}
+
+func (s *concurrentStore) CreateAttempt(ctx context.Context, attempt fleet.NewAttempt) error {
+	if s.cleanupsDone.Load() < s.cleanupsWanted {
+		s.orderViolated.Store(true)
+	}
+	s.tracker.enter()
+	defer s.tracker.leave()
+	time.Sleep(s.delay)
+	if s.failCreateName != "" && attempt.RunnerName == s.failCreateName {
+		return errors.New("injected create failure")
+	}
+	return s.fakeStore.CreateAttempt(ctx, attempt)
+}
+
+func (s *concurrentStore) CancelAttempt(ctx context.Context, profile, runnerName, reason string) error {
+	s.tracker.enter()
+	defer s.tracker.leave()
+	time.Sleep(s.delay)
+	return s.fakeStore.CancelAttempt(ctx, profile, runnerName, reason)
+}
+
+type concurrentIssuer struct {
+	*fakeIssuer
+	delay   time.Duration
+	tracker *concurrencyTracker
+}
+
+func (i *concurrentIssuer) GenerateJIT(ctx context.Context, runnerName string) (JITConfig, error) {
+	i.tracker.enter()
+	defer i.tracker.leave()
+	time.Sleep(i.delay)
+	return i.fakeIssuer.GenerateJIT(ctx, runnerName)
+}
+
+func (i *concurrentIssuer) RemoveRunner(ctx context.Context, runnerID int64) error {
+	i.tracker.enter()
+	defer i.tracker.leave()
+	time.Sleep(i.delay)
+	return i.fakeIssuer.RemoveRunner(ctx, runnerID)
+}
+
+func TestScalerConcurrentCleanupsFinishBeforeReplacingCapacity(t *testing.T) {
+	cleanups := make([]fleet.RunnerCleanup, 4)
+	for i := range cleanups {
+		cleanups[i] = fleet.RunnerCleanup{RunnerName: fmt.Sprintf("abandoned-%d", i), RunnerID: int64(10 + i)}
+	}
+	storeTracker := &concurrencyTracker{}
+	issuerTracker := &concurrencyTracker{}
+	store := &concurrentStore{
+		fakeStore:      &fakeStore{cleanups: cleanups},
+		delay:          10 * time.Millisecond,
+		tracker:        storeTracker,
+		cleanupsWanted: int64(len(cleanups)),
+	}
+	issuer := &concurrentIssuer{
+		fakeIssuer: &fakeIssuer{nextID: 100},
+		delay:      10 * time.Millisecond,
+		tracker:    issuerTracker,
+	}
+	var seq atomic.Int64
+	scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 16), store, issuer, func() (string, error) {
+		return fmt.Sprintf("replacement-%d", seq.Add(1)), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	actual, err := scaler.HandleDesiredRunnerCount(t.Context(), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual != 4 {
+		t.Fatalf("actual = %d, want 4", actual)
+	}
+	if store.orderViolated.Load() {
+		t.Fatal("ListActiveAttempts or CreateAttempt started before all cleanups completed")
+	}
+	if issuerTracker.peak.Load() < 2 {
+		t.Fatalf("issuer peak concurrency = %d, want >= 2", issuerTracker.peak.Load())
+	}
+	if len(store.cleaned) != len(cleanups) || len(store.created) != 4 {
+		t.Fatalf("cleaned = %d, created = %d; want 4 each", len(store.cleaned), len(store.created))
+	}
+}
+
+func TestScalerBoundedConcurrencyScaleUpAndScaleDown(t *testing.T) {
+	storeTracker := &concurrencyTracker{}
+	issuerTracker := &concurrencyTracker{}
+	store := &concurrentStore{
+		fakeStore: &fakeStore{},
+		delay:     10 * time.Millisecond,
+		tracker:   storeTracker,
+	}
+	issuer := &concurrentIssuer{
+		fakeIssuer: &fakeIssuer{nextID: 1},
+		delay:      10 * time.Millisecond,
+		tracker:    issuerTracker,
+	}
+	var seq atomic.Int64
+	scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 32), store, issuer, func() (string, error) {
+		return fmt.Sprintf("rc-%d", seq.Add(1)), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	actual, err := scaler.HandleDesiredRunnerCount(t.Context(), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual != 12 {
+		t.Fatalf("scale-up actual = %d, want 12", actual)
+	}
+	if peak := issuerTracker.peak.Load(); peak < 2 || peak > maxDispatchConcurrency {
+		t.Fatalf("scale-up issuer peak concurrency = %d, want in [2, %d]", peak, maxDispatchConcurrency)
+	}
+
+	// Scale down from 1 running + 14 idle to target 3 (keeping running + 2 oldest idle).
+	base := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	active := make([]fleet.Attempt, 0, 15)
+	active = append(active, fleet.Attempt{
+		RunnerName: "running-0", RunnerID: 1000, State: fleet.AttemptRunning, CreatedAt: base,
+	})
+	for i := range 14 {
+		active = append(active, fleet.Attempt{
+			RunnerName: fmt.Sprintf("idle-%02d", i),
+			RunnerID:   int64(2000 + i),
+			State:      fleet.AttemptReady,
+			CreatedAt:  base.Add(time.Duration(i+1) * time.Minute),
+		})
+	}
+	store.active = active
+	storeTracker.peak.Store(0)
+	issuerTracker.peak.Store(0)
+
+	actual, err = scaler.HandleDesiredRunnerCount(t.Context(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual != 3 {
+		t.Fatalf("scale-down actual = %d, want 3", actual)
+	}
+	if peak := storeTracker.peak.Load(); peak < 2 || peak > maxDispatchConcurrency {
+		t.Fatalf("scale-down store peak concurrency = %d, want in [2, %d]", peak, maxDispatchConcurrency)
+	}
+	cancelled := slices.Clone(store.cancelled)
+	slices.Sort(cancelled)
+	wantCancelled := make([]string, 12)
+	for i := range 12 {
+		wantCancelled[i] = fmt.Sprintf("idle-%02d", i+2)
+	}
+	if !reflect.DeepEqual(cancelled, wantCancelled) {
+		t.Fatalf("cancelled = %v, want newest 12 idle %v", cancelled, wantCancelled)
+	}
+}
+
+func TestScalerConcurrentCreateFailureCompensatesOrphan(t *testing.T) {
+	tracker := &concurrencyTracker{}
+	store := &concurrentStore{
+		fakeStore:      &fakeStore{},
+		delay:          5 * time.Millisecond,
+		tracker:        tracker,
+		failCreateName: "rc-fail",
+	}
+	issuer := &fakeIssuer{nextID: 50}
+	scaler, err := NewScaler(
+		validConfig("erainfra-4vcpu-ubuntu-2404", 4),
+		store,
+		issuer,
+		names("rc-ok-1", "rc-fail", "rc-ok-2", "rc-ok-3"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	actual, err := scaler.HandleDesiredRunnerCount(t.Context(), 4)
+	if err == nil || !strings.Contains(err.Error(), "create attempt") {
+		t.Fatalf("err = %v, want create attempt error", err)
+	}
+	if actual != len(store.created) {
+		t.Fatalf("actual = %d, store.created = %d", actual, len(store.created))
+	}
+	if len(issuer.removed) != 1 {
+		t.Fatalf("removed = %v, want exactly 1 orphaned runner removed", issuer.removed)
+	}
+	if strings.Contains(err.Error(), "secret-for") {
+		t.Fatal("error leaked JIT configuration")
 	}
 }

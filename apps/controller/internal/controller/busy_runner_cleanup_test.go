@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -74,10 +75,14 @@ func TestScaleDownLeavesABusyRunnerToItsJob(t *testing.T) {
 	if _, err := scaler.HandleDesiredRunnerCount(t.Context(), 0); err != nil {
 		t.Fatalf("scale-down failed on a busy Runner: %v", err)
 	}
-	if !reflect.DeepEqual(store.cancelled, []string{"new-idle", "old-idle"}) {
+	cancelled := slices.Clone(store.cancelled)
+	slices.Sort(cancelled)
+	if !reflect.DeepEqual(cancelled, []string{"new-idle", "old-idle"}) {
 		t.Fatalf("cancelled = %v", store.cancelled)
 	}
-	if !reflect.DeepEqual(issuer.removed, []int64{3, 2}) {
+	removed := slices.Clone(issuer.removed)
+	slices.Sort(removed)
+	if !reflect.DeepEqual(removed, []int64{2, 3}) {
 		t.Fatalf("removed = %v", issuer.removed)
 	}
 	if len(store.cleaned) != 0 {

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Fanzzzd/erainfra/apps/controller/internal/httpclient"
 	"github.com/actions/scaleset"
 	"github.com/golang-jwt/jwt/v4"
 )
@@ -404,5 +405,19 @@ func TestRunRunnersListsAssignedUnfinishedJobs(t *testing.T) {
 	}
 	if strings.Join(runners, ",") != "erainfra-4vcpu-ubuntu-2404-a,erainfra-4vcpu-ubuntu-2404-b" {
 		t.Fatalf("runners = %q", runners)
+	}
+}
+
+func TestNewUsesPooledTransportByDefault(t *testing.T) {
+	client, err := New(Config{APIURL: "https://api.github.com", Token: "pat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := client.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport = %T, want *http.Transport", client.http.Transport)
+	}
+	if tr.MaxIdleConnsPerHost != httpclient.MaxIdleConnsPerHost {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want %d", tr.MaxIdleConnsPerHost, httpclient.MaxIdleConnsPerHost)
 	}
 }

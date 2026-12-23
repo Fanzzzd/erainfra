@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,12 +16,15 @@ import (
 // acquisitionStore is a fakeStore that also learns acquired jobs.
 type acquisitionStore struct {
 	*fakeStore
+	acqMu    sync.Mutex
 	profile  string
 	recorded []fleet.AcquiredJob
 	err      error
 }
 
 func (s *acquisitionStore) RecordJobsAcquired(_ context.Context, profile string, jobs []fleet.AcquiredJob) error {
+	s.acqMu.Lock()
+	defer s.acqMu.Unlock()
 	s.profile = profile
 	s.recorded = append(s.recorded, jobs...)
 	return s.err

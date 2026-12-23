@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,5 +118,133 @@ func TestHintPollerNeedsAHintSource(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("the poller ran without a hint source")
+	}
+}
+
+type countingAssignedRuns struct {
+	fakeRuns
+	mu      sync.Mutex
+	runners map[int64][]string
+	calls   atomic.Int64
+	gate    chan struct{}
+	entered chan struct{}
+	enter   sync.Once
+}
+
+func (a *countingAssignedRuns) WorkflowRun(_ context.Context, _ string, runID int64) (githubapi.WorkflowRun, error) {
+	run := a.run
+	run.ID = runID
+	return run, nil
+}
+
+func (a *countingAssignedRuns) RunRunners(ctx context.Context, _ string, runID int64) ([]string, error) {
+	a.calls.Add(1)
+	if a.entered != nil {
+		a.enter.Do(func() { close(a.entered) })
+	}
+	if a.gate != nil {
+		select {
+		case <-a.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.runners[runID]), nil
+}
+
+func (*countingAssignedRuns) RefExists(_ context.Context, _, ref string) (bool, error) {
+	return strings.HasPrefix(ref, "heads/"), nil
+}
+
+// Matrix hints for the same (repository, runID) in one poll tick share a single
+// RunRunners GitHub API request regardless of repository casing.
+func TestHintPollerCoalescesRunRunnersPerRun(t *testing.T) {
+	cache := &hintingCache{hints: []cachefacts.Hint{
+		{Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+		{Runner: "erainfra-4vcpu-ubuntu-2404-b", Repository: "fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+		{Runner: "erainfra-4vcpu-ubuntu-2404-c", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+		{Runner: "erainfra-4vcpu-ubuntu-2404-d", Repository: "Fanzzzd/erainfra", RunID: 8, RunAttempt: 1},
+		{Runner: "erainfra-4vcpu-ubuntu-2404-e", Repository: "Fanzzzd/erainfra", RunID: 8, RunAttempt: 1},
+	}}
+	runs := &countingAssignedRuns{
+		fakeRuns: fakeRuns{run: pushRun()},
+		runners: map[int64][]string{
+			7: {"erainfra-4vcpu-ubuntu-2404-a", "erainfra-4vcpu-ubuntu-2404-b", "erainfra-4vcpu-ubuntu-2404-c"},
+			8: {"erainfra-4vcpu-ubuntu-2404-d", "erainfra-4vcpu-ubuntu-2404-e"},
+		},
+	}
+	scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
+		WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scaler.hintPoll = 5 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
+	scaler.publishing.Wait()
+
+	if got := runs.calls.Load(); got != 2 {
+		t.Fatalf("RunRunners calls = %d, want 2 (one per distinct run)", got)
+	}
+	if pushed := cache.facts(); len(pushed) != 5 {
+		t.Fatalf("pushed %d facts, want 5", len(pushed))
+	}
+}
+
+// A hint arriving on a later tick while RunRunners for the same (repository,
+// runID) is still in flight shares that in-flight lookup instead of issuing a
+// duplicate GitHub request.
+func TestHintPollerCoalescesInFlightRunRunnersAcrossTicks(t *testing.T) {
+	cache := &hintingCache{hints: []cachefacts.Hint{
+		{Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+	}}
+	runs := &countingAssignedRuns{
+		fakeRuns: fakeRuns{run: pushRun()},
+		runners: map[int64][]string{
+			7: {"erainfra-4vcpu-ubuntu-2404-a", "erainfra-4vcpu-ubuntu-2404-b"},
+		},
+		gate:    make(chan struct{}),
+		entered: make(chan struct{}),
+	}
+	scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
+		WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scaler.hintPoll = 5 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
+	}()
+
+	<-runs.entered
+	cache.mu.Lock()
+	cache.hints = append(cache.hints, cachefacts.Hint{
+		Runner: "erainfra-4vcpu-ubuntu-2404-b", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1,
+	})
+	cache.mu.Unlock()
+	// Allow at least one poll tick to observe the second hint while the first
+	// RunRunners call is still blocked on runs.gate.
+	time.Sleep(25 * time.Millisecond)
+	close(runs.gate)
+
+	deadline := time.Now().Add(time.Second)
+	for len(cache.facts()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	scaler.publishing.Wait()
+
+	if got := runs.calls.Load(); got != 1 {
+		t.Fatalf("RunRunners calls = %d, want 1 shared in-flight call", got)
+	}
+	if pushed := cache.facts(); len(pushed) != 2 {
+		t.Fatalf("pushed %d facts, want 2", len(pushed))
 	}
 }
