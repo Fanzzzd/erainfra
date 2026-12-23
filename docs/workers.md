@@ -176,8 +176,9 @@ Useful flags: `--file-backed-pool GIB` (32 minimum) backs the thin-pool with spa
 evaluation only (never in production: a full backing filesystem then fails every running job at
 once), and `--pool-dir PATH` puts those files on a data filesystem when the root filesystem is
 nearly full;
-`--hugepages-gib GIB` reserves static 2 MiB HugePages (capped at 80% of host MemTotal) in
-`/etc/sysctl.d/99-runner-center.conf` and sets `RC_HUGEPAGES=auto` in `runtime.env`;
+`--hugepages-gib GIB` reserves static 2 MiB HugePages (capped at 80% of host MemTotal) through
+`/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages` via `runner-center-host-tune.service` and
+sets `RC_HUGEPAGES=auto` in `runtime.env`;
 `--cpu-governor performance|schedutil|powersave` sets the cpufreq governor on hosts that expose
 `/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`;
 `--force-network-reload` provisions even with Firecracker VMs running, which the script otherwise
@@ -193,18 +194,23 @@ host's.
 `deploy/provision-firecracker-host.sh` applies standard Linux KVM host settings in separate files
 that `--uninstall` removes:
 
-- **Kernel sysctls (`/etc/sysctl.d/99-runner-center.conf`)**: enables IPv4 forwarding while leaving
-  host IPv6 untouched, raises TCP/socket buffers and listen backlogs (`rmem_max`/`wmem_max` to
-  32 MiB, `somaxconn`/`tcp_max_syn_backlog` to 8192, `netdev_max_backlog` to 16384), enables TCP
-  Fast Open and `tcp_tw_reuse`, disables `tcp_slow_start_after_idle` and `sched_autogroup_enabled`,
-  sets `vm.vfs_cache_pressure=50`, `vm.max_map_count=262144`, `fs.inotify.max_user_watches=655360`,
-  and `fs.inotify.max_user_instances=1280`. Each optional key is written only when its `/proc/sys`
-  entry exists. When `tcp_bbr` loads and appears in `tcp_available_congestion_control`, it also
-  enables `fq` + `bbr` and adds `tcp_bbr` to `/etc/modules-load.d/runner-center.conf`. When
-  conntrack is loaded with a limit below 262144, it raises `net.netfilter.nf_conntrack_max` to 262144. Passing `--hugepages-gib GIB` adds `vm.nr_hugepages` (`GIB * 512`).
-- **THP and CPU governor (`runner-center-host-tune.service`)**: sets transparent huge pages to
-  `madvise` with `defer+madvise` defrag at boot and immediately, and applies `--cpu-governor` when
-  set and supported by cpufreq.
+- **Kernel sysctls (`/etc/sysctl.d/99-runner-center.conf` and `/etc/sysctl.d/99-runner-center-tuning.conf`)**:
+  enables mandatory IPv4 forwarding in `99-runner-center.conf` while leaving host IPv6 untouched,
+  and applies optional host tuning in `99-runner-center-tuning.conf` (TCP/socket buffers and listen
+  backlogs with `rmem_max`/`wmem_max` at 32 MiB, `somaxconn`/`tcp_max_syn_backlog` at 8192,
+  `netdev_max_backlog` at 16384, TCP Fast Open, `tcp_tw_reuse`, `tcp_slow_start_after_idle=0`,
+  `sched_autogroup_enabled=0`, `vm.vfs_cache_pressure=50`, `vm.max_map_count=262144`,
+  `fs.inotify.max_user_watches=655360`, and `fs.inotify.max_user_instances=1280`). Each optional
+  key is written only when its `/proc/sys` entry exists and is dropped if the kernel rejects it.
+  When `tcp_bbr` loads and appears in `tcp_available_congestion_control`, it enables `bbr` (and
+  `fq` when `sch_fq` is available) and persists the loaded module names in
+  `/etc/modules-load.d/runner-center.conf`. When conntrack is loaded with a limit below 262144, it
+  raises `net.netfilter.nf_conntrack_max` to 262144.
+- **THP, 2 MiB HugePages, and CPU governor (`runner-center-host-tune.service`)**: sets transparent
+  huge pages to `madvise` with `defer+madvise` defrag at boot and on provisioning, reserves
+  `--hugepages-gib` (`GIB * 512` pages) directly in
+  `/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages` (independent of `default_hugepagesz`),
+  and applies `--cpu-governor` when set and supported by cpufreq.
 - **Dedicated thin-pool block queues (`/etc/udev/rules.d/60-runner-center-storage.rules`)**: for
   `--data-device` and `--meta-device` (skipped for `--file-backed-pool`), resolves the backing
   block disks and sets `queue/scheduler` to `none` on NVMe or `mq-deadline` on non-rotational

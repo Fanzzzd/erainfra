@@ -81,7 +81,8 @@ HELPERS="$TMP_ROOT/helpers.sh"
   printf 'fail() { printf "error: %%s\\n" "$1" >&2; exit 1; }\n'
   printf 'note() { printf "    %%s\\n" "$1"; }\n'
   for fn in has_sysfs_token validate_hugepages_gib validate_cpu_governor \
-    write_host_modules emit_sysctl_if_present write_host_sysctls \
+    write_host_modules emit_sysctl_if_present write_host_forwarding_sysctls \
+    write_host_tuning_sysctls apply_optional_sysctls \
     resolve_block_disks configure_storage_queues write_host_tune_script; do
     extract_fn "$fn"
     printf '\n'
@@ -140,19 +141,27 @@ run_cli_expect_fail 'CLI rejects --hugepages-gib abc' 'positive whole number' \
 run_cli_expect_fail 'CLI rejects invalid --cpu-governor' 'performance, schedutil, or powersave' \
   --runtime-binary "$FAKE_RT" --file-backed-pool 32 --cpu-governor ondemand
 
-# 4. Helper validation: --hugepages-gib against 80% of MemTotal.
+# 4. Helper validation: --hugepages-gib against 80% of MemTotal and 2 MiB sysfs pool.
 MEMINFO="$TMP_ROOT/meminfo"
 # 16 GiB = 16777216 KiB -> 80% = 13421772 KiB (12 GiB fits, 13 GiB exceeds).
 printf 'MemTotal:       16777216 kB\nMemFree:        12000000 kB\n' > "$MEMINFO"
+SYS_HP="$TMP_ROOT/sys-hp"
+mkdir -p "$SYS_HP/kernel/mm/hugepages/hugepages-2048kB"
+printf '0\n' > "$SYS_HP/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages"
+SYS_NO_HP="$TMP_ROOT/sys-no-hp"
+mkdir -p "$SYS_NO_HP/kernel/mm/hugepages/hugepages-1048576kB"
 
-if bash -c ". '$HELPERS'; validate_hugepages_gib 12 '$MEMINFO'"; then
-  pass 'validate_hugepages_gib accepts 12 GiB on 16 GiB host (<=80%)'
+if bash -c ". '$HELPERS'; validate_hugepages_gib 12 '$MEMINFO' '$SYS_HP'"; then
+  pass 'validate_hugepages_gib accepts 12 GiB on 16 GiB host (<=80%) with 2M pool'
 else
-  fail_test 'validate_hugepages_gib accepts 12 GiB on 16 GiB host (<=80%)'
+  fail_test 'validate_hugepages_gib accepts 12 GiB on 16 GiB host (<=80%) with 2M pool'
 fi
 
-err_out=$(bash -c ". '$HELPERS'; validate_hugepages_gib 13 '$MEMINFO'" 2>&1 || true)
+err_out=$(bash -c ". '$HELPERS'; validate_hugepages_gib 13 '$MEMINFO' '$SYS_HP'" 2>&1 || true)
 assert_contains "$err_out" 'exceeds 80%' 'validate_hugepages_gib rejects 13 GiB on 16 GiB host (>80%)'
+
+err_no_2m=$(bash -c ". '$HELPERS'; validate_hugepages_gib 4 '$MEMINFO' '$SYS_NO_HP'" 2>&1 || true)
+assert_contains "$err_no_2m" 'hugepages-2048kB/nr_hugepages is unavailable' 'validate_hugepages_gib rejects host without 2 MiB hugepage pool'
 
 for gov in performance schedutil powersave; do
   if bash -c ". '$HELPERS'; validate_cpu_governor '$gov'"; then
@@ -162,7 +171,7 @@ for gov in performance schedutil powersave; do
   fi
 done
 
-# 5. Host sysctls & modules generation: full kernel with BBR, low conntrack, hugepages.
+# 5. Host sysctls & modules generation: full kernel with BBR + fq, low conntrack.
 PROC_FULL="$TMP_ROOT/proc-full"
 mkdir -p "$PROC_FULL/net/core" "$PROC_FULL/net/ipv4" "$PROC_FULL/net/netfilter" \
   "$PROC_FULL/kernel" "$PROC_FULL/vm" "$PROC_FULL/fs/inotify"
@@ -171,44 +180,72 @@ for rel in \
   net/core/default_qdisc net/ipv4/tcp_rmem net/ipv4/tcp_wmem net/ipv4/tcp_max_syn_backlog \
   net/ipv4/tcp_fastopen net/ipv4/tcp_slow_start_after_idle net/ipv4/tcp_tw_reuse \
   net/ipv4/tcp_congestion_control kernel/sched_autogroup_enabled vm/max_map_count \
-  vm/vfs_cache_pressure vm/nr_hugepages fs/inotify/max_user_watches \
+  vm/vfs_cache_pressure fs/inotify/max_user_watches \
   fs/inotify/max_user_instances; do
   printf '0\n' > "$PROC_FULL/$rel"
 done
 printf '65536\n' > "$PROC_FULL/net/netfilter/nf_conntrack_max"
 
+SYSCTL_FWD="$TMP_ROOT/sysctl-fwd.conf"
 SYSCTL_FULL="$TMP_ROOT/sysctl-full.conf"
 MODULES_FULL="$TMP_ROOT/modules-full.conf"
-bash -c ". '$HELPERS'; write_host_modules '$MODULES_FULL' 1; write_host_sysctls '$SYSCTL_FULL' 1 8 '$PROC_FULL'"
+bash -c ". '$HELPERS'; write_host_modules '$MODULES_FULL' 1 1; write_host_forwarding_sysctls '$SYSCTL_FWD'; write_host_tuning_sysctls '$SYSCTL_FULL' 1 1 '$PROC_FULL'"
 
+sysctl_fwd_txt=$(cat "$SYSCTL_FWD")
 sysctl_full_txt=$(cat "$SYSCTL_FULL")
 modules_full_txt=$(cat "$MODULES_FULL")
-assert_contains "$sysctl_full_txt" 'net.ipv4.ip_forward = 1' 'full sysctl keeps ip_forward'
-assert_contains "$sysctl_full_txt" 'net.ipv4.conf.all.forwarding = 1' 'full sysctl keeps all.forwarding'
-assert_contains "$sysctl_full_txt" 'net.core.rmem_max = 33554432' 'full sysctl sets rmem_max'
-assert_contains "$sysctl_full_txt" 'net.core.wmem_max = 33554432' 'full sysctl sets wmem_max'
-assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_rmem = 4096 131072 33554432' 'full sysctl sets tcp_rmem'
-assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_wmem = 4096 65536 33554432' 'full sysctl sets tcp_wmem'
-assert_contains "$sysctl_full_txt" 'net.core.netdev_max_backlog = 16384' 'full sysctl sets netdev_max_backlog'
-assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_max_syn_backlog = 8192' 'full sysctl sets tcp_max_syn_backlog'
-assert_contains "$sysctl_full_txt" 'net.core.somaxconn = 8192' 'full sysctl sets somaxconn'
-assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_fastopen = 3' 'full sysctl sets tcp_fastopen'
-assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_slow_start_after_idle = 0' 'full sysctl sets tcp_slow_start_after_idle'
-assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_tw_reuse = 1' 'full sysctl sets tcp_tw_reuse'
-assert_contains "$sysctl_full_txt" 'kernel.sched_autogroup_enabled = 0' 'full sysctl sets sched_autogroup_enabled'
-assert_contains "$sysctl_full_txt" 'vm.max_map_count = 262144' 'full sysctl sets vm.max_map_count'
-assert_contains "$sysctl_full_txt" 'fs.inotify.max_user_watches = 655360' 'full sysctl sets max_user_watches'
-assert_contains "$sysctl_full_txt" 'fs.inotify.max_user_instances = 1280' 'full sysctl sets max_user_instances'
-assert_contains "$sysctl_full_txt" 'vm.vfs_cache_pressure = 50' 'full sysctl sets vfs_cache_pressure'
-assert_contains "$sysctl_full_txt" 'net.core.default_qdisc = fq' 'full sysctl sets fq when BBR present'
-assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_congestion_control = bbr' 'full sysctl sets bbr when BBR present'
-assert_contains "$sysctl_full_txt" 'net.netfilter.nf_conntrack_max = 262144' 'full sysctl raises low nf_conntrack_max'
-assert_contains "$sysctl_full_txt" 'vm.nr_hugepages = 4096' 'full sysctl computes 8 GiB -> 4096 2 MiB HugePages'
-sysctl_full_active=$(grep -v '^#' "$SYSCTL_FULL")
-assert_not_contains "$sysctl_full_active" 'net.ipv6.' 'sysctl does not set IPv6 keys'
+assert_contains "$sysctl_fwd_txt" 'net.ipv4.ip_forward = 1' 'forwarding sysctl keeps ip_forward'
+assert_contains "$sysctl_fwd_txt" 'net.ipv4.conf.all.forwarding = 1' 'forwarding sysctl keeps all.forwarding'
+assert_contains "$sysctl_full_txt" 'net.core.rmem_max = 33554432' 'full tuning sysctl sets rmem_max'
+assert_contains "$sysctl_full_txt" 'net.core.wmem_max = 33554432' 'full tuning sysctl sets wmem_max'
+assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_rmem = 4096 131072 33554432' 'full tuning sysctl sets tcp_rmem'
+assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_wmem = 4096 65536 33554432' 'full tuning sysctl sets tcp_wmem'
+assert_contains "$sysctl_full_txt" 'net.core.netdev_max_backlog = 16384' 'full tuning sysctl sets netdev_max_backlog'
+assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_max_syn_backlog = 8192' 'full tuning sysctl sets tcp_max_syn_backlog'
+assert_contains "$sysctl_full_txt" 'net.core.somaxconn = 8192' 'full tuning sysctl sets somaxconn'
+assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_fastopen = 3' 'full tuning sysctl sets tcp_fastopen'
+assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_slow_start_after_idle = 0' 'full tuning sysctl sets tcp_slow_start_after_idle'
+assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_tw_reuse = 1' 'full tuning sysctl sets tcp_tw_reuse'
+assert_contains "$sysctl_full_txt" 'kernel.sched_autogroup_enabled = 0' 'full tuning sysctl sets sched_autogroup_enabled'
+assert_contains "$sysctl_full_txt" 'vm.max_map_count = 262144' 'full tuning sysctl sets vm.max_map_count'
+assert_contains "$sysctl_full_txt" 'fs.inotify.max_user_watches = 655360' 'full tuning sysctl sets max_user_watches'
+assert_contains "$sysctl_full_txt" 'fs.inotify.max_user_instances = 1280' 'full tuning sysctl sets max_user_instances'
+assert_contains "$sysctl_full_txt" 'vm.vfs_cache_pressure = 50' 'full tuning sysctl sets vfs_cache_pressure'
+assert_contains "$sysctl_full_txt" 'net.core.default_qdisc = fq' 'full tuning sysctl sets fq when BBR and sch_fq present'
+assert_contains "$sysctl_full_txt" 'net.ipv4.tcp_congestion_control = bbr' 'full tuning sysctl sets bbr when BBR present'
+assert_contains "$sysctl_full_txt" 'net.netfilter.nf_conntrack_max = 262144' 'full tuning sysctl raises low nf_conntrack_max'
+assert_not_contains "$sysctl_full_txt" 'vm.nr_hugepages' 'sysctl never writes default-size vm.nr_hugepages'
+sysctl_active=$(grep -v '^#' "$SYSCTL_FWD" "$SYSCTL_FULL")
+assert_not_contains "$sysctl_active" 'net.ipv6.' 'sysctls do not set IPv6 keys'
 assert_contains "$modules_full_txt" 'tcp_bbr' 'modules conf includes tcp_bbr when BBR present'
+assert_contains "$modules_full_txt" 'sch_fq' 'modules conf includes sch_fq when sch_fq present'
 
-# 6. Minimal kernel: missing optional keys, no BBR, higher conntrack already set, no hugepages.
+# 5b. BBR available without sch_fq omits default_qdisc=fq, and apply_optional_sysctls
+# drops any rejected optional key instead of aborting provisioning.
+SYSCTL_NOFQ="$TMP_ROOT/sysctl-nofq.conf"
+MODULES_NOFQ="$TMP_ROOT/modules-nofq.conf"
+bash -c ". '$HELPERS'; write_host_modules '$MODULES_NOFQ' 1 0; write_host_tuning_sysctls '$SYSCTL_NOFQ' 1 0 '$PROC_FULL'"
+assert_contains "$(cat "$SYSCTL_NOFQ")" 'net.ipv4.tcp_congestion_control = bbr' 'BBR without sch_fq still sets bbr'
+assert_not_contains "$(cat "$SYSCTL_NOFQ")" 'net.core.default_qdisc = fq' 'BBR without sch_fq omits fq'
+assert_not_contains "$(cat "$MODULES_NOFQ")" 'sch_fq' 'modules conf omits sch_fq when unavailable'
+
+FAKE_SYSCTL="$TMP_ROOT/fake-sysctl"
+cat > "$FAKE_SYSCTL" <<'STUB'
+#!/usr/bin/env bash
+case "${2:-}" in
+  net.core.default_qdisc=fq) exit 1 ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$FAKE_SYSCTL"
+SYSCTL_FILTERED="$TMP_ROOT/sysctl-filtered.conf"
+cp "$SYSCTL_FULL" "$SYSCTL_FILTERED"
+apply_out=$(bash -c ". '$HELPERS'; apply_optional_sysctls '$SYSCTL_FILTERED' '$FAKE_SYSCTL'")
+assert_contains "$apply_out" 'warning: kernel rejected optional sysctl net.core.default_qdisc = fq' 'apply_optional_sysctls warns when kernel rejects an optional key'
+assert_not_contains "$(cat "$SYSCTL_FILTERED")" 'net.core.default_qdisc = fq' 'apply_optional_sysctls drops rejected key from persisted file'
+assert_contains "$(cat "$SYSCTL_FILTERED")" 'net.ipv4.tcp_congestion_control = bbr' 'apply_optional_sysctls retains accepted keys'
+
+# 6. Minimal kernel: missing optional keys, no BBR, higher conntrack already set.
 PROC_MIN="$TMP_ROOT/proc-min"
 mkdir -p "$PROC_MIN/net/netfilter" "$PROC_MIN/vm"
 printf '524288\n' > "$PROC_MIN/net/netfilter/nf_conntrack_max"
@@ -216,16 +253,14 @@ printf '65530\n' > "$PROC_MIN/vm/max_map_count"
 
 SYSCTL_MIN="$TMP_ROOT/sysctl-min.conf"
 MODULES_MIN="$TMP_ROOT/modules-min.conf"
-bash -c ". '$HELPERS'; write_host_modules '$MODULES_MIN' 0; write_host_sysctls '$SYSCTL_MIN' 0 '' '$PROC_MIN'"
+bash -c ". '$HELPERS'; write_host_modules '$MODULES_MIN' 0 0; write_host_tuning_sysctls '$SYSCTL_MIN' 0 0 '$PROC_MIN'"
 
 sysctl_min_txt=$(cat "$SYSCTL_MIN")
 modules_min_txt=$(cat "$MODULES_MIN")
-assert_contains "$sysctl_min_txt" 'net.ipv4.ip_forward = 1' 'minimal sysctl keeps ip_forward'
-assert_contains "$sysctl_min_txt" 'vm.max_map_count = 262144' 'minimal sysctl emits present optional key'
-assert_not_contains "$sysctl_min_txt" 'net.core.rmem_max' 'minimal sysctl omits absent optional key'
-assert_not_contains "$sysctl_min_txt" 'tcp_congestion_control' 'minimal sysctl omits bbr when unavailable'
-assert_not_contains "$sysctl_min_txt" 'nf_conntrack_max' 'minimal sysctl does not lower higher nf_conntrack_max'
-assert_not_contains "$sysctl_min_txt" 'vm.nr_hugepages' 'minimal sysctl omits nr_hugepages when flag unset'
+assert_contains "$sysctl_min_txt" 'vm.max_map_count = 262144' 'minimal tuning sysctl emits present optional key'
+assert_not_contains "$sysctl_min_txt" 'net.core.rmem_max' 'minimal tuning sysctl omits absent optional key'
+assert_not_contains "$sysctl_min_txt" 'tcp_congestion_control' 'minimal tuning sysctl omits bbr when unavailable'
+assert_not_contains "$sysctl_min_txt" 'nf_conntrack_max' 'minimal tuning sysctl does not lower higher nf_conntrack_max'
 assert_not_contains "$modules_min_txt" 'tcp_bbr' 'modules conf omits tcp_bbr when unavailable'
 
 # 7. Dedicated block storage queue tuning (NVMe partitions deduplicated + SATA SSD + HDD).
@@ -288,24 +323,30 @@ assert_contains "$udev_mix_txt" 'KERNEL=="sdc", ATTR{queue/rq_affinity}="2"' 'ro
 assert_eq "$(cat "$SYS_DEV/sdb/queue/scheduler")" 'mq-deadline' 'SSD immediate apply wrote mq-deadline'
 assert_eq "$(cat "$SYS_DEV/sdc/queue/scheduler")" '[bfq] mq-deadline none' 'HDD scheduler left untouched'
 
-# 8. Generated host-tune.sh (THP madvise/defer+madvise + optional CPU governor).
+# 8. Generated host-tune.sh (THP madvise/defer+madvise + explicit 2M HugePages + optional CPU governor).
 FAKE_SYS="$TMP_ROOT/fake-sys"
 mkdir -p "$FAKE_SYS/kernel/mm/transparent_hugepage" \
+  "$FAKE_SYS/kernel/mm/hugepages/hugepages-2048kB" \
+  "$FAKE_SYS/kernel/mm/hugepages/hugepages-1048576kB" \
   "$FAKE_SYS/devices/system/cpu/cpu0/cpufreq" \
   "$FAKE_SYS/devices/system/cpu/cpu1/cpufreq"
 printf '[always] madvise never\n' > "$FAKE_SYS/kernel/mm/transparent_hugepage/enabled"
 printf '[always] defer defer+madvise madvise never\n' > "$FAKE_SYS/kernel/mm/transparent_hugepage/defrag"
+printf '0\n' > "$FAKE_SYS/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages"
+printf '0\n' > "$FAKE_SYS/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages"
 printf 'powersave performance schedutil\n' > "$FAKE_SYS/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"
 printf 'powersave\n' > "$FAKE_SYS/devices/system/cpu/cpu0/cpufreq/scaling_governor"
 printf 'powersave performance schedutil\n' > "$FAKE_SYS/devices/system/cpu/cpu1/cpufreq/scaling_available_governors"
 printf 'powersave\n' > "$FAKE_SYS/devices/system/cpu/cpu1/cpufreq/scaling_governor"
 
 HOST_TUNE_SH="$TMP_ROOT/host-tune.sh"
-bash -c ". '$HELPERS'; write_host_tune_script '$HOST_TUNE_SH' 'performance'"
+bash -c ". '$HELPERS'; write_host_tune_script '$HOST_TUNE_SH' 'performance' '8'"
 bash -n "$HOST_TUNE_SH" && pass 'generated host-tune.sh passes bash -n'
 bash "$HOST_TUNE_SH" "$FAKE_SYS"
 assert_eq "$(cat "$FAKE_SYS/kernel/mm/transparent_hugepage/enabled")" 'madvise' 'host-tune sets THP enabled=madvise'
 assert_eq "$(cat "$FAKE_SYS/kernel/mm/transparent_hugepage/defrag")" 'defer+madvise' 'host-tune sets THP defrag=defer+madvise'
+assert_eq "$(cat "$FAKE_SYS/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages")" '4096' 'host-tune reserves 4096 explicit 2 MiB hugepages for 8 GiB'
+assert_eq "$(cat "$FAKE_SYS/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages")" '0' 'host-tune leaves 1 GiB hugepage pool untouched'
 assert_eq "$(cat "$FAKE_SYS/devices/system/cpu/cpu0/cpufreq/scaling_governor")" 'performance' 'host-tune sets cpu0 governor'
 assert_eq "$(cat "$FAKE_SYS/devices/system/cpu/cpu1/cpufreq/scaling_governor")" 'performance' 'host-tune sets cpu1 governor'
 
@@ -324,6 +365,8 @@ unit_txt=$(cat "$RUNTIME_UNIT")
 assert_contains "$prov_txt" 'discard_blocks = false' 'containerd.toml keeps discard_blocks = false'
 assert_contains "$prov_txt" 'async_remove = true' 'containerd.toml enables async_remove = true'
 assert_contains "$prov_txt" 'RC_HUGEPAGES=auto' 'runtime.env writes RC_HUGEPAGES=auto when --hugepages-gib is set'
+assert_contains "$prov_txt" 'systemctl restart "$HOST_TUNE_UNIT"' 'reprovisioning restarts host-tune unit to apply changes'
+assert_contains "$prov_txt" 'systemctl restart "$CONTAINERD_UNIT"' 'reprovisioning restarts containerd unit to apply config and limits'
 assert_contains "$prov_txt" 'LimitMEMLOCK=infinity' 'containerd service sets LimitMEMLOCK=infinity'
 assert_contains "$prov_txt" 'IOSchedulingClass=best-effort' 'containerd service sets IOSchedulingClass=best-effort'
 assert_contains "$prov_txt" 'IOSchedulingPriority=0' 'containerd service sets IOSchedulingPriority=0'
@@ -335,6 +378,7 @@ assert_contains "$unit_txt" 'IOSchedulingPriority=0' 'runtime service sets IOSch
 uninstall_fn=$(extract_fn uninstall)
 assert_contains "$uninstall_fn" '$HOST_TUNE_UNIT' 'uninstall removes runner-center-host-tune.service'
 assert_contains "$uninstall_fn" '$SYSCTL_CONF' 'uninstall removes /etc/sysctl.d/99-runner-center.conf'
+assert_contains "$uninstall_fn" '$SYSCTL_TUNING_CONF' 'uninstall removes /etc/sysctl.d/99-runner-center-tuning.conf'
 assert_contains "$uninstall_fn" '$MODULES_CONF' 'uninstall removes /etc/modules-load.d/runner-center.conf'
 assert_contains "$uninstall_fn" '$UDEV_STORAGE_RULES' 'uninstall removes /etc/udev/rules.d/60-runner-center-storage.rules'
 assert_contains "$uninstall_fn" '$HOST_TUNE_SCRIPT' 'uninstall removes host-tune.sh'
