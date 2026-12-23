@@ -132,6 +132,46 @@ describe("attempts.list", () => {
   });
 });
 
+describe("attempts.runsToday", () => {
+  it("requires a dashboard session", async () => {
+    const t = convexTest(schema, modules);
+    await expect(t.query(api.attempts.runsToday, { since: 0 })).rejects.toThrow();
+  });
+
+  it("counts only Attempts created at or after the given timestamp", async () => {
+    const t = convexTest(schema, modules);
+    await registerProfile(t);
+
+    const creationTimes: number[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const id = await t.run((ctx) =>
+        ctx.db.insert("attempts", {
+          ...CONTRACT,
+          runnerName: `runner-day-${index}`,
+          runnerId: index + 1,
+          state: "completed",
+          createdAt: Date.now(),
+        }),
+      );
+      const doc = await t.run((ctx) => ctx.db.get(id));
+      creationTimes.push(doc!._creationTime);
+    }
+
+    // All 5 Attempts fall at or after the first creation time.
+    expect(
+      await t.withIdentity(OPERATOR).query(api.attempts.runsToday, { since: creationTimes[0] }),
+    ).toBe(5);
+    // Midpoint boundary includes Attempts from index 2 onward.
+    expect(
+      await t.withIdentity(OPERATOR).query(api.attempts.runsToday, { since: creationTimes[2] }),
+    ).toBe(3);
+    // Future boundary excludes every existing Attempt.
+    expect(
+      await t.withIdentity(OPERATOR).query(api.attempts.runsToday, { since: creationTimes[4] + 1 }),
+    ).toBe(0);
+  });
+});
+
 describe("queueWaitMs", () => {
   it("is null until GitHub has said when the job was queued or handed to the scale set", () => {
     expect(queueWaitMs({})).toBeNull();
