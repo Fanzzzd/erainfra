@@ -323,15 +323,14 @@ assert_contains "$udev_mix_txt" 'KERNEL=="sdc", ATTR{queue/rq_affinity}="2"' 'ro
 assert_eq "$(cat "$SYS_DEV/sdb/queue/scheduler")" 'mq-deadline' 'SSD immediate apply wrote mq-deadline'
 assert_eq "$(cat "$SYS_DEV/sdc/queue/scheduler")" '[bfq] mq-deadline none' 'HDD scheduler left untouched'
 
-# 8. Generated host-tune.sh (THP madvise/defer+madvise + explicit 2M HugePages + optional CPU governor).
+# 8. Generated host-tune.sh (optional THP mode + explicit 2M HugePages + optional CPU governor).
 FAKE_SYS="$TMP_ROOT/fake-sys"
 mkdir -p "$FAKE_SYS/kernel/mm/transparent_hugepage" \
   "$FAKE_SYS/kernel/mm/hugepages/hugepages-2048kB" \
   "$FAKE_SYS/kernel/mm/hugepages/hugepages-1048576kB" \
   "$FAKE_SYS/devices/system/cpu/cpu0/cpufreq" \
   "$FAKE_SYS/devices/system/cpu/cpu1/cpufreq"
-printf '[always] madvise never\n' > "$FAKE_SYS/kernel/mm/transparent_hugepage/enabled"
-printf '[always] defer defer+madvise madvise never\n' > "$FAKE_SYS/kernel/mm/transparent_hugepage/defrag"
+printf 'always [madvise] never\n' > "$FAKE_SYS/kernel/mm/transparent_hugepage/enabled"
 printf '0\n' > "$FAKE_SYS/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages"
 printf '0\n' > "$FAKE_SYS/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages"
 printf 'powersave performance schedutil\n' > "$FAKE_SYS/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"
@@ -340,11 +339,10 @@ printf 'powersave performance schedutil\n' > "$FAKE_SYS/devices/system/cpu/cpu1/
 printf 'powersave\n' > "$FAKE_SYS/devices/system/cpu/cpu1/cpufreq/scaling_governor"
 
 HOST_TUNE_SH="$TMP_ROOT/host-tune.sh"
-bash -c ". '$HELPERS'; write_host_tune_script '$HOST_TUNE_SH' 'performance' '8'"
+bash -c ". '$HELPERS'; write_host_tune_script '$HOST_TUNE_SH' 'performance' '8' 'always'"
 bash -n "$HOST_TUNE_SH" && pass 'generated host-tune.sh passes bash -n'
 bash "$HOST_TUNE_SH" "$FAKE_SYS"
-assert_eq "$(cat "$FAKE_SYS/kernel/mm/transparent_hugepage/enabled")" 'madvise' 'host-tune sets THP enabled=madvise'
-assert_eq "$(cat "$FAKE_SYS/kernel/mm/transparent_hugepage/defrag")" 'defer+madvise' 'host-tune sets THP defrag=defer+madvise'
+assert_eq "$(cat "$FAKE_SYS/kernel/mm/transparent_hugepage/enabled")" 'always' 'host-tune sets the THP mode the operator chose'
 assert_eq "$(cat "$FAKE_SYS/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages")" '4096' 'host-tune reserves 4096 explicit 2 MiB hugepages for 8 GiB'
 assert_eq "$(cat "$FAKE_SYS/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages")" '0' 'host-tune leaves 1 GiB hugepage pool untouched'
 assert_eq "$(cat "$FAKE_SYS/devices/system/cpu/cpu0/cpufreq/scaling_governor")" 'performance' 'host-tune sets cpu0 governor'
@@ -354,9 +352,9 @@ assert_eq "$(cat "$FAKE_SYS/devices/system/cpu/cpu1/cpufreq/scaling_governor")" 
 FAKE_SYS_NOCPUFREQ="$TMP_ROOT/fake-sys-nocpufreq"
 mkdir -p "$FAKE_SYS_NOCPUFREQ/kernel/mm/transparent_hugepage"
 printf '[always] madvise never\n' > "$FAKE_SYS_NOCPUFREQ/kernel/mm/transparent_hugepage/enabled"
-printf 'always [madvise] never\n' > "$FAKE_SYS_NOCPUFREQ/kernel/mm/transparent_hugepage/defrag"
+bash -c ". '$HELPERS'; write_host_tune_script '$HOST_TUNE_SH' 'performance' '8'"
 bash "$HOST_TUNE_SH" "$FAKE_SYS_NOCPUFREQ"
-assert_eq "$(cat "$FAKE_SYS_NOCPUFREQ/kernel/mm/transparent_hugepage/enabled")" 'madvise' 'host-tune works without cpufreq'
+assert_eq "$(cat "$FAKE_SYS_NOCPUFREQ/kernel/mm/transparent_hugepage/enabled")" '[always] madvise never' 'host-tune works without cpufreq and leaves an unchosen THP mode alone'
 
 # 9. Static invariants across provisioner and runtime systemd unit.
 prov_txt=$(cat "$PROVISIONER")

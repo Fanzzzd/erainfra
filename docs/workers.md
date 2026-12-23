@@ -179,6 +179,7 @@ nearly full;
 `--hugepages-gib GIB` reserves static 2 MiB HugePages (capped at 80% of host MemTotal) through
 `/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages` via `runner-center-host-tune.service` and
 sets `RC_HUGEPAGES=auto` in `runtime.env`;
+`--transparent-hugepages always|madvise` sets the host's transparent huge page mode;
 `--cpu-governor performance|schedutil|powersave` sets the cpufreq governor on hosts that expose
 `/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`;
 `--force-network-reload` provisions even with Firecracker VMs running, which the script otherwise
@@ -206,11 +207,13 @@ that `--uninstall` removes:
   `fq` when `sch_fq` is available) and persists the loaded module names in
   `/etc/modules-load.d/runner-center.conf`. When conntrack is loaded with a limit below 262144, it
   raises `net.netfilter.nf_conntrack_max` to 262144.
-- **THP, 2 MiB HugePages, and CPU governor (`runner-center-host-tune.service`)**: sets transparent
-  huge pages to `madvise` with `defer+madvise` defrag at boot and on provisioning, reserves
-  `--hugepages-gib` (`GIB * 512` pages) directly in
-  `/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages` (independent of `default_hugepagesz`),
-  and applies `--cpu-governor` when set and supported by cpufreq.
+- **Huge pages and CPU governor (`runner-center-host-tune.service`)**: applies
+  `--transparent-hugepages`, `--hugepages-gib` (`GIB * 512` pages in
+  `/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages`, independent of `default_hugepagesz`)
+  and `--cpu-governor` at boot and on provisioning. Each stays as the host has it when its flag is
+  unset. Firecracker does not ask for huge pages itself, so guest memory gets transparent huge pages
+  only in `always` mode, which applies to every process on the host. Static huge pages need
+  contiguous free memory: a host that has run for a while often cannot allocate them until a reboot.
 - **Dedicated thin-pool block queues (`/etc/udev/rules.d/60-runner-center-storage.rules`)**: for
   `--data-device` and `--meta-device` (skipped for `--file-backed-pool`), resolves the backing
   block disks and sets `queue/scheduler` to `none` on NVMe or `mq-deadline` on non-rotational

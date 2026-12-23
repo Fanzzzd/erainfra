@@ -106,6 +106,7 @@ MIN_POOL_FREE_MIB=''
 BASE_IMAGE_SIZE='96GB'
 HUGEPAGES_GIB=''
 CPU_GOVERNOR=''
+TRANSPARENT_HUGEPAGES=''
 RUNTIME_UNIT_FILE=''
 FORCE_NETWORK_RELOAD=0
 UNINSTALL=0
@@ -162,6 +163,7 @@ Usage:
                                 [--base-image-size SIZE]
                                 [--hugepages-gib GIB]
                                 [--cpu-governor performance|schedutil|powersave]
+                                [--transparent-hugepages always|madvise]
                                 [--runtime-unit PATH]
                                 [--force-network-reload]
   provision-firecracker-host.sh --update --runtime-binary PATH
@@ -193,6 +195,10 @@ Usage:
   --hugepages-gib      Reserve GIB GiB of static 2 MiB HugePages (at most 80%
                        of host MemTotal) and write RC_HUGEPAGES=auto to
                        runtime.env.
+  --transparent-hugepages
+                       Set the host's transparent huge page mode. 'always' lets
+                       guest memory use 2 MiB pages; it applies to every other
+                       process on the host too. Unset leaves the host's mode.
   --cpu-governor       Optional CPU frequency governor to apply via
                        runner-center-host-tune.service when cpufreq exists
                        (performance, schedutil, or powersave).
@@ -221,6 +227,10 @@ while [ "$#" -gt 0 ]; do
     --base-image-size) [ "$#" -ge 2 ] || fail "$1 requires a value"; BASE_IMAGE_SIZE=$2; shift 2 ;;
     --hugepages-gib) [ "$#" -ge 2 ] || fail "$1 requires a value"; HUGEPAGES_GIB=$2; shift 2 ;;
     --cpu-governor) [ "$#" -ge 2 ] || fail "$1 requires a value"; CPU_GOVERNOR=$2; shift 2 ;;
+    --transparent-hugepages)
+      [ "$#" -ge 2 ] || fail "$1 requires a value"
+      case "$2" in always|madvise) ;; *) fail "$1 must be always or madvise (got: $2)" ;; esac
+      TRANSPARENT_HUGEPAGES=$2; shift 2 ;;
     --runtime-unit) [ "$#" -ge 2 ] || fail "$1 requires a value"; RUNTIME_UNIT_FILE=$2; shift 2 ;;
     --force-network-reload) FORCE_NETWORK_RELOAD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -489,7 +499,7 @@ configure_storage_queues() {
 }
 
 write_host_tune_script() {
-  local script_path=$1 cpu_governor=${2:-} hugepages_gib=${3:-}
+  local script_path=$1 cpu_governor=${2:-} hugepages_gib=${3:-} transparent_hugepages=${4:-}
   local hugepages_2m_pages=''
   if [ -n "$hugepages_gib" ]; then
     hugepages_2m_pages=$((hugepages_gib * 512))
@@ -503,6 +513,7 @@ set -euo pipefail
 SYS_ROOT=\${1:-/sys}
 CPU_GOVERNOR='$cpu_governor'
 HUGEPAGES_2M_PAGES='$hugepages_2m_pages'
+TRANSPARENT_HUGEPAGES='$transparent_hugepages'
 
 has_token() {
   local file=\$1 token=\$2 padded
@@ -514,18 +525,11 @@ has_token() {
   esac
 }
 
+# Firecracker never asks for huge pages with madvise(2), so 'madvise' mode gives
+# guest memory 4 KiB pages. Leave a host's mode alone unless the operator chose one.
 thp_enabled="\$SYS_ROOT/kernel/mm/transparent_hugepage/enabled"
-if [ -w "\$thp_enabled" ] && has_token "\$thp_enabled" 'madvise'; then
-  printf 'madvise\\n' > "\$thp_enabled" 2>/dev/null || true
-fi
-
-thp_defrag="\$SYS_ROOT/kernel/mm/transparent_hugepage/defrag"
-if [ -w "\$thp_defrag" ]; then
-  if has_token "\$thp_defrag" 'defer+madvise'; then
-    printf 'defer+madvise\\n' > "\$thp_defrag" 2>/dev/null || true
-  elif has_token "\$thp_defrag" 'madvise'; then
-    printf 'madvise\\n' > "\$thp_defrag" 2>/dev/null || true
-  fi
+if [ -n "\$TRANSPARENT_HUGEPAGES" ] && [ -w "\$thp_enabled" ]; then
+  printf '%s\\n' "\$TRANSPARENT_HUGEPAGES" > "\$thp_enabled"
 fi
 
 # Target the explicit 2 MiB pool so hosts with default_hugepagesz=1G still
@@ -772,7 +776,7 @@ fi
 [ -n "$RUNTIME_BINARY" ] || { usage >&2; fail '--runtime-binary is required'; }
 [ -x "$RUNTIME_BINARY" ] || fail "$RUNTIME_BINARY is not an executable file"
 if [ "$UPDATE" -eq 1 ]; then
-  [ -z "$DATA_DEVICE$META_DEVICE$FILE_POOL_GIB$POOL_DIR$NETWORK_SUBNET$EGRESS_MODE$EGRESS_ALLOW$NAMESERVERS$MIN_POOL_FREE_MIB$HUGEPAGES_GIB$CPU_GOVERNOR" ] ||
+  [ -z "$DATA_DEVICE$META_DEVICE$FILE_POOL_GIB$POOL_DIR$NETWORK_SUBNET$EGRESS_MODE$EGRESS_ALLOW$NAMESERVERS$MIN_POOL_FREE_MIB$HUGEPAGES_GIB$CPU_GOVERNOR$TRANSPARENT_HUGEPAGES" ] ||
     fail '--update keeps the settings this host was provisioned with; rerun without --update to change them'
   update_runtime
   exit 0
@@ -1111,7 +1115,7 @@ WantedBy=multi-user.target
 UNIT
 
 step 'Configuring host memory and CPU frequency defaults'
-write_host_tune_script "$HOST_TUNE_SCRIPT" "$CPU_GOVERNOR" "$HUGEPAGES_GIB"
+write_host_tune_script "$HOST_TUNE_SCRIPT" "$CPU_GOVERNOR" "$HUGEPAGES_GIB" "$TRANSPARENT_HUGEPAGES"
 cat > "/etc/systemd/system/$HOST_TUNE_UNIT" <<UNIT
 [Unit]
 Description=EraInfra host memory and CPU tuning
