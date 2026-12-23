@@ -94,7 +94,6 @@ type MachineRole = "worker" | "node";
 
 function MachinesPage() {
   const machines = useQuery(api.machines.list);
-  const attempts = useQuery(api.attempts.list);
   const profiles = useQuery(api.profiles.list);
   const activity = useQuery(api.profiles.activity);
   const controllers = useQuery(api.profiles.controllers);
@@ -376,7 +375,7 @@ function MachinesPage() {
         </Dialog>
       </PageHeader>
 
-      <FleetSummaryTiles machines={machines} attempts={attempts} />
+      <FleetSummaryTiles machines={machines} />
 
       <Card className="overflow-hidden">
         <CardHeader className="border-b">
@@ -599,7 +598,6 @@ function StatTile({
 }
 
 type MachineRowData = (typeof api.machines.list)["_returnType"][number];
-type AttemptSummary = (typeof api.attempts.list)["_returnType"][number];
 type ControllerRow = (typeof api.profiles.controllers)["_returnType"][number];
 
 const EMPTY_CONTROLLERS: ControllerRow[] = [];
@@ -689,19 +687,17 @@ function RegistrationFooterActions({
   );
 }
 
-function FleetSummaryTiles({
-  machines,
-  attempts,
-}: {
-  machines: MachineRowData[] | undefined;
-  attempts: AttemptSummary[] | undefined;
-}) {
+function FleetSummaryTiles({ machines }: { machines: MachineRowData[] | undefined }) {
   const now = useNow(15_000);
-  const summary = useMemo(() => {
-    const list = machines ?? [];
+  // Quantized to local midnight so 15 s clock ticks never re-subscribe `attempts.runsToday`.
+  const startOfTodayMs = useMemo(() => {
     const startOfToday = new Date(now);
     startOfToday.setHours(0, 0, 0, 0);
-    const startMs = startOfToday.getTime();
+    return startOfToday.getTime();
+  }, [now]);
+  const runsToday = useQuery(api.attempts.runsToday, { since: startOfTodayMs });
+  const summary = useMemo(() => {
+    const list = machines ?? [];
 
     let online = 0;
     let usedSlots = 0;
@@ -712,21 +708,13 @@ function FleetSummaryTiles({
       totalSlots += machine.maxSlots;
     }
 
-    let runsToday = 0;
-    if (attempts !== undefined) {
-      for (const attempt of attempts) {
-        if (attempt.createdAt >= startMs) runsToday += 1;
-      }
-    }
-
     return {
       online,
       totalMachines: list.length,
       usedSlots,
       totalSlots,
-      runsToday,
     };
-  }, [attempts, machines, now]);
+  }, [machines, now]);
 
   return (
     <div className="grid gap-3 sm:grid-cols-3">
@@ -747,7 +735,7 @@ function FleetSummaryTiles({
       />
       <StatTile
         label="Runs today"
-        value={attempts === undefined ? undefined : String(summary.runsToday)}
+        value={runsToday === undefined ? undefined : String(runsToday)}
         detail="Scale-set Attempts since midnight"
       />
     </div>
