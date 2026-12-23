@@ -349,9 +349,9 @@ func TestConnectConvexAppliesOnlyChangedRevisions(t *testing.T) {
 	a.heartbeat()
 	a.advance(0)
 	a.advance(3 * time.Second)
-	exposes := a.sidecar.Ops("expose")
-	if exposes != 1 {
-		t.Fatalf("first apply: %d", exposes)
+	reconciles := a.sidecar.Ops("reconcile")
+	if reconciles != 1 || a.sidecar.Ops("expose") != 0 || a.sidecar.Ops("set_fleet") != 0 {
+		t.Fatalf("first apply: reconcile=%d expose=%d set_fleet=%d", reconciles, a.sidecar.Ops("expose"), a.sidecar.Ops("set_fleet"))
 	}
 	for range 60 {
 		a.advance(time.Second)
@@ -360,8 +360,8 @@ func TestConnectConvexAppliesOnlyChangedRevisions(t *testing.T) {
 	if full != 1 || unchanged != 6 {
 		t.Fatalf("state polls: full=%d unchanged=%d", full, unchanged)
 	}
-	if a.sidecar.Ops("expose") != exposes || a.sidecar.Ops("set_fleet") != 1 {
-		t.Fatalf("an unchanged revision was applied: expose=%d set_fleet=%d", a.sidecar.Ops("expose"), a.sidecar.Ops("set_fleet"))
+	if a.sidecar.Ops("reconcile") != reconciles {
+		t.Fatalf("an unchanged revision was applied: reconcile=%d", a.sidecar.Ops("reconcile"))
 	}
 	f.link("cache", peer, a.credential, 6379, 16379)
 	a.advance(10 * time.Second)

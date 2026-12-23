@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,26 +16,42 @@ import (
 
 const testID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-func fakeClient(t *testing.T, handler func(map[string]any) any) *Client {
+func fakeClientRaw(t *testing.T, handler func(map[string]any) map[string]any) *Client {
 	t.Helper()
 	c := New("local-test")
+	t.Cleanup(func() { _ = c.Close() })
 	c.Dial = func(context.Context, string) (net.Conn, error) {
 		a, b := net.Pipe()
 		go func() {
 			defer func() { _ = b.Close() }()
-			// Read the whole line, as the sidecar does. A json.Decoder may stop at the closing brace
-			// and leave the newline unread, which blocks the client's write on a synchronous pipe.
-			line, err := bufio.NewReader(b).ReadBytes('\n')
-			var request map[string]any
-			if err != nil || json.Unmarshal(line, &request) != nil {
-				return
+			br := bufio.NewReader(b)
+			enc := json.NewEncoder(b)
+			for {
+				// Read the whole line, as the sidecar does. A json.Decoder may stop at the closing brace
+				// and leave the newline unread, which blocks the client's write on a synchronous pipe.
+				line, err := br.ReadBytes('\n')
+				var request map[string]any
+				if err != nil || json.Unmarshal(line, &request) != nil {
+					return
+				}
+				reply := handler(request)
+				reply["v"] = 1
+				reply["id"] = request["id"]
+				if enc.Encode(reply) != nil {
+					return
+				}
 			}
-			reply := map[string]any{"v": 1, "id": request["id"], "ok": true, "result": handler(request)}
-			_ = json.NewEncoder(b).Encode(reply)
 		}()
 		return a, nil
 	}
 	return c
+}
+
+func fakeClient(t *testing.T, handler func(map[string]any) any) *Client {
+	t.Helper()
+	return fakeClientRaw(t, func(request map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": handler(request)}
+	})
 }
 func testStatus() any {
 	return map[string]any{"endpoint_id": testID, "addr": Peer{ID: testID, RelayURLs: []string{}, DirectAddrs: []string{"127.0.0.1:9999"}}, "exposures": []ExposureStatus{}, "links": []LinkStatus{}}
@@ -160,13 +177,18 @@ func TestResponseBoundsVersionAndTokenRedaction(t *testing.T) {
 		})
 	}
 }
-func TestReconcileRevokesBeforeOpeningNewListeners(t *testing.T) {
+func TestReconcileUsesBatchAndValidatesBeforeCallingDaemon(t *testing.T) {
 	var ops []string
+	var lastReq map[string]any
 	c := fakeClient(t, func(r map[string]any) any {
 		op := r["op"].(string)
 		ops = append(ops, op)
 		if op == "status" {
 			return map[string]any{"endpoint_id": testID, "addr": Peer{ID: testID}, "exposures": []Exposure{{Name: "old"}}, "links": []Link{{Name: "old"}}}
+		}
+		if op == "reconcile" {
+			lastReq = r
+			return map[string]any{"changed": true}
 		}
 		return map[string]any{}
 	})
@@ -175,9 +197,21 @@ func TestReconcileRevokesBeforeOpeningNewListeners(t *testing.T) {
 	if _, err := r.Apply(t.Context(), d); err != nil {
 		t.Fatal(err)
 	}
-	want := "status unexpose unlink set_relays set_fleet expose link status"
+	want := "status reconcile status"
 	if strings.Join(ops, " ") != want {
-		t.Fatalf("order: %v", ops)
+		t.Fatalf("batch ops = %v, want %q", ops, want)
+	}
+	if _, ok := lastReq["relays"]; !ok {
+		t.Fatal("missing relays in batch reconcile")
+	}
+	if _, ok := lastReq["fleet"]; !ok {
+		t.Fatal("missing fleet in batch reconcile")
+	}
+	if _, ok := lastReq["exposures"]; !ok {
+		t.Fatal("missing exposures in batch reconcile")
+	}
+	if _, ok := lastReq["links"]; !ok {
+		t.Fatal("missing links in batch reconcile")
 	}
 	ops = nil
 	d.Exposures[0].Target = "192.168.1.10:5432"
@@ -186,6 +220,96 @@ func TestReconcileRevokesBeforeOpeningNewListeners(t *testing.T) {
 	}
 	if len(ops) != 0 {
 		t.Fatal("invalid desired state partially changed the daemon")
+	}
+}
+
+func TestReconcileFallsBackToV1RevokingBeforeOpeningNewListeners(t *testing.T) {
+	for _, errReply := range []struct {
+		name string
+		code string
+		msg  string
+	}{
+		{
+			name: "serde_unknown_variant",
+			code: "bad_request",
+			msg:  "unknown variant `reconcile`, expected one of `status`, `sign_challenge`, `set_fleet`, `set_relays`, `expose`, `unexpose`, `link`, `unlink`",
+		},
+		{
+			name: "unknown_op_code",
+			code: "unknown_op",
+			msg:  "reconcile not implemented",
+		},
+	} {
+		t.Run(errReply.name, func(t *testing.T) {
+			var ops []string
+			c := fakeClientRaw(t, func(r map[string]any) map[string]any {
+				op := r["op"].(string)
+				ops = append(ops, op)
+				if op == "reconcile" {
+					return map[string]any{"ok": false, "error": map[string]string{"code": errReply.code, "message": errReply.msg}}
+				}
+				if op == "status" {
+					return map[string]any{"ok": true, "result": map[string]any{"endpoint_id": testID, "addr": Peer{ID: testID}, "exposures": []Exposure{{Name: "old"}}, "links": []Link{{Name: "old"}}}}
+				}
+				return map[string]any{"ok": true, "result": map[string]any{"changed": true}}
+			})
+			r := Reconciler{Client: c}
+			d := Desired{V: 1, Exposures: []Exposure{{Name: "db", Target: "127.0.0.1:5432"}}, Links: []Link{{Name: "db", Peer: testID, Service: "db", Listen: "15432"}}}
+			if _, err := r.Apply(t.Context(), d); err != nil {
+				t.Fatal(err)
+			}
+			want := "status reconcile unexpose unlink set_relays set_fleet expose link status"
+			if strings.Join(ops, " ") != want {
+				t.Fatalf("fallback order: %v, want %q", ops, want)
+			}
+			// Second call must remember batchUnsupported and go straight to v1 without probing reconcile again.
+			ops = nil
+			d.Exposures = append(d.Exposures, Exposure{Name: "cache", Target: "127.0.0.1:6379"})
+			if _, err := r.Apply(t.Context(), d); err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(ops, "reconcile") {
+				t.Fatalf("retried unsupported reconcile on subsequent call: %v", ops)
+			}
+		})
+	}
+}
+
+func TestReconcileDoesNotFallbackOnRealError(t *testing.T) {
+	for _, tc := range []struct {
+		code string
+		msg  string
+	}{
+		{code: "listen_failed", msg: "cannot listen on 127.0.0.1:15432"},
+		{code: "bad_request", msg: "a link cannot point at this Node itself"},
+		{code: "invalid_target", msg: "target is not loopback"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			var ops []string
+			c := fakeClientRaw(t, func(r map[string]any) map[string]any {
+				op := r["op"].(string)
+				ops = append(ops, op)
+				if op == "status" {
+					return map[string]any{"ok": true, "result": testStatus()}
+				}
+				return map[string]any{"ok": false, "error": map[string]string{"code": tc.code, "message": tc.msg}}
+			})
+			r := Reconciler{Client: c}
+			d := Desired{V: 1, Exposures: []Exposure{{Name: "db", Target: "127.0.0.1:5432"}}}
+			err := func() error {
+				_, err := r.Apply(t.Context(), d)
+				return err
+			}()
+			if err == nil {
+				t.Fatal("expected reconcile error")
+			}
+			if strings.Contains(err.Error(), tc.msg) {
+				t.Fatalf("error leaked daemon message: %v", err)
+			}
+			if got := strings.Join(ops, " "); got != "status reconcile" {
+				t.Fatalf("ops = %q, want no v1 fallback", got)
+			}
+		})
 	}
 }
 func TestOutputIsBoundedEvenForAChattyChild(t *testing.T) {
@@ -392,6 +516,7 @@ func TestClientDrainsMultipleStalePooledConnsAndGuardsBufferedBytes(t *testing.T
 
 func TestReconcileSkipsUnchangedExposuresAndLinks(t *testing.T) {
 	var ops []string
+	var recReq map[string]any
 	var maxConn uint32 = 256
 	c := fakeClient(t, func(r map[string]any) any {
 		op := r["op"].(string)
@@ -409,8 +534,9 @@ func TestReconcileSkipsUnchangedExposuresAndLinks(t *testing.T) {
 					{Link: Link{Name: "api-db", Peer: testID, Service: "db", Listen: "127.0.0.1:15432", MaxConnections: &maxConn}, Bound: "127.0.0.1:15432"},
 				},
 			}
-		case "set_relays":
-			return map[string]bool{"changed": false}
+		case "reconcile":
+			recReq = r
+			return map[string]any{"changed": false}
 		default:
 			return map[string]bool{"changed": true}
 		}
@@ -429,9 +555,44 @@ func TestReconcileSkipsUnchangedExposuresAndLinks(t *testing.T) {
 	if _, err := r.Apply(t.Context(), d); err != nil {
 		t.Fatal(err)
 	}
-	want := "status set_relays set_fleet"
-	if strings.Join(ops, " ") != want {
-		t.Fatalf("no-op reconcile ops = %v, want %q", ops, want)
+	// First apply converges relays/fleet while omitting already-matching exposures and links,
+	// and skips the trailing status when the daemon reports changed=false.
+	if got := strings.Join(ops, " "); got != "status reconcile" {
+		t.Fatalf("first apply ops = %q, want %q", got, "status reconcile")
+	}
+	if _, hasExp := recReq["exposures"]; hasExp {
+		t.Fatalf("unchanged exposures were sent in reconcile: %v", recReq)
+	}
+	if _, hasLinks := recReq["links"]; hasLinks {
+		t.Fatalf("unchanged links were sent in reconcile: %v", recReq)
+	}
+
+	// Second apply with identical Desired and no drift does 0 mutating RPCs.
+	ops = nil
+	if _, err := r.Apply(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(ops, " "); got != "status" {
+		t.Fatalf("no-op poll ops = %q, want %q", got, "status")
+	}
+
+	// Partial update: changing only one exposure sends only exposures in reconcile.
+	ops = nil
+	recReq = nil
+	d.Exposures[1].AllowedPeers = []string{testID}
+	if _, err := r.Apply(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(ops, " "); got != "status reconcile" {
+		t.Fatalf("partial exposure update ops = %q, want %q", got, "status reconcile")
+	}
+	if _, hasExp := recReq["exposures"]; !hasExp {
+		t.Fatal("changed exposures missing from reconcile")
+	}
+	for _, omitted := range []string{"relays", "fleet", "links"} {
+		if _, ok := recReq[omitted]; ok {
+			t.Fatalf("unchanged %s unexpectedly sent in partial reconcile", omitted)
+		}
 	}
 }
 

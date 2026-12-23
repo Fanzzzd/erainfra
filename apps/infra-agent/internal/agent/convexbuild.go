@@ -2,7 +2,6 @@ package agent
 
 import (
 	"archive/tar"
-	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -17,10 +16,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/infra-agent/internal/rename"
+	"github.com/klauspost/compress/gzip"
 )
 
 // The build steps of the deploy pipeline when Convex coordinates it (connect-convex mode). They
@@ -201,6 +202,27 @@ func specCandidateIndex(name string) int {
 	return -1
 }
 
+var specGzipReaderPool sync.Pool
+
+func acquireSpecGzipReader(r io.Reader) (*gzip.Reader, error) {
+	if v := specGzipReaderPool.Get(); v != nil {
+		gz := v.(*gzip.Reader)
+		if err := gz.Reset(r); err != nil {
+			return nil, err
+		}
+		return gz, nil
+	}
+	return gzip.NewReader(r)
+}
+
+func releaseSpecGzipReader(gz *gzip.Reader) {
+	if gz == nil {
+		return
+	}
+	_ = gz.Close()
+	specGzipReaderPool.Put(gz)
+}
+
 // readSpecFromUpload stream-scans a gzipped tar upload in memory to extract the highest-precedence
 // spec file without writing the archive or extracting the tree to disk. It preserves path
 // confinement, symlink escape rejection, candidate precedence, and portless.* deprecation warnings.
@@ -210,7 +232,7 @@ func (b ConvexBuilder) readSpecFromUpload(ctx context.Context, r ShellRunner, sr
 		return "", err
 	}
 	lr := &uploadLimitReader{r: resp.Body, limit: MaxUploadBytes}
-	gz, err := gzip.NewReader(lr)
+	gz, err := acquireSpecGzipReader(lr)
 	if err != nil {
 		_ = resp.Body.Close()
 		if lr.tooLarge.Load() {
@@ -233,7 +255,7 @@ func (b ConvexBuilder) readSpecFromUpload(ctx context.Context, r ShellRunner, sr
 			break
 		}
 		if err != nil {
-			_ = gz.Close()
+			releaseSpecGzipReader(gz)
 			_ = resp.Body.Close()
 			if lr.tooLarge.Load() {
 				return "", errUploadTooLarge
@@ -253,7 +275,7 @@ func (b ConvexBuilder) readSpecFromUpload(ctx context.Context, r ShellRunner, sr
 			const maxReadSpec = 256 * 1024
 			data, err := io.ReadAll(io.LimitReader(tr, maxReadSpec+1))
 			if err != nil {
-				_ = gz.Close()
+				releaseSpecGzipReader(gz)
 				_ = resp.Body.Close()
 				if lr.tooLarge.Load() {
 					return "", errUploadTooLarge
@@ -268,7 +290,7 @@ func (b ConvexBuilder) readSpecFromUpload(ctx context.Context, r ShellRunner, sr
 			hasInRepoSymlink[idx] = false
 			if idx == 0 {
 				// Highest-precedence spec (erainfra.yaml) found; stop scanning early.
-				_ = gz.Close()
+				releaseSpecGzipReader(gz)
 				_ = resp.Body.Close()
 				return found[0], nil
 			}
@@ -288,7 +310,7 @@ func (b ConvexBuilder) readSpecFromUpload(ctx context.Context, r ShellRunner, sr
 			hasInRepoSymlink[idx] = false
 		}
 	}
-	_ = gz.Close()
+	releaseSpecGzipReader(gz)
 	_ = resp.Body.Close()
 	if lr.tooLarge.Load() {
 		return "", errUploadTooLarge

@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +69,64 @@ type Status struct {
 type Signature struct {
 	EndpointID string `json:"endpoint_id"`
 	Signature  string `json:"signature"`
+}
+
+// ReconcileRequest replaces any supplied sections atomically in one daemon call,
+// persisting state at most once. Nil pointers omit a section; non-nil empty
+// slices clear that section.
+type ReconcileRequest struct {
+	Relays    *Relays     `json:"relays,omitempty"`
+	Fleet     *[]Peer     `json:"fleet,omitempty"`
+	Exposures *[]Exposure `json:"exposures,omitempty"`
+	Links     *[]Link     `json:"links,omitempty"`
+}
+
+// ReconcileResult reports what a batch reconcile call changed.
+type ReconcileResult struct {
+	Changed          bool              `json:"changed"`
+	RelaysChanged    bool              `json:"relays_changed"`
+	FleetChanged     bool              `json:"fleet_changed"`
+	ExposuresChanged int               `json:"exposures_changed"`
+	LinksChanged     int               `json:"links_changed"`
+	Links            map[string]string `json:"links"`
+}
+
+type rpcError struct {
+	op        string
+	code      string
+	unknownOp bool
+}
+
+func (e *rpcError) Error() string {
+	// Do not surface arbitrary response text: it can contain a token echoed by a relay.
+	switch e.code {
+	case "bad_request", "unsupported_version", "invalid_target", "listen_failed", "endpoint_failed", "shutting_down":
+		return fmt.Sprintf("mesh %s refused (%s)", e.op, e.code)
+	default:
+		return fmt.Sprintf("mesh %s refused", e.op)
+	}
+}
+
+func isUnknownOp(err error) bool {
+	var re *rpcError
+	return errors.As(err, &re) && re.unknownOp
+}
+
+func isUnknownOpReply(op, code, msg string) bool {
+	switch code {
+	case "unknown_op", "unsupported_op", "unsupported_operation":
+		return true
+	case "bad_request":
+		// Older erainfra-mesh daemons deserialize Request via serde's tagged enum and report
+		// `unknown variant \`<op>\`, expected one of ...` under bad_request. Never expose msg.
+		lower := strings.ToLower(msg)
+		return strings.Contains(lower, "unknown variant `"+strings.ToLower(op)+"`") ||
+			strings.Contains(lower, "unknown op") ||
+			strings.Contains(lower, "unsupported op") ||
+			strings.Contains(lower, "unknown operation")
+	default:
+		return false
+	}
 }
 
 type pooledConn struct {
@@ -272,19 +332,18 @@ func (c *Client) call(ctx context.Context, op string, req rpcRequest, out any) e
 		OK     bool            `json:"ok"`
 		Result json.RawMessage `json:"result"`
 		Error  struct {
-			Code string `json:"code"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(line, &reply) != nil || reply.V != 1 || reply.ID != id {
 		return errors.New("invalid mesh v1 response")
 	}
 	if !reply.OK {
-		// Do not surface arbitrary response text: it can contain a token echoed by a relay.
-		switch reply.Error.Code {
-		case "bad_request", "unsupported_version", "invalid_target", "listen_failed", "endpoint_failed", "shutting_down":
-			return fmt.Errorf("mesh %s refused (%s)", op, reply.Error.Code)
-		default:
-			return fmt.Errorf("mesh %s refused", op)
+		return &rpcError{
+			op:        op,
+			code:      reply.Error.Code,
+			unknownOp: isUnknownOpReply(op, reply.Error.Code, reply.Error.Message),
 		}
 	}
 	if out != nil && json.Unmarshal(reply.Result, out) != nil {
@@ -371,6 +430,58 @@ func (c *Client) Unlink(ctx context.Context, name string) error {
 		rpcHeader
 		Name string `json:"name"`
 	}{Name: name}, nil)
+}
+func (c *Client) Reconcile(ctx context.Context, req ReconcileRequest) (ReconcileResult, error) {
+	var wire ReconcileRequest
+	if req.Relays != nil {
+		r := *req.Relays
+		if r.List == nil {
+			r.List = []Relay{}
+		} else {
+			r.List = slices.Clone(r.List)
+		}
+		wire.Relays = &r
+	}
+	if req.Fleet != nil {
+		peers := make([]Peer, len(*req.Fleet))
+		for i, p := range *req.Fleet {
+			if p.RelayURLs == nil {
+				p.RelayURLs = []string{}
+			} else {
+				p.RelayURLs = slices.Clone(p.RelayURLs)
+			}
+			if p.DirectAddrs == nil {
+				p.DirectAddrs = []string{}
+			} else {
+				p.DirectAddrs = slices.Clone(p.DirectAddrs)
+			}
+			peers[i] = p
+		}
+		wire.Fleet = &peers
+	}
+	if req.Exposures != nil {
+		exps := make([]Exposure, len(*req.Exposures))
+		for i, e := range *req.Exposures {
+			if e.AllowedPeers == nil {
+				e.AllowedPeers = []string{}
+			} else {
+				e.AllowedPeers = slices.Clone(e.AllowedPeers)
+			}
+			exps[i] = e
+		}
+		wire.Exposures = &exps
+	}
+	if req.Links != nil {
+		links := make([]Link, len(*req.Links))
+		copy(links, *req.Links)
+		wire.Links = &links
+	}
+	var res ReconcileResult
+	err := c.call(ctx, "reconcile", &struct {
+		rpcHeader
+		ReconcileRequest
+	}{ReconcileRequest: wire}, &res)
+	return res, err
 }
 func (c *Client) SignChallenge(ctx context.Context, message string) (Signature, error) {
 	var s Signature

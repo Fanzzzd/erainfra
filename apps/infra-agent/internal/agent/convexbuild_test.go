@@ -362,3 +362,33 @@ func BenchmarkReadConvexSpecUpload(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkReadConvexSpecUploadFullScan(b *testing.B) {
+	// 500 files (~16 MiB uncompressed) with erainfra.yaml at the end so the full archive is gunzipped.
+	payload := strings.Repeat("export const value = '0123456789abcdef';\n", 800) // ~32.8 KiB per file
+	entries := make([]tar.Header, 0, 501)
+	bodies := make([]string, 0, 501)
+	for i := range 500 {
+		entries = append(entries, tar.Header{Name: fmt.Sprintf("src/pkg-%02d/file-%03d.ts", i%20, i)})
+		bodies = append(bodies, payload)
+	}
+	entries = append(entries, tar.Header{Name: "erainfra.yaml"})
+	bodies = append(bodies, "services:\n  web:\n    port: 3000\n")
+	archive := tarballOrdered(b, entries, bodies)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(archive)
+	}))
+	defer srv.Close()
+
+	builder := ConvexBuilder{AllowLoopbackHTTP: true}
+	runner := ShellRunner{OutputLimit: 16 * 1024}
+	src := ConvexSource{Kind: "upload", URL: srv.URL}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		spec, err := builder.ReadConvexSpec(context.Background(), runner, src)
+		if err != nil || !strings.Contains(spec, "port: 3000") {
+			b.Fatalf("spec = %q, %v", spec, err)
+		}
+	}
+}
