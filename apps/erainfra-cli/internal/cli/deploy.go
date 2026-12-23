@@ -3,7 +3,6 @@ package cli
 import (
 	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,7 +15,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/klauspost/compress/gzip"
 )
 
 // maxUploadBytes is the control plane's upload limit (pipeline.MAX_UPLOAD_BYTES).
@@ -54,6 +56,16 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return l.buf.Write(p)
 }
 
+var packGzipPool = sync.Pool{
+	New: func() any {
+		gz, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			panic(err)
+		}
+		return gz
+	},
+}
+
 // packSource archives a directory as a gzipped tarball. A git repository is packed with
 // `git archive HEAD`, exactly the committed tree, so .gitignore holds by construction; anything
 // uncommitted is left out and the operator is told. Any other directory is packed here, skipping
@@ -69,13 +81,18 @@ func packSource(ctx context.Context, a *App, dir string) ([]byte, error) {
 		}
 	}
 	out := limitedBuffer{max: maxUploadBytes}
-	gz, err := gzip.NewWriterLevel(&out, gzip.BestSpeed)
-	if err != nil {
-		return nil, err
-	}
+	gz := packGzipPool.Get().(*gzip.Writer)
+	gz.Reset(&out)
+	cleanClose := false
+	defer func() {
+		gz.Reset(io.Discard)
+		if cleanClose {
+			packGzipPool.Put(gz)
+		}
+	}()
 	tw := tar.NewWriter(gz)
 	copyBuf := make([]byte, 64*1024)
-	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -118,7 +135,9 @@ func packSource(ctx context.Context, a *App, dir string) ([]byte, error) {
 			if err != nil {
 				return err
 			}
-			_, err = io.CopyBuffer(tw, f, copyBuf)
+			// Hide os.File's WriteTo so io.CopyBuffer reuses copyBuf instead of allocating a
+			// fresh 32 KiB buffer per file inside os.genericWriteTo.
+			_, err = io.CopyBuffer(tw, struct{ io.Reader }{f}, copyBuf)
 			_ = f.Close()
 			if err != nil {
 				return err
@@ -135,6 +154,7 @@ func packSource(ctx context.Context, a *App, dir string) ([]byte, error) {
 	if err := gz.Close(); err != nil {
 		return nil, err
 	}
+	cleanClose = true
 	return out.buf.Bytes(), nil
 }
 

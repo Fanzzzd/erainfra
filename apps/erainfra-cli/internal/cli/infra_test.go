@@ -593,6 +593,70 @@ func BenchmarkJobsListTable10k(b *testing.B) {
 	}
 }
 
+func TestPackSourceWireCompatibilityAndLimits(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "node_modules", "pkg", "skip.js"), []byte("skip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "._apple"), []byte("skip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "erainfra.yaml"), []byte("services: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("erainfra.yaml", filepath.Join(dir, "link.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	app := &App{
+		Stderr:   io.Discard,
+		LookPath: func(string) (string, error) { return "", errors.New("no git") },
+	}
+	out, err := packSource(t.Context(), app, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify the klauspost/compress/gzip stream decompresses cleanly with stdlib compress/gzip.
+	gz, err := gzip.NewReader(bytes.NewReader(out))
+	if err != nil {
+		t.Fatalf("stdlib gzip.NewReader: %v", err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	got := map[string]tar.Header{}
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar.Next: %v", err)
+		}
+		got[hdr.Name] = *hdr
+	}
+	if _, ok := got["erainfra.yaml"]; !ok {
+		t.Fatalf("missing erainfra.yaml in archive: %v", got)
+	}
+	if hdr, ok := got["link.yaml"]; !ok || hdr.Typeflag != tar.TypeSymlink || hdr.Linkname != "erainfra.yaml" {
+		t.Fatalf("symlink not preserved as link: %+v", hdr)
+	}
+	for name := range got {
+		if strings.HasPrefix(name, "node_modules") || strings.Contains(name, "._apple") {
+			t.Fatalf("skipped entry appeared in archive: %s", name)
+		}
+	}
+
+	// Verify limitedBuffer enforces the upload cap deterministically.
+	lb := limitedBuffer{max: 16}
+	if _, err := lb.Write(make([]byte, 17)); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("limitedBuffer overflow err = %v", err)
+	}
+}
+
 func BenchmarkPackSource(b *testing.B) {
 	dir := b.TempDir()
 	content := bytes.Repeat([]byte("export const x = 'hello world';\n"), 200)
