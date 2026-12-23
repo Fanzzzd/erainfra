@@ -266,10 +266,12 @@ assert_contains "$sysctl_min_txt" 'net.netfilter.nf_conntrack_max = 524288' 'a h
 PROC_HIGH="$TMP_ROOT/proc-high"
 mkdir -p "$PROC_HIGH/net/ipv4" "$PROC_HIGH/vm"
 printf '1048576\n' > "$PROC_HIGH/vm/max_map_count"
-printf '8192\t262144\t67108864\n' > "$PROC_HIGH/net/ipv4/tcp_rmem"
+printf '8192\t262144\t33554432\n' > "$PROC_HIGH/net/ipv4/tcp_rmem"
+printf '2048\t262144\t6291456\n' > "$PROC_HIGH/net/ipv4/tcp_wmem"
 bash -c ". '$HELPERS'; write_host_tuning_sysctls '$TMP_ROOT/sysctl-high.conf' 0 0 '$PROC_HIGH'"
 assert_contains "$(cat "$TMP_ROOT/sysctl-high.conf")" 'vm.max_map_count = 1048576' 'tuning never lowers a limit'
-assert_contains "$(cat "$TMP_ROOT/sysctl-high.conf")" 'net.ipv4.tcp_rmem = 8192 262144 67108864' 'tuning never lowers a buffer triple'
+assert_contains "$(cat "$TMP_ROOT/sysctl-high.conf")" 'net.ipv4.tcp_rmem = 8192 262144 33554432' 'tuning never lowers a buffer minimum or default'
+assert_contains "$(cat "$TMP_ROOT/sysctl-high.conf")" 'net.ipv4.tcp_wmem = 4096 262144 33554432' 'tuning raises each number of a triple on its own'
 assert_not_contains "$modules_min_txt" 'tcp_bbr' 'modules conf omits tcp_bbr when unavailable'
 
 # 7. Dedicated block storage queue tuning (NVMe partitions deduplicated + SATA SSD + HDD).
@@ -456,7 +458,15 @@ case "$*" in
   'show -p EnvironmentFiles --value'*)
     echo "$UP_ROOT/etc/runner-center/runtime.env (ignore_errors=yes)"
     echo "$UP_ROOT/etc/runner-center/nft.env (ignore_errors=no)" ;;
-  'is-active --quiet runner-center-runtime.service') [ "$RUNTIME_ACTIVE" = 1 ] ;;
+  'is-active --quiet runner-center-runtime.service') [ "$(cat "$UP_ROOT/runtime-state")" = active ] ;;
+  'show -p ActiveState --value runner-center-runtime.service')
+    [ "$STATE_FAILS" = 0 ] || exit 1; cat "$UP_ROOT/runtime-state" ;;
+  'stop runner-center-runtime.service')
+    stops=$(cat "$UP_ROOT/stops" 2>/dev/null || echo 0); echo $((stops + 1)) > "$UP_ROOT/stops"
+    [ "$stops" != "$STOP_FAILS_AFTER" ] || exit 1
+    echo inactive > "$UP_ROOT/runtime-state" ;;
+  'start runner-center-runtime.service' | 'restart runner-center-runtime.service')
+    echo active > "$UP_ROOT/runtime-state" ;;
   '--user show -p LoadState'*) [ "$BUS_FAILS" = 0 ] || exit 1; echo loaded ;;
   '--user show -p ActiveState'*) cat "$UP_ROOT/agent-state" ;;
   '--user stop'*) echo inactive > "$UP_ROOT/agent-state" ;;
@@ -479,6 +489,7 @@ STUB
   printf '#!/usr/bin/env bash\n[ "$LOCKED" = 0 ]\n' > "$UP_BIN/flock"
   printf '#!/usr/bin/env bash\n:\n' > "$UP_BIN/sync"
   echo 'RC_NFT_BINARY=nft-pinned' > "$UP/etc/runner-center/nft.env"
+  echo active > "$UP/runtime-state"
   echo inactive > "$UP/agent-state"
   cat > "$UP_BIN/runuser" <<'STUB'
 #!/usr/bin/env bash
@@ -500,7 +511,7 @@ run_update() { # new runtime, then extra flags; reads the stubs' switches
   shift
   UP_STATUS=0
   [ "${AGENT_ACTIVE:-0}" = 0 ] || echo active > "$UP/agent-state"
-  UP_LOG="$UP/log" UP_ROOT="$UP" SHOW_FAILS=${SHOW_FAILS:-0} RUNTIME_ACTIVE=${RUNTIME_ACTIVE:-1} \
+  UP_LOG="$UP/log" UP_ROOT="$UP" SHOW_FAILS=${SHOW_FAILS:-0} STATE_FAILS=${STATE_FAILS:-0} STOP_FAILS_AFTER=${STOP_FAILS_AFTER:-never} \
     BUS_FAILS=${BUS_FAILS:-0} AGENT_START_FAILS=${AGENT_START_FAILS:-0} LOCKED=${LOCKED:-0} \
     RESTORE_FAILS=${RESTORE_FAILS:-0} GUESTS=${GUESTS:-0} NFT_REFUSES=${NFT_REFUSES:-0} \
     PATH="$UP_BIN:/usr/bin:/bin" bash "$UP/provision.sh" --update --runtime-binary "$binary" \
@@ -555,6 +566,12 @@ reset_update_host
 fake_runtime "$UP/new" 2.0.0
 run_update "$UP/new"
 refuses_untouched 'a running runtime with no Worker account' 'no --worker-user names the Agent'
+STATE_FAILS=1 run_update "$UP/new"
+refuses_untouched 'a runtime state systemd cannot report' 'is not confirmed stopped'
+echo activating > "$UP/runtime-state"
+run_update "$UP/new"
+refuses_untouched 'a starting runtime' 'is not confirmed stopped'
+echo active > "$UP/runtime-state"
 BUS_FAILS=1 AGENT_ACTIVE=1 run_update "$UP/new" --worker-user worker
 refuses_untouched 'an account whose Agent it cannot read' 'has no runner-center-agent.service'
 echo inactive > "$UP/agent-state"
@@ -571,7 +588,8 @@ refuses_untouched '--force-network-reload' 'takes no --force-network-reload'
 run_update "$UP/new" --uninstall
 refuses_untouched '--uninstall' 'cannot be combined'
 
-RUNTIME_ACTIVE=0 run_update "$UP/new"
+echo inactive > "$UP/runtime-state"
+run_update "$UP/new"
 assert_contains "$(cat "$UP/log")" 'systemctl start runner-center-runtime.service' \
   '--update accepts a runtime stopped by hand without a Worker account'
 
@@ -588,6 +606,11 @@ assert_eq "$UP_STATUS" 1 '--update fails when a rollback cannot finish'
 assert_contains "$(cat "$UP/out")" 'the rollback is incomplete' '--update reports an incomplete rollback'
 assert_eq "$(cat "$UP/agent-state")" 'inactive' '--update starts no Agent on a mixed install'
 assert_not_contains "$(tail -n 2 "$UP/log")" 'start runner-center-runtime' '--update starts no runtime on a mixed install'
+reset_update_host
+fake_runtime "$UP/new" 2.0.0 BROKEN
+AGENT_ACTIVE=1 STOP_FAILS_AFTER=1 run_update "$UP/new" --worker-user worker
+assert_eq "$(installed_release)" "$NEW_RELEASE" '--update replaces no file under a runtime that will not stop'
+assert_eq "$(cat "$UP/agent-state")" 'inactive' '--update keeps the Agent stopped when the rollback cannot stop the runtime'
 fake_runtime "$UP/broken" 3.0.0 BROKEN
 AGENT_ACTIVE=1 run_update "$UP/broken" --worker-user worker
 assert_eq "$(installed_release)" "$OLD_RELEASE" 'the next --update still rolls back to the last good release'

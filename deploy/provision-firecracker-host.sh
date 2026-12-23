@@ -340,19 +340,23 @@ emit_sysctl_if_present() {
 }
 
 # A limit is a floor: a host that already allows more keeps its own value, written
-# out so a rerun and a reboot keep it too. For a triple such as tcp_rmem the last
-# number decides.
+# out so a rerun and a reboot keep it too. Each number of a triple such as
+# tcp_rmem is its own floor.
 raise_sysctl_if_present() {
   local key=$1 value=$2 proc_sys=${3:-/proc/sys}
-  local path current
+  local path i
+  local -a wanted current
   path="$proc_sys/$(printf '%s' "$key" | tr '.' '/')"
   [ -r "$path" ] || return 0
-  current=$(tr -s '[:space:]' ' ' < "$path" | sed 's/^ //; s/ $//')
-  case "${current##* }" in
-    ''|*[!0-9]*) ;;
-    *) [ "${current##* }" -le "${value##* }" ] || value=$current ;;
-  esac
-  printf '%s = %s\n' "$key" "$value"
+  read -r -a wanted <<< "$value"
+  read -r -a current <<< "$(tr -s '[:space:]' ' ' < "$path")"
+  for i in "${!wanted[@]}"; do
+    case "${current[$i]:-}" in
+      ''|*[!0-9]*) ;;
+      *) [ "${current[$i]}" -le "${wanted[$i]}" ] || wanted[i]=${current[$i]} ;;
+    esac
+  done
+  printf '%s = %s\n' "$key" "${wanted[*]}"
 }
 
 write_host_forwarding_sysctls() {
@@ -639,14 +643,21 @@ start_worker_agent() {
   [ "$(worker_agent_state)" = active ]
 }
 
+# True only when systemd answers and says stopped; an error is not an answer.
+runtime_is_stopped() {
+  local state
+  state=$(systemctl show -p ActiveState --value "$RUNTIME_UNIT") || return 1
+  [ "$state" = inactive ] || [ "$state" = failed ]
+}
+
 # Ends with no Action Runner Agent able to start an Attempt and none running, or
 # fails. An empty process list alone proves nothing: an Agent still claiming can
 # start an Attempt a second later.
 drain_worker() {
   local state
   if [ -z "$WORKER_USER" ]; then
-    systemctl is-active --quiet "$RUNTIME_UNIT" &&
-      fail "$RUNTIME_UNIT is running and no --worker-user names the Agent to drain.
+    runtime_is_stopped ||
+      fail "$RUNTIME_UNIT is not confirmed stopped and no --worker-user names the Agent to drain.
 Pass --worker-user, or stop the Agent and then $RUNTIME_UNIT first."
     refuse_reload_under_running_guests
     return 0
@@ -716,13 +727,14 @@ runtime_is_ready() { # attempts
 # Called from a condition, where set -e does not apply, so every step is chained.
 restore_previous_runtime() {
   step 'Rolling back to the previous runtime'
-  if ! { { systemctl stop "$RUNTIME_UNIT" || true; } &&
+  systemctl stop "$RUNTIME_UNIT" || true
+  if ! { runtime_is_stopped &&
     install -o root -g root -m 0755 "$RC_PREVIOUS_DIR/runner-center-runtime" "$RC_LIB_DIR/runner-center-runtime" &&
     install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/$RUNTIME_UNIT" "/etc/systemd/system/$RUNTIME_UNIT" &&
     install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/conflist" "$CNI_CONFLIST" &&
     install -o root -g root -m 0644 "$RC_PREVIOUS_DIR/nftables.rc.conf" "$RC_ETC_DIR/nftables.rc.conf" &&
     systemctl daemon-reload; }; then
-    printf 'error: the rollback is incomplete, so the runtime and the Agent stay stopped.\n' >&2
+    printf 'error: the rollback is incomplete; the Agent stays stopped, and nothing starts the runtime.\n' >&2
     printf 'The previous files are in %s; fix the error above and rerun --update.\n' "$RC_PREVIOUS_DIR" >&2
     return 1
   fi
@@ -781,6 +793,7 @@ update_runtime() {
   fi
   UPDATE_ARMED=1
   systemctl stop "$RUNTIME_UNIT"
+  runtime_is_stopped || fail "$RUNTIME_UNIT is not confirmed stopped"
   mv -f "$new" "$RC_LIB_DIR/runner-center-runtime"
   install -o root -g root -m 0644 "$unit_source" "/etc/systemd/system/$RUNTIME_UNIT"
   install -o root -g root -m 0644 "$TMP_DIR/conflist" "$CNI_CONFLIST"
