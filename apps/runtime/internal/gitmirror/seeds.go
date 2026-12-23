@@ -70,7 +70,10 @@ func NewSeedClient(baseURL, token string, transport http.RoundTripper) (*SeedCli
 		return nil, errors.New("gitmirror: a runner token is required")
 	}
 	if transport == nil {
-		transport = http.DefaultTransport.(*http.Transport).Clone()
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConns = 64
+		tr.MaxIdleConnsPerHost = 64
+		transport = tr
 	}
 	return &SeedClient{
 		endpoint: strings.TrimSuffix(baseURL, "/") + seedPath,

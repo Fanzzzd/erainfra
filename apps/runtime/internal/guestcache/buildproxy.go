@@ -103,6 +103,9 @@ type buildProxy struct {
 	// readOnly is set by the first write the service refuses with 403: this
 	// job's facts do not grant write, and asking again changes nothing.
 	readOnly atomic.Bool
+	// downFlag mirrors !downUntil.IsZero() so healthy requests check cooldown
+	// and markUp with one atomic load instead of taking mu twice per request.
+	downFlag atomic.Bool
 
 	mu        sync.Mutex
 	downUntil time.Time
@@ -209,7 +212,8 @@ func buildTransport() *http.Transport {
 	// waits on it is a step the cache made slower.
 	transport.DialContext = (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	transport.TLSHandshakeTimeout = 5 * time.Second
-	transport.MaxIdleConnsPerHost = 32
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
 	return transport
 }
 
@@ -424,6 +428,9 @@ func (p *buildProxy) forward(r *http.Request, path string) (*http.Response, erro
 }
 
 func (p *buildProxy) down() bool {
+	if !p.downFlag.Load() {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.now().Before(p.downUntil)
@@ -433,6 +440,7 @@ func (p *buildProxy) markDown(err error) {
 	p.mu.Lock()
 	wasUp := p.downUntil.IsZero()
 	p.downUntil = p.now().Add(buildCooldown)
+	p.downFlag.Store(true)
 	p.mu.Unlock()
 	if wasUp {
 		p.logf("build cache proxy: the cache service is unreachable, builds run uncached until it answers: %v", err)
@@ -440,9 +448,13 @@ func (p *buildProxy) markDown(err error) {
 }
 
 func (p *buildProxy) markUp() {
+	if !p.downFlag.Load() {
+		return
+	}
 	p.mu.Lock()
 	wasDown := !p.downUntil.IsZero()
 	p.downUntil = time.Time{}
+	p.downFlag.Store(false)
 	p.mu.Unlock()
 	if wasDown {
 		p.logf("build cache proxy: the cache service answers again")
@@ -467,6 +479,13 @@ var hopHeaders = []string{
 	"Authorization", buildArchHeader,
 }
 
+var buildCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 128<<10)
+		return &buf
+	},
+}
+
 func copyResponse(w http.ResponseWriter, response *http.Response) {
 	for name, values := range response.Header {
 		for _, value := range values {
@@ -477,7 +496,9 @@ func copyResponse(w http.ResponseWriter, response *http.Response) {
 		w.Header().Del(name)
 	}
 	w.WriteHeader(response.StatusCode)
-	_, _ = io.Copy(w, response.Body)
+	bufp := buildCopyBufPool.Get().(*[]byte)
+	defer buildCopyBufPool.Put(bufp)
+	_, _ = io.CopyBuffer(w, response.Body, *bufp)
 }
 
 func writeJSONBody(w http.ResponseWriter, status int, body string) {

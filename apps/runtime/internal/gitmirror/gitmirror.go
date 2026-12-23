@@ -211,7 +211,8 @@ func Start(cfg Config) (*Service, error) {
 
 	target := *cfg.GitHub
 	github := &httputil.ReverseProxy{
-		Transport: cfg.Transport,
+		Transport:  cfg.Transport,
+		BufferPool: sharedGitBufPool,
 		// Pushes and packs stream; nothing is held in memory.
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -347,11 +348,29 @@ func (s *Service) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+type gitBufPool struct {
+	pool sync.Pool
+}
+
+func (p *gitBufPool) Get() []byte  { return *p.pool.Get().(*[]byte) }
+func (p *gitBufPool) Put(b []byte) { p.pool.Put(&b) }
+
+var sharedGitBufPool = &gitBufPool{
+	pool: sync.Pool{
+		New: func() any {
+			buf := make([]byte, 128<<10)
+			return &buf
+		},
+	},
+}
+
 // DirectTransport reaches GitHub without any proxy and passes bodies through
 // as they are: no Accept-Encoding added, nothing decoded.
 func DirectTransport() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DisableCompression = true
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
 	return transport
 }

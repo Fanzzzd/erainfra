@@ -159,5 +159,8 @@ func transportOrDefault(t http.RoundTripper) http.RoundTripper {
 	if t != nil {
 		return t
 	}
-	return http.DefaultTransport.(*http.Transport).Clone()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
+	return transport
 }
