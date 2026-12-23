@@ -2,10 +2,11 @@ import { api } from "@erainfra/backend/api";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "convex/react";
 import { ListX, Shuffle, Timer } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
+import { RelativeTime } from "@/components/relative-time";
 import { LiveBadge } from "@/components/status";
 import {
   formatTestDuration,
@@ -28,7 +29,6 @@ import {
 } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useNow } from "@/hooks/use-now";
-import { formatAbsoluteTime, formatRelativeTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/tests")({ component: TestsPage });
@@ -41,22 +41,46 @@ const views: Array<{ value: View; label: string }> = [
 ];
 
 const windows = [
-  { value: "1", label: "Last 24 hours" },
-  { value: "7", label: "Last 7 days" },
-  { value: "30", label: "Last 30 days" },
+  { value: "1", label: "Last 24 hours", bucketMs: 15 * 60_000 },
+  { value: "7", label: "Last 7 days", bucketMs: 60 * 60_000 },
+  { value: "30", label: "Last 30 days", bucketMs: 60 * 60_000 },
 ] as const;
 
 const DAY_MS = 86_400_000;
 
+/**
+ * Retains the last settled result for the same user-selected filter key (`repository` + `days`)
+ * so periodic `since` bucket rollovers never flash loading skeletons over an open tab.
+ */
+function useKeepPreviousForKey<T>(value: T | undefined, scopeKey: string): T | undefined {
+  const [previous, setPrevious] = useState<{ scopeKey: string; value: T } | undefined>(() =>
+    value === undefined ? undefined : { scopeKey, value },
+  );
+
+  if (value !== undefined && (previous?.scopeKey !== scopeKey || previous.value !== value)) {
+    setPrevious({ scopeKey, value });
+  }
+
+  if (value !== undefined) return value;
+  return previous?.scopeKey === scopeKey ? previous.value : undefined;
+}
+
 function TestsPage() {
-  const now = useNow();
   const [view, setView] = useState<View>("failures");
   const [repository, setRepository] = useState<string>("");
   const [days, setDays] = useState<string>("7");
-  // The window is rounded to the minute so the query arguments, and with them the subscription,
-  // do not change on every tick of the clock.
-  const since = Math.floor((now - Number(days) * DAY_MS) / 60_000) * 60_000;
-  const filter = { ...(repository === "" ? {} : { repository }), since };
+
+  const windowSpec = windows.find((item) => item.value === days) ?? windows[1];
+  // Quantize `since` to 15 min (24 h) or 1 h (7 d / 30 d) so subscriptions do not tear down and
+  // re-scan up to 2,000 test cases every minute.
+  const bucketNow = useNow(windowSpec.bucketMs);
+  const since =
+    Math.floor((bucketNow - Number(days) * DAY_MS) / windowSpec.bucketMs) * windowSpec.bucketMs;
+  const scopeKey = `${repository}\u0000${days}`;
+  const filter = useMemo(
+    () => ({ ...(repository === "" ? {} : { repository }), since }),
+    [repository, since],
+  );
   const repositories = useQuery(api.testReports.repositories, {});
 
   return (
@@ -105,9 +129,9 @@ function TestsPage() {
         </select>
       </div>
 
-      {view === "failures" && <FailuresView filter={filter} now={now} />}
-      {view === "flaky" && <FlakyView filter={filter} now={now} />}
-      {view === "slowest" && <SlowestView filter={filter} now={now} />}
+      {view === "failures" && <FailuresView filter={filter} scopeKey={scopeKey} />}
+      {view === "flaky" && <FlakyView filter={filter} scopeKey={scopeKey} />}
+      {view === "slowest" && <SlowestView filter={filter} scopeKey={scopeKey} />}
     </div>
   );
 }
@@ -124,8 +148,9 @@ function Loading() {
   );
 }
 
-function FailuresView({ filter, now }: { filter: Filter; now: number }) {
-  const runs = useQuery(api.testReports.runs, { ...filter, failedOnly: true, limit: 50 });
+function FailuresView({ filter, scopeKey }: { filter: Filter; scopeKey: string }) {
+  const liveRuns = useQuery(api.testReports.runs, { ...filter, failedOnly: true, limit: 50 });
+  const runs = useKeepPreviousForKey(liveRuns, scopeKey);
   if (runs === undefined) return <Loading />;
   if (runs.length === 0) {
     return (
@@ -157,9 +182,7 @@ function FailuresView({ filter, now }: { filter: Filter; now: number }) {
               </p>
             </div>
             <div className="flex items-center gap-3 text-xs text-muted-foreground">
-              <span title={formatAbsoluteTime(run.recordedAt)}>
-                {formatRelativeTime(run.recordedAt, now)}
-              </span>
+              <RelativeTime timestamp={run.recordedAt} />
               <Link
                 to="/attempts/$attemptId"
                 params={{ attemptId: run.attemptId }}
@@ -176,8 +199,9 @@ function FailuresView({ filter, now }: { filter: Filter; now: number }) {
   );
 }
 
-function FlakyView({ filter, now }: { filter: Filter; now: number }) {
-  const rows = useQuery(api.testReports.flaky, { ...filter, limit: 100 });
+function FlakyView({ filter, scopeKey }: { filter: Filter; scopeKey: string }) {
+  const liveRows = useQuery(api.testReports.flaky, { ...filter, limit: 100 });
+  const rows = useKeepPreviousForKey(liveRows, scopeKey);
   if (rows === undefined) return <Loading />;
   if (rows.length === 0) {
     return (
@@ -219,9 +243,7 @@ function FlakyView({ filter, now }: { filter: Filter; now: number }) {
                 </Badge>
               </TableCell>
               <TableCell className="text-xs text-muted-foreground">
-                <span title={formatAbsoluteTime(row.lastSeenAt)}>
-                  {formatRelativeTime(row.lastSeenAt, now)}
-                </span>
+                <RelativeTime timestamp={row.lastSeenAt} />
                 {row.attemptIds[0] !== undefined && (
                   <Link
                     to="/attempts/$attemptId"
@@ -240,8 +262,9 @@ function FlakyView({ filter, now }: { filter: Filter; now: number }) {
   );
 }
 
-function SlowestView({ filter, now }: { filter: Filter; now: number }) {
-  const rows = useQuery(api.testReports.slowest, { ...filter, limit: 50 });
+function SlowestView({ filter, scopeKey }: { filter: Filter; scopeKey: string }) {
+  const liveRows = useQuery(api.testReports.slowest, { ...filter, limit: 50 });
+  const rows = useKeepPreviousForKey(liveRows, scopeKey);
   if (rows === undefined) return <Loading />;
   if (rows.length === 0) {
     return (
@@ -284,7 +307,7 @@ function SlowestView({ filter, now }: { filter: Filter; now: number }) {
               </TableCell>
               <TableCell className="text-right text-xs tabular-nums">{row.runs}</TableCell>
               <TableCell className="text-xs text-muted-foreground">
-                {formatRelativeTime(row.lastSeenAt, now)}
+                <RelativeTime timestamp={row.lastSeenAt} showTitle={false} />
               </TableCell>
             </TableRow>
           ))}

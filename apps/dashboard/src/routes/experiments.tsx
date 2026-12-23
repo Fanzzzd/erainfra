@@ -1,11 +1,13 @@
 import { api } from "@erainfra/backend/api";
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { FlaskConical, Square } from "lucide-react";
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, memo, useCallback, useId, useMemo, useState } from "react";
 
 import { EmptyState } from "@/components/empty-state";
 import { PageHeader } from "@/components/page-header";
+import { LiveDuration, RelativeTime } from "@/components/relative-time";
 import { LiveBadge } from "@/components/status";
 import { TableRowsSkeleton } from "@/components/table-skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -23,13 +25,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useNow } from "@/hooks/use-now";
-import { formatDuration, formatRelativeTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/experiments")({ component: ExperimentsPage });
 
-type ExperimentState = "queued" | "preparing" | "running" | "completed" | "cancelled" | "failed";
+type ExperimentItem = FunctionReturnType<typeof api.experiments.list>[number];
+type ExperimentState = ExperimentItem["state"];
 
 function isLive(state: ExperimentState) {
   return state === "queued" || state === "preparing" || state === "running";
@@ -40,7 +41,6 @@ function ExperimentsPage() {
   const experiments = useQuery(api.experiments.list);
   const createExperiment = useMutation(api.experiments.create);
   const cancelExperiment = useMutation(api.experiments.cancel);
-  const now = useNow();
   const fieldId = useId();
   const [name, setName] = useState("");
   const [profile, setProfile] = useState("");
@@ -48,8 +48,11 @@ function ExperimentsPage() {
   const [timeoutSeconds, setTimeoutSeconds] = useState("900");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
-  const linuxProfiles =
-    profiles?.filter((item) => item.state === "active" && item.executor === "firecracker") ?? [];
+  const linuxProfiles = useMemo(
+    () =>
+      profiles?.filter((item) => item.state === "active" && item.executor === "firecracker") ?? [],
+    [profiles],
+  );
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -71,14 +74,17 @@ function ExperimentsPage() {
     }
   }
 
-  async function cancel(experimentId: Parameters<typeof cancelExperiment>[0]["experimentId"]) {
-    setError(undefined);
-    try {
-      await cancelExperiment({ experimentId });
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not cancel Experiment");
-    }
-  }
+  const cancel = useCallback(
+    async (experimentId: Parameters<typeof cancelExperiment>[0]["experimentId"]) => {
+      setError(undefined);
+      try {
+        await cancelExperiment({ experimentId });
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "Could not cancel Experiment");
+      }
+    },
+    [cancelExperiment],
+  );
 
   return (
     <div className="space-y-6">
@@ -207,83 +213,9 @@ function ExperimentsPage() {
                 </TableCell>
               </TableRow>
             ) : (
-              experiments.map((experiment) => {
-                const end = experiment.finishedAt ?? now;
-                return (
-                  <TableRow key={experiment._id}>
-                    <TableCell>
-                      <StateBadge state={experiment.state} />
-                      {experiment.exitCode !== undefined && (
-                        <p
-                          className={cn(
-                            "tabular-nums mt-1 text-[10px]",
-                            experiment.exitCode === 0
-                              ? "text-subtle-foreground"
-                              : "text-destructive",
-                          )}
-                        >
-                          exit {experiment.exitCode}
-                        </p>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <p className="text-xs font-medium text-secondary-foreground">
-                        {experiment.name}
-                      </p>
-                      <code
-                        className="mt-0.5 block max-w-[420px] truncate text-[10px] text-subtle-foreground"
-                        title={experiment.command.join(" ")}
-                      >
-                        {experiment.command.slice(2).join(" ")}
-                      </code>
-                      {experiment.lastError && (
-                        <p className="mt-0.5 break-words text-[10px] leading-4 text-destructive">
-                          <span className="sr-only">Last error: </span>
-                          {experiment.lastError}
-                        </p>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <code className="text-xs text-secondary-foreground">
-                        {experiment.profile}
-                      </code>
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">
-                      <span title={experiment.selectionReason}>
-                        {experiment.machineName ?? (
-                          <span className="text-subtle-foreground">Unassigned</span>
-                        )}
-                      </span>
-                    </TableCell>
-                    <TableCell className="tabular-nums text-xs text-muted-foreground">
-                      {experiment.startedAt === undefined
-                        ? `queued ${formatDuration(end - experiment.createdAt)}`
-                        : `ran ${formatDuration(end - experiment.startedAt)}`}
-                      <p className="mt-0.5 text-[10px] text-subtle-foreground">
-                        {formatRelativeTime(experiment.createdAt, now)}
-                      </p>
-                    </TableCell>
-                    <TableCell>
-                      {isLive(experiment.state) && (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              aria-label={`Cancel ${experiment.name}`}
-                              onClick={() => void cancel(experiment._id)}
-                            >
-                              <Square />
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent side="left">Cancel this Experiment</TooltipContent>
-                        </Tooltip>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                );
-              })
+              experiments.map((experiment) => (
+                <ExperimentRow key={experiment._id} experiment={experiment} onCancel={cancel} />
+              ))
             )}
           </TableBody>
         </Table>
@@ -291,6 +223,83 @@ function ExperimentsPage() {
     </div>
   );
 }
+
+const ExperimentRow = memo(function ExperimentRow({
+  experiment,
+  onCancel,
+}: {
+  experiment: ExperimentItem;
+  onCancel: (experimentId: ExperimentItem["_id"]) => Promise<void>;
+}) {
+  return (
+    <TableRow>
+      <TableCell>
+        <StateBadge state={experiment.state} />
+        {experiment.exitCode !== undefined && (
+          <p
+            className={cn(
+              "tabular-nums mt-1 text-[10px]",
+              experiment.exitCode === 0 ? "text-subtle-foreground" : "text-destructive",
+            )}
+          >
+            exit {experiment.exitCode}
+          </p>
+        )}
+      </TableCell>
+      <TableCell>
+        <p className="text-xs font-medium text-secondary-foreground">{experiment.name}</p>
+        <code
+          className="mt-0.5 block max-w-[420px] truncate text-[10px] text-subtle-foreground"
+          title={experiment.command.join(" ")}
+        >
+          {experiment.command.slice(2).join(" ")}
+        </code>
+        {experiment.lastError && (
+          <p className="mt-0.5 break-words text-[10px] leading-4 text-destructive">
+            <span className="sr-only">Last error: </span>
+            {experiment.lastError}
+          </p>
+        )}
+      </TableCell>
+      <TableCell>
+        <code className="text-xs text-secondary-foreground">{experiment.profile}</code>
+      </TableCell>
+      <TableCell className="text-xs text-muted-foreground">
+        <span title={experiment.selectionReason}>
+          {experiment.machineName ?? <span className="text-subtle-foreground">Unassigned</span>}
+        </span>
+      </TableCell>
+      <TableCell className="tabular-nums text-xs text-muted-foreground">
+        {experiment.startedAt === undefined ? (
+          <LiveDuration start={experiment.createdAt} end={experiment.finishedAt} prefix="queued " />
+        ) : (
+          <LiveDuration start={experiment.startedAt} end={experiment.finishedAt} prefix="ran " />
+        )}
+        <p className="mt-0.5 text-[10px] text-subtle-foreground">
+          <RelativeTime timestamp={experiment.createdAt} showTitle={false} />
+        </p>
+      </TableCell>
+      <TableCell>
+        {isLive(experiment.state) && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={`Cancel ${experiment.name}`}
+                onClick={() => void onCancel(experiment._id)}
+              >
+                <Square />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="left">Cancel this Experiment</TooltipContent>
+          </Tooltip>
+        )}
+      </TableCell>
+    </TableRow>
+  );
+});
 
 function StateBadge({ state }: { state: ExperimentState }) {
   const variant =

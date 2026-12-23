@@ -1,4 +1,4 @@
-import { useId, useState, type PointerEvent } from "react";
+import { memo, useCallback, useId, useMemo, useRef, useState, type PointerEvent } from "react";
 
 import { formatElapsed } from "@/lib/metrics";
 
@@ -22,6 +22,8 @@ export type ChartSeries = {
 const WIDTH = 640;
 const HEIGHT = 168;
 const PAD = { top: 10, right: 12, bottom: 22, left: 64 };
+const PLOT_WIDTH = WIDTH - PAD.left - PAD.right;
+const PLOT_HEIGHT = HEIGHT - PAD.top - PAD.bottom;
 
 /**
  * A round axis top at or above value. Byte measures round in binary units, so a 16 GiB limit
@@ -40,7 +42,151 @@ function niceCeiling(value: number, binary: boolean): number {
   return 10 * magnitude;
 }
 
-export function MetricChart({
+/** O(log N) lookup of the sorted bucket closest to `target` seconds. */
+function nearestBucket(seconds: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = seconds.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (seconds[mid] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(seconds[lo - 1] - target) < Math.abs(seconds[lo] - target)) {
+    return lo - 1;
+  }
+  return lo;
+}
+
+type PlotGeometry = {
+  span: number;
+  yMax: number;
+  baseline: number;
+  ticks: [number, number, number];
+  xTicks: [number, number, number];
+  areaPath: string | undefined;
+  line0Path: string | undefined;
+  line1Path: string | undefined;
+  refY: number | undefined;
+};
+
+function buildPath(
+  seconds: readonly number[],
+  values: ReadonlyArray<number | undefined>,
+  span: number,
+  yMax: number,
+): string {
+  const parts: string[] = [];
+  for (let index = 0; index < values.length; index += 1) {
+    const px = PAD.left + (seconds[index] / span) * PLOT_WIDTH;
+    const py = PAD.top + PLOT_HEIGHT - ((values[index] ?? 0) / yMax) * PLOT_HEIGHT;
+    parts.push(`${index === 0 ? "M" : "L"}${px},${py}`);
+  }
+  return parts.join(" ");
+}
+
+const StaticPlotLayers = memo(function StaticPlotLayers({
+  clipId,
+  geometry,
+  referenceLabel,
+  format,
+}: {
+  clipId: string;
+  geometry: PlotGeometry;
+  referenceLabel: string | undefined;
+  format: (value: number) => string;
+}) {
+  const { span, yMax, ticks, xTicks, areaPath, line0Path, line1Path, refY } = geometry;
+  const x = (second: number) => PAD.left + (second / span) * PLOT_WIDTH;
+  const y = (value: number) => PAD.top + PLOT_HEIGHT - (value / yMax) * PLOT_HEIGHT;
+
+  return (
+    <>
+      <defs>
+        <clipPath id={clipId}>
+          <rect x={PAD.left} y={PAD.top} width={PLOT_WIDTH} height={PLOT_HEIGHT} />
+        </clipPath>
+      </defs>
+      {ticks.map((tick) => (
+        <g key={tick}>
+          <line
+            x1={PAD.left}
+            x2={WIDTH - PAD.right}
+            y1={y(tick)}
+            y2={y(tick)}
+            stroke="var(--border)"
+            strokeWidth={1}
+          />
+          <text
+            x={PAD.left - 8}
+            y={y(tick)}
+            dy="0.32em"
+            textAnchor="end"
+            className="fill-subtle-foreground text-[10px] tabular-nums"
+          >
+            {format(tick)}
+          </text>
+        </g>
+      ))}
+      {xTicks.map((second, index) => (
+        <text
+          key={second}
+          x={x(second)}
+          y={HEIGHT - 6}
+          textAnchor={index === 0 ? "start" : index === 2 ? "end" : "middle"}
+          className="fill-subtle-foreground text-[10px] tabular-nums"
+        >
+          {formatElapsed(second)}
+        </text>
+      ))}
+      <g clipPath={`url(#${clipId})`}>
+        {areaPath !== undefined && line0Path !== undefined && (
+          <>
+            <path d={areaPath} fill={SERIES_COLORS[0]} fillOpacity={0.22} />
+            <path
+              d={line0Path}
+              fill="none"
+              stroke={SERIES_COLORS[0]}
+              strokeWidth={2}
+              strokeLinejoin="round"
+            />
+          </>
+        )}
+        {line1Path !== undefined && (
+          <path
+            d={line1Path}
+            fill="none"
+            stroke={SERIES_COLORS[1]}
+            strokeWidth={2}
+            strokeLinejoin="round"
+          />
+        )}
+      </g>
+      {refY !== undefined && referenceLabel !== undefined && (
+        <g>
+          <line
+            x1={PAD.left}
+            x2={WIDTH - PAD.right}
+            y1={refY}
+            y2={refY}
+            stroke="var(--muted-foreground)"
+            strokeWidth={1}
+            strokeDasharray="4 4"
+          />
+          <text
+            x={WIDTH - PAD.right}
+            y={refY - 4}
+            textAnchor="end"
+            className="fill-muted-foreground text-[10px]"
+          >
+            {referenceLabel}
+          </text>
+        </g>
+      )}
+    </>
+  );
+});
+
+export const MetricChart = memo(function MetricChart({
   title,
   seconds,
   series,
@@ -58,37 +204,83 @@ export function MetricChart({
 }) {
   const clipId = useId();
   const [hover, setHover] = useState<number | undefined>(undefined);
-  const plotWidth = WIDTH - PAD.left - PAD.right;
-  const plotHeight = HEIGHT - PAD.top - PAD.bottom;
-  const last = seconds.length > 0 ? seconds[seconds.length - 1] : 0;
-  const span = Math.max(last, 1);
-  const peak = Math.max(
-    reference?.value ?? 0,
-    ...series.flatMap((line) => line.values.map((value) => value ?? 0)),
-  );
-  const yMax = niceCeiling(peak * 1.05, binary);
-  const x = (second: number) => PAD.left + (second / span) * plotWidth;
-  const y = (value: number) => PAD.top + plotHeight - (value / yMax) * plotHeight;
-  const baseline = y(0);
+  const rectRef = useRef<{ left: number; width: number } | undefined>(undefined);
 
-  const path = (values: Array<number | undefined>) =>
-    values
-      .map((value, index) => `${index === 0 ? "M" : "L"}${x(seconds[index])},${y(value ?? 0)}`)
-      .join(" ");
-
-  const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
-    if (seconds.length === 0) return;
-    const box = event.currentTarget.getBoundingClientRect();
-    const second =
-      ((((event.clientX - box.left) / box.width) * WIDTH - PAD.left) / plotWidth) * span;
-    let nearest = 0;
-    for (let index = 1; index < seconds.length; index += 1) {
-      if (Math.abs(seconds[index] - second) < Math.abs(seconds[nearest] - second)) nearest = index;
+  const geometry = useMemo<PlotGeometry>(() => {
+    const last = seconds.length > 0 ? seconds[seconds.length - 1] : 0;
+    const span = Math.max(last, 1);
+    let peak = reference?.value ?? 0;
+    for (const line of series) {
+      for (const value of line.values) {
+        if (value !== undefined && value > peak) peak = value;
+      }
     }
-    setHover(nearest);
-  };
+    const yMax = niceCeiling(peak * 1.05, binary);
+    const baseline = PAD.top + PLOT_HEIGHT;
 
-  const ticks = [0, yMax / 2, yMax];
+    let line0Path: string | undefined;
+    let areaPath: string | undefined;
+    if (series[0] !== undefined && seconds.length > 0) {
+      line0Path = buildPath(seconds, series[0].values, span, yMax);
+      const xFirst = PAD.left + (seconds[0] / span) * PLOT_WIDTH;
+      const xLast = PAD.left + (seconds[seconds.length - 1] / span) * PLOT_WIDTH;
+      areaPath = `${line0Path} L${xLast},${baseline} L${xFirst},${baseline} Z`;
+    }
+    const line1Path =
+      series[1] !== undefined && seconds.length > 0
+        ? buildPath(seconds, series[1].values, span, yMax)
+        : undefined;
+    const refY =
+      reference === undefined
+        ? undefined
+        : PAD.top + PLOT_HEIGHT - (reference.value / yMax) * PLOT_HEIGHT;
+
+    return {
+      span,
+      yMax,
+      baseline,
+      ticks: [0, yMax / 2, yMax],
+      xTicks: [0, span / 2, span],
+      areaPath,
+      line0Path,
+      line1Path,
+      refY,
+    };
+  }, [binary, reference, seconds, series]);
+
+  const onPointerEnter = useCallback((event: PointerEvent<SVGSVGElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    rectRef.current = { left: box.left, width: box.width };
+  }, []);
+
+  const onPointerMove = useCallback(
+    (event: PointerEvent<SVGSVGElement>) => {
+      if (seconds.length === 0) return;
+      let box = rectRef.current;
+      if (box === undefined || box.width <= 0) {
+        const measured = event.currentTarget.getBoundingClientRect();
+        box = { left: measured.left, width: measured.width };
+        rectRef.current = box;
+      }
+      const second =
+        ((((event.clientX - box.left) / box.width) * WIDTH - PAD.left) / PLOT_WIDTH) *
+        geometry.span;
+      const nearest = nearestBucket(seconds, second);
+      setHover((previous) => (previous === nearest ? previous : nearest));
+    },
+    [geometry.span, seconds],
+  );
+
+  const onPointerLeave = useCallback(() => {
+    rectRef.current = undefined;
+    setHover(undefined);
+  }, []);
+
+  const hoverX =
+    hover !== undefined && hover < seconds.length
+      ? PAD.left + (seconds[hover] / geometry.span) * PLOT_WIDTH
+      : undefined;
+
   return (
     <figure className="min-w-0 rounded-lg border border-border bg-card p-4">
       <figcaption className="flex flex-wrap items-baseline justify-between gap-2">
@@ -113,112 +305,34 @@ export function MetricChart({
           className="block h-auto w-full touch-none select-none"
           role="img"
           aria-label={`${title} over the Attempt`}
+          onPointerEnter={onPointerEnter}
           onPointerMove={onPointerMove}
-          onPointerLeave={() => setHover(undefined)}
+          onPointerLeave={onPointerLeave}
         >
-          <defs>
-            <clipPath id={clipId}>
-              <rect x={PAD.left} y={PAD.top} width={plotWidth} height={plotHeight} />
-            </clipPath>
-          </defs>
-          {ticks.map((tick) => (
-            <g key={tick}>
-              <line
-                x1={PAD.left}
-                x2={WIDTH - PAD.right}
-                y1={y(tick)}
-                y2={y(tick)}
-                stroke="var(--border)"
-                strokeWidth={1}
-              />
-              <text
-                x={PAD.left - 8}
-                y={y(tick)}
-                dy="0.32em"
-                textAnchor="end"
-                className="fill-subtle-foreground text-[10px] tabular-nums"
-              >
-                {format(tick)}
-              </text>
-            </g>
-          ))}
-          {[0, span / 2, span].map((second, index) => (
-            <text
-              key={second}
-              x={x(second)}
-              y={HEIGHT - 6}
-              textAnchor={index === 0 ? "start" : index === 2 ? "end" : "middle"}
-              className="fill-subtle-foreground text-[10px] tabular-nums"
-            >
-              {formatElapsed(second)}
-            </text>
-          ))}
-          <g clipPath={`url(#${clipId})`}>
-            {series[0] !== undefined && seconds.length > 0 && (
-              <>
-                <path
-                  d={`${path(series[0].values)} L${x(seconds[seconds.length - 1])},${baseline} L${x(seconds[0])},${baseline} Z`}
-                  fill={SERIES_COLORS[0]}
-                  fillOpacity={0.22}
-                />
-                <path
-                  d={path(series[0].values)}
-                  fill="none"
-                  stroke={SERIES_COLORS[0]}
-                  strokeWidth={2}
-                  strokeLinejoin="round"
-                />
-              </>
-            )}
-            {series[1] !== undefined && seconds.length > 0 && (
-              <path
-                d={path(series[1].values)}
-                fill="none"
-                stroke={SERIES_COLORS[1]}
-                strokeWidth={2}
-                strokeLinejoin="round"
-              />
-            )}
-          </g>
-          {reference !== undefined && (
-            <g>
-              <line
-                x1={PAD.left}
-                x2={WIDTH - PAD.right}
-                y1={y(reference.value)}
-                y2={y(reference.value)}
-                stroke="var(--muted-foreground)"
-                strokeWidth={1}
-                strokeDasharray="4 4"
-              />
-              <text
-                x={WIDTH - PAD.right}
-                y={y(reference.value) - 4}
-                textAnchor="end"
-                className="fill-muted-foreground text-[10px]"
-              >
-                {reference.label}
-              </text>
-            </g>
-          )}
-          {hover !== undefined && (
+          <StaticPlotLayers
+            clipId={clipId}
+            geometry={geometry}
+            referenceLabel={reference?.label}
+            format={format}
+          />
+          {hoverX !== undefined && (
             <line
-              x1={x(seconds[hover])}
-              x2={x(seconds[hover])}
+              x1={hoverX}
+              x2={hoverX}
               y1={PAD.top}
-              y2={baseline}
+              y2={geometry.baseline}
               stroke="var(--muted-foreground)"
               strokeWidth={1}
             />
           )}
         </svg>
-        {hover !== undefined && (
+        {hover !== undefined && hoverX !== undefined && (
           <div
             className="pointer-events-none absolute top-0 z-10 min-w-36 rounded-md border border-border bg-popover px-2.5 py-2 text-[11px] shadow-lg"
             style={
-              x(seconds[hover]) > WIDTH / 2
-                ? { right: `${(1 - (x(seconds[hover]) - 8) / WIDTH) * 100}%` }
-                : { left: `${((x(seconds[hover]) + 8) / WIDTH) * 100}%` }
+              hoverX > WIDTH / 2
+                ? { right: `${(1 - (hoverX - 8) / WIDTH) * 100}%` }
+                : { left: `${((hoverX + 8) / WIDTH) * 100}%` }
             }
           >
             <p className="mb-1 tabular-nums text-subtle-foreground">
@@ -241,4 +355,4 @@ export function MetricChart({
       </div>
     </figure>
   );
-}
+});

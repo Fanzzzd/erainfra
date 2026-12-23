@@ -5,6 +5,7 @@ import { Check, Clipboard, KeyRound } from "lucide-react";
 import { useId, useState } from "react";
 
 import { EmptyState } from "@/components/empty-state";
+import { RelativeTime } from "@/components/relative-time";
 import { TableRowsSkeleton } from "@/components/table-skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -22,9 +23,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { toast } from "@/components/ui/toast";
-import { useNow } from "@/hooks/use-now";
 import { convexSiteUrl } from "@/lib/convex-site";
-import { formatAbsoluteTime, formatRelativeTime } from "@/lib/time";
 
 type Scope = "read" | "admin" | "metrics";
 
@@ -55,7 +54,6 @@ export function ApiTokens() {
   const tokens = useQuery(api.apiTokens.list);
   const create = useMutation(api.apiTokens.create);
   const revoke = useMutation(api.apiTokens.revoke);
-  const now = useNow(30_000);
   const nameId = useId();
   const [name, setName] = useState("");
   const [scope, setScope] = useState<Scope>("read");
@@ -236,17 +234,16 @@ export function ApiTokens() {
                   <TableCell className="font-mono text-[11px] text-muted-foreground">
                     {token.hint}…
                   </TableCell>
-                  <TableCell
-                    className="text-xs text-muted-foreground"
-                    title={formatAbsoluteTime(token.createdAt)}
-                  >
-                    {formatRelativeTime(token.createdAt, now)}
+                  <TableCell className="text-xs text-muted-foreground">
+                    <RelativeTime timestamp={token.createdAt} />
                     {token.createdByEmail === undefined ? "" : ` by ${token.createdByEmail}`}
                   </TableCell>
                   <TableCell className="text-xs text-muted-foreground">
-                    {token.lastUsedAt === undefined
-                      ? "Never"
-                      : formatRelativeTime(token.lastUsedAt, now)}
+                    {token.lastUsedAt === undefined ? (
+                      "Never"
+                    ) : (
+                      <RelativeTime timestamp={token.lastUsedAt} showTitle={false} />
+                    )}
                   </TableCell>
                   <TableCell className="text-right">
                     {token.revokedAt === undefined ? (
@@ -259,8 +256,8 @@ export function ApiTokens() {
                         Revoke
                       </Button>
                     ) : (
-                      <Badge variant="outline" title={formatAbsoluteTime(token.revokedAt)}>
-                        revoked {formatRelativeTime(token.revokedAt, now)}
+                      <Badge variant="outline">
+                        <RelativeTime timestamp={token.revokedAt} prefix="revoked " />
                       </Badge>
                     )}
                   </TableCell>

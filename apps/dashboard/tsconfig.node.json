@@ -3,6 +3,7 @@
   "extends": "@erainfra/typescript-config/node.json",
   "compilerOptions": {
     "composite": true,
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.node.tsbuildinfo",
     "allowImportingTsExtensions": true
   },
   "include": ["vite.config.ts"]
