@@ -3,10 +3,11 @@ package server
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/cacheindex"
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/objectstore"
@@ -75,28 +76,23 @@ func isGitSeedVersion(version string) bool {
 // the entries of the one holding it now.
 func (s *Server) removeGitSeeds(ctx context.Context, claims cachetoken.Claims, scope string) error {
 	repository := claims.Repository
-	records, err := s.index.Entries(ctx, repository, cacheindex.Match{Prefix: gitSeedKeyPrefix, Ref: scope})
-	if err != nil {
-		return err
-	}
-	for _, record := range records {
+	_, err := s.index.RemoveMatching(ctx, repository, cacheindex.Match{
+		Prefix: gitSeedKeyPrefix,
+		Ref:    scope,
+	}, func(record cacheindex.Record) bool {
 		if !isGitSeedVersion(record.Version) {
-			continue
+			return false
 		}
 		if record.RepositoryID > claims.RepositoryID {
 			s.metrics.stalePurgesRefused.Add(1)
 			s.logger.Warn("left a newer repository's git seed in place; the saving job's repository gave this name up",
 				"repository", repository, "ref", scope, "repositoryId", claims.RepositoryID,
 				"seedRepositoryId", record.RepositoryID, "key", record.Key)
-			continue
+			return false
 		}
-		if _, err := s.index.Remove(ctx, repository, cacheindex.Match{
-			Key: record.Key, Version: record.Version, Ref: scope,
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+		return true
+	})
+	return err
 }
 
 // serveGitSeed answers the guest's git seed requests.
@@ -126,27 +122,51 @@ func (s *Server) gitSeedRead(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(headerGitSeedRepository, claims.Repository)
 
 	lookup, cancel := s.deadline(w, r, s.config.LookupTimeout)
-	// Writable tells the guest whether to build a seed, so a repository whose
-	// last seed was refused reads as not writable until the backoff passes.
+	// Run writability checks (refusal backoff + name-supersession) concurrently
+	// with the prefix-only seed lookup so gitSeedRead takes one RTT instead of
+	// chaining them serially.
 	writable := claims.CanWrite()
+	var (
+		refusedUntil time.Time
+		superseded   bool
+		entry        *cacheindex.Entry
+		lookupErr    error
+		wg           sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		entry, lookupErr = s.index.LookupPrefixUnchecked(lookup, claims, gitSeedKeyPrefix, gitSeedVersionFor(claims))
+	}()
 	if writable {
-		if until := s.gitSeedBackoff(lookup, claims); !until.IsZero() {
-			writable = false
-			w.Header().Set(headerGitSeedRefusedUntil, strconv.FormatInt(until.Unix(), 10))
-		}
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			refusedUntil = s.gitSeedBackoff(lookup, claims)
+		}()
+		go func() {
+			defer wg.Done()
+			// A job of a repository that gave the name up would build a seed
+			// the PUT refuses. An unreadable name record leaves the answer to
+			// the PUT.
+			if sup, err := s.index.Superseded(lookup, claims.Repository, claims.RepositoryID); err == nil && sup {
+				superseded = true
+			}
+		}()
 	}
-	if writable {
-		// A job of a repository that gave the name up would build a seed the
-		// PUT refuses. An unreadable name record leaves the answer to the PUT.
-		if superseded, err := s.index.Superseded(lookup, claims.Repository, claims.RepositoryID); err == nil && superseded {
-			writable = false
-		}
+	wg.Wait()
+	cancel()
+
+	if writable && !refusedUntil.IsZero() {
+		writable = false
+		w.Header().Set(headerGitSeedRefusedUntil, strconv.FormatInt(refusedUntil.Unix(), 10))
+	}
+	if writable && superseded {
+		writable = false
 	}
 	w.Header().Set(headerGitSeedWritable, strconv.FormatBool(writable))
-	entry, err := s.index.Lookup(lookup, claims, []string{gitSeedKeyPrefix}, gitSeedVersionFor(claims))
-	cancel()
-	if err != nil {
-		s.logger.Error("git seed lookup failed", "repository", claims.Repository, "error", err)
+	if lookupErr != nil {
+		s.logger.Error("git seed lookup failed", "repository", claims.Repository, "error", lookupErr)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"message": "cache store unavailable"})
 		return
 	}
@@ -160,6 +180,7 @@ func (s *Server) gitSeedRead(w http.ResponseWriter, r *http.Request) {
 	body, size, err := s.index.OpenBlob(ctx, entry.Blob)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
+			s.index.MarkDirty(claims.Repository)
 			writeJSON(w, http.StatusNotFound, map[string]string{"message": "no git seed for this repository"})
 			return
 		}
@@ -178,7 +199,7 @@ func (s *Server) gitSeedRead(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := io.Copy(w, body); err != nil {
+	if _, err := copyBuffered(w, body); err != nil {
 		s.logger.Warn("git seed download stopped early", "repository", claims.Repository, "error", err)
 	}
 }

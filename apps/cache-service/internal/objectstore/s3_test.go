@@ -302,3 +302,53 @@ func hexOf(raw []byte) string {
 	}
 	return string(out)
 }
+
+type testSliceReader struct {
+	data []byte
+}
+
+func (r *testSliceReader) Read(p []byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (r *testSliceReader) Slice(offset, length int64) io.Reader {
+	return bytes.NewReader(r.data[offset : offset+length])
+}
+
+func TestParallelMultipartUploadPreservesOrderAndUniformParts(t *testing.T) {
+	fake := fakes3.New()
+	defer fake.Close()
+	const partBytes = 5 << 20
+	store := newTestStore(t, fake, partBytes)
+
+	// Mix *io.SectionReader and SliceReader across part boundaries (3 parts of
+	// 5 MiB + a 2 MiB final part = 17 MiB).
+	partA := bytes.Repeat([]byte("A"), 7<<20)
+	partB := bytes.Repeat([]byte("B"), 6<<20)
+	partC := bytes.Repeat([]byte("C"), 4<<20)
+	want := append(append(append([]byte(nil), partA...), partB...), partC...)
+
+	upload, err := store.NewUpload(context.Background(), "blobs/parallel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.AddPart(context.Background(), io.NewSectionReader(bytes.NewReader(partA), 0, int64(len(partA))), int64(len(partA))); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.AddPart(context.Background(), &testSliceReader{data: partB}, int64(len(partB))); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.AddPart(context.Background(), io.NewSectionReader(bytes.NewReader(partC), 0, int64(len(partC))), int64(len(partC))); err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.Complete(context.Background()); err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	got, ok := fake.Object("erainfra-cache/v1/blobs/parallel")
+	if !ok {
+		t.Fatal("object was not written")
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("assembled %d bytes, want %d with exact byte order", len(got), len(want))
+	}
+}

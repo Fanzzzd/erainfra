@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/hex"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -66,7 +65,7 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, rest stri
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := io.Copy(w, body); err != nil {
+	if _, err := copyBuffered(w, body); err != nil {
 		s.logger.Warn("proxied download stopped early", "error", err)
 	}
 }

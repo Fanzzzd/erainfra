@@ -45,12 +45,14 @@ const maxFactsRecordBytes = 16 << 10
 // landed on another replica is seen at most this late.
 const unknownFactsMemo = 10 * time.Second
 
-// factsEntry is one runner's job facts and the moment they stop being usable.
-// The controller pushes them at JobStarted; every request that runner makes is
-// scoped from them until they expire.
+// factsEntry is one runner's job facts, their pre-computed scoped claims, and
+// the moment they stop being usable. The controller pushes them at JobStarted;
+// every request that runner makes reuses the cached claims until they expire.
 type factsEntry struct {
-	facts   cachetoken.JobFacts
-	expires time.Time
+	facts    cachetoken.JobFacts
+	claims   cachetoken.Claims
+	scopeErr error
+	expires  time.Time
 }
 
 // registerFactsRequest is the controller's JobStarted push: which runner, the
@@ -135,9 +137,10 @@ func parseFactsPush(body []byte) (string, cachetoken.JobFacts, time.Time, error)
 }
 
 func (s *Server) registerFacts(runner string, facts cachetoken.JobFacts, expires time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.facts[runner] = factsEntry{facts: facts, expires: expires}
+	claims, scopeErr := cachetoken.Scope(facts)
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	s.facts[runner] = factsEntry{facts: facts, claims: claims, scopeErr: scopeErr, expires: expires}
 	delete(s.unknown, runner)
 	delete(s.hints, runner)
 	close(s.factsArrived)
@@ -153,58 +156,58 @@ func (s *Server) registerFacts(runner string, facts cachetoken.JobFacts, expires
 // is only in the bucket, so the bucket is read once more when the wait ends.
 // It waits on the wall clock, like a socket deadline: the injected clock
 // decides what "expired" means, not how long a connection is held.
-func (s *Server) awaitFacts(ctx context.Context, runner string) (cachetoken.JobFacts, factsLookup) {
+func (s *Server) awaitFacts(ctx context.Context, runner string) (cachetoken.Claims, factsLookup, error) {
 	if s.config.FactsWait <= 0 {
-		return cachetoken.JobFacts{}, factsUnknown
+		return cachetoken.Claims{}, factsUnknown, nil
 	}
 	started := time.Now()
 	deadline := time.NewTimer(s.config.FactsWait)
 	defer deadline.Stop()
 	for {
-		s.mu.Lock()
+		s.factsMu.RLock()
 		arrived := s.factsArrived
 		_, known := s.facts[runner]
-		s.mu.Unlock()
+		s.factsMu.RUnlock()
 		if known {
 			// Either the push landed, or the facts were there and have
 			// expired, which no wait will change.
-			facts, lookup := s.lookupFacts(ctx, runner, s.now())
+			claims, lookup, scopeErr := s.lookupFacts(ctx, runner, s.now())
 			if lookup == factsFound && time.Since(started) > 100*time.Millisecond {
 				s.logger.Info("request waited for job facts", "runner", runner,
 					"waited", time.Since(started).Round(time.Millisecond).String())
 			}
-			return facts, lookup
+			return claims, lookup, scopeErr
 		}
 		select {
 		case <-arrived:
 		case <-ctx.Done():
-			return cachetoken.JobFacts{}, factsUnknown
+			return cachetoken.Claims{}, factsUnknown, nil
 		case <-deadline.C:
-			s.mu.Lock()
+			s.factsMu.Lock()
 			delete(s.unknown, runner)
-			s.mu.Unlock()
+			s.factsMu.Unlock()
 			return s.lookupFacts(ctx, runner, s.now())
 		}
 	}
 }
 
-// lookupFacts returns a runner's facts: from memory, or else from the bucket,
-// which is how a restarted service picks up the jobs that were running before
-// it. A missing entry is not an error here — the controller has not pushed yet,
-// or the job outlived its window — and the caller turns it into an unauthorized
-// answer.
-func (s *Server) lookupFacts(ctx context.Context, runner string, now time.Time) (cachetoken.JobFacts, factsLookup) {
-	s.mu.Lock()
+// lookupFacts returns a runner's scoped claims: from memory, or else from the
+// bucket, which is how a restarted service picks up the jobs that were running
+// before it. A missing entry is not an error here — the controller has not
+// pushed yet, or the job outlived its window — and the caller turns it into an
+// unauthorized answer.
+func (s *Server) lookupFacts(ctx context.Context, runner string, now time.Time) (cachetoken.Claims, factsLookup, error) {
+	s.factsMu.RLock()
 	entry, known := s.facts[runner]
 	unknownUntil, memoized := s.unknown[runner]
-	s.mu.Unlock()
+	s.factsMu.RUnlock()
 	switch {
 	case known && now.After(entry.expires):
-		return cachetoken.JobFacts{}, factsUnknown
+		return cachetoken.Claims{}, factsUnknown, nil
 	case known:
-		return entry.facts, factsFound
+		return entry.claims, factsFound, entry.scopeErr
 	case memoized && !now.After(unknownUntil):
-		return cachetoken.JobFacts{}, factsUnknown
+		return cachetoken.Claims{}, factsUnknown, nil
 	}
 
 	load, cancel := context.WithTimeout(ctx, s.config.LookupTimeout)
@@ -212,20 +215,21 @@ func (s *Server) lookupFacts(ctx context.Context, runner string, now time.Time) 
 	facts, expires, err := s.loadFacts(load, runner)
 	switch {
 	case errors.Is(err, objectstore.ErrNotFound):
-		s.mu.Lock()
+		s.factsMu.Lock()
 		s.unknown[runner] = now.Add(unknownFactsMemo)
-		s.mu.Unlock()
-		return cachetoken.JobFacts{}, factsUnknown
+		s.factsMu.Unlock()
+		return cachetoken.Claims{}, factsUnknown, nil
 	case err != nil:
 		s.logger.Warn("job facts could not be loaded from the store", "runner", runner, "error", err)
-		return cachetoken.JobFacts{}, factsUnreadable
+		return cachetoken.Claims{}, factsUnreadable, nil
 	case now.After(expires):
-		return cachetoken.JobFacts{}, factsUnknown
+		return cachetoken.Claims{}, factsUnknown, nil
 	}
 	s.registerFacts(runner, facts, expires)
 	s.metrics.factsLoaded.Add(1)
 	s.logger.Info("job facts loaded from the store", "runner", runner, "repository", facts.Repository)
-	return facts, factsFound
+	claims, scopeErr := cachetoken.Scope(facts)
+	return claims, factsFound, scopeErr
 }
 
 // persistFacts writes a verified push to the bucket.

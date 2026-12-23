@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/adminapi"
@@ -74,6 +75,11 @@ type Server struct {
 	mu           sync.Mutex
 	reservations map[int64]*reservation
 	sessions     map[string]*session
+
+	// factsMu guards the runner-facts read-through memo, unknown-runner memo,
+	// job hints and arrival broadcast channel independently of upload sessions
+	// so concurrent requests read facts under RLock without lock contention.
+	factsMu sync.RWMutex
 	// facts maps a runner name to the job facts the controller pushed for it.
 	// It is how a request's repository and permission are known, since a VM's
 	// repository is not known when it boots. It is a read-through memo of the
@@ -88,6 +94,10 @@ type Server struct {
 	// factsArrived is closed and replaced on every facts push, which wakes the
 	// requests waiting in awaitFacts.
 	factsArrived chan struct{}
+
+	// buildMemBytes tracks in-flight small build-cache bodies buffered in
+	// memory so burst PUTs stay within maxBuildMemBytes before spilling to disk.
+	buildMemBytes atomic.Int64
 
 	metrics metrics
 
@@ -202,6 +212,9 @@ func (s *Server) sweep() {
 					delete(s.sessions, id)
 				}
 			}
+			s.mu.Unlock()
+
+			s.factsMu.Lock()
 			for runner, entry := range s.facts {
 				if now.After(entry.expires) {
 					delete(s.facts, runner)
@@ -212,7 +225,7 @@ func (s *Server) sweep() {
 					delete(s.unknown, runner)
 				}
 			}
-			s.mu.Unlock()
+			s.factsMu.Unlock()
 		}
 	}
 }
@@ -284,9 +297,9 @@ func (s *Server) authenticate(r *http.Request) (cachetoken.Claims, bool) {
 		s.logger.Warn("cache runner token rejected", "path", r.URL.Path, "reason", err)
 		return cachetoken.Claims{}, false
 	}
-	facts, lookup := s.lookupFacts(r.Context(), runner.Runner, s.now())
+	claims, lookup, scopeErr := s.lookupFacts(r.Context(), runner.Runner, s.now())
 	if lookup == factsUnknown {
-		facts, lookup = s.awaitFacts(r.Context(), runner.Runner)
+		claims, lookup, scopeErr = s.awaitFacts(r.Context(), runner.Runner)
 	}
 	switch lookup {
 	case factsFound:
@@ -300,10 +313,9 @@ func (s *Server) authenticate(r *http.Request) (cachetoken.Claims, bool) {
 		s.logger.Warn("no job facts for runner", "runner", runner.Runner, "path", r.URL.Path)
 		return cachetoken.Claims{}, false
 	}
-	claims, err := cachetoken.Scope(facts)
-	if err != nil {
+	if scopeErr != nil {
 		s.metrics.refuse(refusedUnscopable)
-		s.logger.Warn("runner facts do not scope a cache", "runner", runner.Runner, "reason", err)
+		s.logger.Warn("runner facts do not scope a cache", "runner", runner.Runner, "reason", scopeErr)
 		return cachetoken.Claims{}, false
 	}
 	claims.Runner = runner.Runner

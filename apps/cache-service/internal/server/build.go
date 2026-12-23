@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -104,14 +105,34 @@ func (s *Server) buildClaims(r *http.Request, write bool, refuse func(status int
 	return claims, true
 }
 
-// findBuildEntry is a build-cache lookup. A store that fails or is slow is
-// answered as a miss, as a v1 restore is: the build runs, which is the cost of
-// a miss, and the log says why. The error it returns with a nil entry is only
-// for the caller's metric (missOrError).
+// findBuildEntry is a build-cache lookup that verifies the blob exists. Used
+// by HEAD and batch query endpoints that do not immediately open the blob.
+// A store that fails or is slow is answered as a miss, as a v1 restore is: the
+// build runs, which is the cost of a miss, and the log says why. The error it
+// returns with a nil entry is only for the caller's metric (missOrError).
 func (s *Server) findBuildEntry(w http.ResponseWriter, r *http.Request, claims cachetoken.Claims, key, version string) (*cacheindex.Entry, error) {
+	return s.findBuildEntryMode(w, r, claims, key, version, true)
+}
+
+// findBuildEntryForGet skips the extra blob HEAD because the caller streams
+// the blob immediately via streamBuildEntry, which turns ErrNotFound into a
+// miss and marks the repository dirty for sweep.
+func (s *Server) findBuildEntryForGet(w http.ResponseWriter, r *http.Request, claims cachetoken.Claims, key, version string) (*cacheindex.Entry, error) {
+	return s.findBuildEntryMode(w, r, claims, key, version, false)
+}
+
+func (s *Server) findBuildEntryMode(w http.ResponseWriter, r *http.Request, claims cachetoken.Claims, key, version string, verifyBlob bool) (*cacheindex.Entry, error) {
 	ctx, cancel := s.deadline(w, r, s.config.LookupTimeout)
 	defer cancel()
-	entry, err := s.index.LookupExact(ctx, claims, key, version)
+	var (
+		entry *cacheindex.Entry
+		err   error
+	)
+	if verifyBlob {
+		entry, err = s.index.LookupExact(ctx, claims, key, version)
+	} else {
+		entry, err = s.index.LookupExactUnchecked(ctx, claims, key, version)
+	}
 	if err != nil {
 		s.logger.Error("build cache lookup degraded to a miss", "repository", claims.Repository,
 			"key", key, "error", err)
@@ -137,6 +158,7 @@ func (s *Server) streamBuildEntry(w http.ResponseWriter, r *http.Request, entry 
 	body, size, err := s.index.OpenBlob(ctx, entry.Blob)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
+			s.index.MarkDirty(entry.Repository)
 			return false, nil
 		}
 		s.logger.Error("build cache download degraded to a miss", "blob", entry.Blob, "error", err)
@@ -151,7 +173,7 @@ func (s *Server) streamBuildEntry(w http.ResponseWriter, r *http.Request, entry 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
 	w.WriteHeader(http.StatusOK)
-	if _, err := io.Copy(w, body); err != nil {
+	if _, err := copyBuffered(w, body); err != nil {
 		s.logger.Warn("build cache download stopped early", "error", err)
 	}
 	return true, nil
@@ -173,10 +195,39 @@ const (
 	saveUnavailable
 )
 
-// saveBuildEntry spools a request body and publishes it as an entry in the
-// token's write scope. The body is spooled rather than streamed into the store
-// so a client that disconnects halfway leaves nothing behind, the same reason
-// v1 spools.
+// Small build-cache payloads (Go package outputs, small Turbo artifacts) are
+// buffered in memory up to a bounded global budget instead of creating and
+// unlinking a spool file per PUT. Larger payloads or bursts spill to disk.
+const (
+	maxInMemoryBuildBytes = 4 << 20
+	maxBuildMemBytes      = 64 << 20
+)
+
+func (s *Server) tryReserveBuildMem(size int64) bool {
+	if size <= 0 {
+		return true
+	}
+	for {
+		cur := s.buildMemBytes.Load()
+		if cur+size > maxBuildMemBytes {
+			return false
+		}
+		if s.buildMemBytes.CompareAndSwap(cur, cur+size) {
+			return true
+		}
+	}
+}
+
+func (s *Server) releaseBuildMem(size int64) {
+	if size > 0 {
+		s.buildMemBytes.Add(-size)
+	}
+}
+
+// saveBuildEntry buffers (in memory when small, or in a spool file when large)
+// a request body and publishes it as an entry in the token's write scope. The
+// body is buffered rather than streamed into the store so a client that
+// disconnects halfway leaves nothing behind, the same reason v1 spools.
 func (s *Server) saveBuildEntry(w http.ResponseWriter, r *http.Request, claims cachetoken.Claims, key, version string, attributes map[string]string) saveResult {
 	size := r.ContentLength
 	switch {
@@ -198,26 +249,40 @@ func (s *Server) saveBuildEntry(w http.ResponseWriter, r *http.Request, claims c
 		return saveExisted
 	}
 
-	name, err := randomHex(16)
-	if err != nil {
-		return saveUnavailable
-	}
-	held, err := newReservation(0, s.spoolPath("build-"+name), size, s.now().Add(s.config.TransferTimeout))
-	if err != nil {
-		s.logger.Error("build cache save could not open a spool file", "error", err)
-		return saveUnavailable
-	}
-	defer held.discard()
-	written, err := held.writeAt(r.Body, 0)
-	if errors.Is(err, ErrEntryTooLarge) {
-		return saveTooLarge
-	}
-	if err != nil || written != size {
-		return saveShortBody
-	}
-	spool, err := held.open()
-	if err != nil {
-		return saveUnavailable
+	var memBuf []byte
+	var held *reservation
+	if size <= maxInMemoryBuildBytes && s.tryReserveBuildMem(size) {
+		defer s.releaseBuildMem(size)
+		raw := make([]byte, size+1)
+		n, err := io.ReadFull(r.Body, raw)
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return saveShortBody
+		}
+		if int64(n) > size {
+			return saveTooLarge
+		}
+		if int64(n) != size {
+			return saveShortBody
+		}
+		memBuf = raw[:n]
+	} else {
+		name, err := randomHex(16)
+		if err != nil {
+			return saveUnavailable
+		}
+		held, err = newReservation(0, s.spoolPath("build-"+name), size, s.now().Add(s.config.TransferTimeout))
+		if err != nil {
+			s.logger.Error("build cache save could not open a spool file", "error", err)
+			return saveUnavailable
+		}
+		defer held.discard()
+		written, err := held.writeAt(r.Body, 0)
+		if errors.Is(err, ErrEntryTooLarge) {
+			return saveTooLarge
+		}
+		if err != nil || written != size {
+			return saveShortBody
+		}
 	}
 
 	blob, upload, err := s.index.NewBlob(ctx, claims.Repository)
@@ -225,16 +290,29 @@ func (s *Server) saveBuildEntry(w http.ResponseWriter, r *http.Request, claims c
 		s.logger.Error("build cache save could not start a store upload", "error", err)
 		return saveUnavailable
 	}
-	part := s.config.Store.PartBytes
-	if part <= 0 {
-		part = 32 << 20
-	}
-	for offset := int64(0); offset < size; offset += part {
-		length := min(part, size-offset)
-		if err := upload.AddPart(ctx, io.NewSectionReader(spool, offset, length), length); err != nil {
+	if held == nil {
+		if err := upload.AddPart(ctx, bytes.NewReader(memBuf), size); err != nil {
 			s.logger.Error("build cache save could not write a part", "error", err)
 			_ = upload.Abort(ctx)
 			return saveUnavailable
+		}
+	} else {
+		spool, err := held.open()
+		if err != nil {
+			_ = upload.Abort(ctx)
+			return saveUnavailable
+		}
+		part := s.config.Store.PartBytes
+		if part <= 0 {
+			part = 32 << 20
+		}
+		for offset := int64(0); offset < size; offset += part {
+			length := min(part, size-offset)
+			if err := upload.AddPart(ctx, io.NewSectionReader(spool, offset, length), length); err != nil {
+				s.logger.Error("build cache save could not write a part", "error", err)
+				_ = upload.Abort(ctx)
+				return saveUnavailable
+			}
 		}
 	}
 	if err := upload.Complete(ctx); err != nil {

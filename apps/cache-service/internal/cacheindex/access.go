@@ -43,6 +43,9 @@ func (i *Index) recordAccess(object string) {
 	log.pending[object] = struct{}{}
 }
 
+// flushAccessWorkers bounds concurrent access-marker PUTs during FlushAccess.
+const flushAccessWorkers = 16
+
 // FlushAccess writes an access marker for every entry restored since the last
 // flush. A marker that cannot be written is kept for the next flush.
 func (i *Index) FlushAccess(ctx context.Context) error {
@@ -56,22 +59,39 @@ func (i *Index) FlushAccess(ctx context.Context) error {
 	log.mu.Unlock()
 
 	var firstErr error
-	for object := range batch {
-		now := i.now()
-		err := i.store.PutBytes(ctx, accessRoot+object, "text/plain",
-			[]byte(now.UTC().Format(time.RFC3339)))
-		log.mu.Lock()
-		if err != nil {
-			if len(log.pending) < maxPendingAccess {
-				log.pending[object] = struct{}{}
-			}
-			if firstErr == nil {
-				firstErr = err
-			}
-		} else {
-			log.written[object] = now
+	if len(batch) > 0 {
+		jobs := make(chan string, len(batch))
+		for object := range batch {
+			jobs <- object
 		}
-		log.mu.Unlock()
+		close(jobs)
+
+		workers := min(len(batch), flushAccessWorkers)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for object := range jobs {
+					now := i.now()
+					err := i.store.PutBytes(ctx, accessRoot+object, "text/plain",
+						[]byte(now.UTC().Format(time.RFC3339)))
+					log.mu.Lock()
+					if err != nil {
+						if len(log.pending) < maxPendingAccess {
+							log.pending[object] = struct{}{}
+						}
+						if firstErr == nil {
+							firstErr = err
+						}
+					} else {
+						log.written[object] = now
+					}
+					log.mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
 	}
 
 	granularity := i.Retention.withDefaults().AccessGranularity

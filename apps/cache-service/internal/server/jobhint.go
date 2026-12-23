@@ -74,8 +74,8 @@ func (s *Server) serveJobHint(w http.ResponseWriter, r *http.Request) {
 		body.RunAttempt = 1
 	}
 	now := s.now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
 	if entry, known := s.facts[runner.Runner]; known && !now.After(entry.expires) {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -128,7 +128,7 @@ func (s *Server) serveAdminJobHints(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.now()
 	hints := []JobHint{}
-	s.mu.Lock()
+	s.factsMu.Lock()
 	for name, entry := range s.hints {
 		if now.After(entry.expires) {
 			delete(s.hints, name)
@@ -141,7 +141,7 @@ func (s *Server) serveAdminJobHints(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.mu.Unlock()
+	s.factsMu.Unlock()
 	sort.Slice(hints, func(i, j int) bool { return hints[i].Runner < hints[j].Runner })
 	writeJSON(w, http.StatusOK, map[string]any{"hints": hints})
 }

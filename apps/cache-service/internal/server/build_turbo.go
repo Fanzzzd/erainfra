@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/cacheindex"
 )
@@ -98,7 +99,15 @@ func (s *Server) turboArtifact(w http.ResponseWriter, r *http.Request, hash, ver
 		if !ok {
 			return
 		}
-		entry, err := s.findBuildEntry(w, r, claims, key, version)
+		var (
+			entry *cacheindex.Entry
+			err   error
+		)
+		if r.Method == http.MethodHead {
+			entry, err = s.findBuildEntry(w, r, claims, key, version)
+		} else {
+			entry, err = s.findBuildEntryForGet(w, r, claims, key, version)
+		}
 		if entry == nil {
 			s.metrics.build(buildTurbo, missOrError(err))
 			turboError(w, http.StatusNotFound, "not_found", "artifact not found")
@@ -176,6 +185,9 @@ type turboInfo struct {
 	Tag            string `json:"tag,omitempty"`
 }
 
+// turboQueryConcurrency bounds parallel lookups within one batch query.
+const turboQueryConcurrency = 16
+
 func (s *Server) turboQuery(w http.ResponseWriter, r *http.Request, version string, refuse func(int, string, string)) {
 	claims, ok := s.buildClaims(r, false, refuse)
 	if !ok {
@@ -193,18 +205,63 @@ func (s *Server) turboQuery(w http.ResponseWriter, r *http.Request, version stri
 			"at most "+strconv.Itoa(maxTurboQueryHashes)+" hashes per query")
 		return
 	}
+
+	ctx, cancel := s.deadline(w, r, s.config.LookupTimeout)
+	defer cancel()
+
+	type queryWork struct {
+		hash string
+		key  string
+	}
 	response := make(map[string]any, len(request.Hashes))
+	work := make([]queryWork, 0, len(request.Hashes))
+	seen := make(map[string]struct{}, len(request.Hashes))
 	for _, hash := range request.Hashes {
 		if !turboHashPattern.MatchString(hash) {
 			response[hash] = map[string]any{"error": map[string]string{"message": "an artifact hash is hex"}}
 			continue
 		}
-		entry, _ := s.findBuildEntry(w, r, claims, buildKey(buildTurbo, strings.ToLower(hash)), version)
-		if entry == nil {
-			response[hash] = nil
+		if _, dup := seen[hash]; dup {
 			continue
 		}
-		response[hash] = turboInfoOf(entry)
+		seen[hash] = struct{}{}
+		work = append(work, queryWork{hash: hash, key: buildKey(buildTurbo, strings.ToLower(hash))})
+	}
+
+	if len(work) > 0 {
+		entries := make([]*cacheindex.Entry, len(work))
+		jobs := make(chan int, len(work))
+		for idx := range work {
+			jobs <- idx
+		}
+		close(jobs)
+
+		workers := min(len(work), turboQueryConcurrency)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					entry, err := s.index.LookupExact(ctx, claims, work[idx].key, version)
+					if err != nil {
+						s.logger.Error("build cache lookup degraded to a miss", "repository", claims.Repository,
+							"key", work[idx].key, "error", err)
+						continue
+					}
+					entries[idx] = entry
+				}
+			}()
+		}
+		wg.Wait()
+
+		for idx, item := range work {
+			if entries[idx] == nil {
+				response[item.hash] = nil
+				continue
+			}
+			response[item.hash] = turboInfoOf(entries[idx])
+		}
 	}
 	writeJSON(w, http.StatusOK, response)
 }

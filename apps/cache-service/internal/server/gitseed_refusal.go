@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/objectstore"
@@ -157,28 +158,50 @@ func (s *Server) active(refusal gitSeedRefusal) time.Time {
 // the zero time when it should: the later of the repository-wide record and
 // the job's own ref's.
 func (s *Server) gitSeedBackoff(ctx context.Context, claims cachetoken.Claims) time.Time {
+	onDefault := onDefaultBranch(claims)
+	var (
+		repoRefusal gitSeedRefusal
+		repoOK      bool
+		ownRefusal  gitSeedRefusal
+		ownOK       bool
+		ownKey      string
+	)
+	if onDefault {
+		repoRefusal, repoOK = s.loadGitSeedRefusal(ctx, gitSeedRefusalKey(claims.Repository), claims)
+	} else {
+		ownKey = gitSeedRefKey(claims.Repository, claims.WriteScope())
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			repoRefusal, repoOK = s.loadGitSeedRefusal(ctx, gitSeedRefusalKey(claims.Repository), claims)
+		}()
+		go func() {
+			defer wg.Done()
+			ownRefusal, ownOK = s.loadGitSeedRefusal(ctx, ownKey, claims)
+		}()
+		wg.Wait()
+	}
+
 	var until time.Time
-	if refusal, ok := s.loadGitSeedRefusal(ctx, gitSeedRefusalKey(claims.Repository), claims); ok {
+	if repoOK {
 		// A record with no ref was written before refusals were scoped, by
 		// whichever job got there, so it may have been a length a pull request
 		// made up. It still holds the other refs back; the default branch
 		// builds once more and writes a record of its own, refusal or seed.
-		if refusal.Ref != "" || !onDefaultBranch(claims) {
-			until = s.active(refusal)
+		if repoRefusal.Ref != "" || !onDefault {
+			until = s.active(repoRefusal)
 		}
 	}
-	if !onDefaultBranch(claims) {
-		key := gitSeedRefKey(claims.Repository, claims.WriteScope())
-		if refusal, ok := s.loadGitSeedRefusal(ctx, key, claims); ok {
-			own := s.active(refusal)
-			if own.IsZero() && !s.now().Before(refusal.until()) {
-				// Expired: one ref's record would otherwise stay in the
-				// bucket after the branch is gone.
-				_ = s.store.Delete(ctx, key)
-			}
-			if own.After(until) {
-				until = own
-			}
+	if ownOK {
+		own := s.active(ownRefusal)
+		if own.IsZero() && !s.now().Before(ownRefusal.until()) {
+			// Expired: one ref's record would otherwise stay in the
+			// bucket after the branch is gone.
+			_ = s.store.Delete(ctx, ownKey)
+		}
+		if own.After(until) {
+			until = own
 		}
 	}
 	return until

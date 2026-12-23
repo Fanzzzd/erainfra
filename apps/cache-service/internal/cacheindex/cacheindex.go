@@ -113,6 +113,96 @@ func (i *Index) maxCandidates() int {
 	return defaultMaxCandidates
 }
 
+// maxLookupConcurrency bounds parallel scope/key probes within one lookup.
+const maxLookupConcurrency = 16
+
+type lookupProbe struct {
+	ref        string
+	encodedKey string
+	matches    func(savedKey string) bool
+}
+
+// runProbes evaluates probes concurrently while returning the exact same result
+// as checking them sequentially in slice order: the first probe with a hit wins
+// (even if a lower-priority probe errored), and an error is returned only once
+// every higher-priority probe has missed.
+func (i *Index) runProbes(
+	ctx context.Context,
+	claims cachetoken.Claims,
+	versionSeg, version string,
+	verifyBlob bool,
+	probes []lookupProbe,
+) (*Entry, error) {
+	if len(probes) == 0 || claims.RepositoryID <= 0 {
+		return nil, nil
+	}
+	if len(probes) == 1 {
+		p := probes[0]
+		return i.newest(ctx, claims, p.ref, versionSeg, p.encodedKey, version, p.matches, verifyBlob)
+	}
+
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type probeResult struct {
+		idx   int
+		entry *Entry
+		err   error
+	}
+	jobs := make(chan int, len(probes))
+	for idx := range probes {
+		jobs <- idx
+	}
+	close(jobs)
+
+	ch := make(chan probeResult, len(probes))
+	workers := min(len(probes), maxLookupConcurrency)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if err := probeCtx.Err(); err != nil {
+					ch <- probeResult{idx: idx, err: err}
+					continue
+				}
+				p := probes[idx]
+				entry, err := i.newest(probeCtx, claims, p.ref, versionSeg, p.encodedKey, version, p.matches, verifyBlob)
+				ch <- probeResult{idx: idx, entry: entry, err: err}
+			}
+		}()
+	}
+
+	type probeOutcome struct {
+		done  bool
+		entry *Entry
+		err   error
+	}
+	outcomes := make([]probeOutcome, len(probes))
+	next := 0
+	for range len(probes) {
+		res := <-ch
+		outcomes[res.idx] = probeOutcome{done: true, entry: res.entry, err: res.err}
+		for next < len(probes) && outcomes[next].done {
+			if outcomes[next].err != nil {
+				cancel()
+				wg.Wait()
+				return nil, outcomes[next].err
+			}
+			if outcomes[next].entry != nil {
+				winner := outcomes[next].entry
+				cancel()
+				wg.Wait()
+				return winner, nil
+			}
+			next++
+		}
+	}
+	wg.Wait()
+	return nil, nil
+}
+
 // Lookup resolves a restore. keys arrive in the client's order: v1 sends them
 // comma-separated in `keys`, v2 sends `key` followed by `restore_keys`.
 //
@@ -135,45 +225,68 @@ func (i *Index) maxCandidates() int {
 // shape, which is never a 404 (capture L001, L007).
 func (i *Index) Lookup(ctx context.Context, claims cachetoken.Claims, keys []string, version string) (*Entry, error) {
 	scopes := claims.ReadScopes()
-	if len(scopes) == 0 {
+	if len(scopes) == 0 || claims.RepositoryID <= 0 {
 		return nil, nil
 	}
-	versionSegment := versionSegment(version)
-
+	cleanKeys := make([]string, 0, len(keys))
 	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
+		if key = strings.TrimSpace(key); key != "" {
+			cleanKeys = append(cleanKeys, key)
 		}
-		exact := func(saved string) bool { return saved == key }
-		// Exact first. The metadata object's name is the key's name followed by
-		// a dot, and a key name never contains a dot, so this prefix cannot
-		// reach a longer key by accident.
+	}
+	if len(cleanKeys) == 0 {
+		return nil, nil
+	}
+	verSeg := versionSegment(version)
+
+	// Fast path: probe the primary key's exact match across all scopes first so
+	// warm primary-key hits pay only len(scopes) listings instead of fanning out
+	// over every restore key.
+	firstKey := cleanKeys[0]
+	firstExact := func(saved string) bool { return saved == firstKey }
+	firstExactName := keyName(firstKey) + "."
+	primaryProbes := make([]lookupProbe, len(scopes))
+	for idx, ref := range scopes {
+		primaryProbes[idx] = lookupProbe{ref: ref, encodedKey: firstExactName, matches: firstExact}
+	}
+	entry, err := i.runProbes(ctx, claims, verSeg, version, true, primaryProbes)
+	if err != nil {
+		return nil, err
+	}
+	if entry != nil {
+		i.recordAccess(entry.Object)
+		return entry, nil
+	}
+
+	// Primary exact missed: evaluate the primary prefix and all fallback keys in
+	// parallel while keeping strict key-major, exact-before-prefix, scope-minor
+	// precedence.
+	fallbackProbes := make([]lookupProbe, 0, (len(cleanKeys)*2-1)*len(scopes))
+	firstPrefix := func(saved string) bool { return strings.HasPrefix(saved, firstKey) }
+	firstPrefixName := keyPrefixName(firstKey)
+	for _, ref := range scopes {
+		fallbackProbes = append(fallbackProbes, lookupProbe{ref: ref, encodedKey: firstPrefixName, matches: firstPrefix})
+	}
+	for _, key := range cleanKeys[1:] {
+		k := key
+		exact := func(saved string) bool { return saved == k }
+		exactName := keyName(k) + "."
 		for _, ref := range scopes {
-			entry, err := i.newest(ctx, claims, ref, versionSegment, keyName(key)+".", version, exact)
-			if err != nil {
-				return nil, err
-			}
-			if entry != nil {
-				i.recordAccess(entry.Object)
-				return entry, nil
-			}
+			fallbackProbes = append(fallbackProbes, lookupProbe{ref: ref, encodedKey: exactName, matches: exact})
 		}
-		// Then prefix. A key name is a byte-for-byte encoding of the key's first
-		// keyPrefixBytes, so the store's own prefix listing does the prefix
-		// match; past those bytes the listing narrows and the saved key decides.
-		prefix := key
-		startsWith := func(saved string) bool { return strings.HasPrefix(saved, prefix) }
+		startsWith := func(saved string) bool { return strings.HasPrefix(saved, k) }
+		prefixName := keyPrefixName(k)
 		for _, ref := range scopes {
-			entry, err := i.newest(ctx, claims, ref, versionSegment, keyPrefixName(key), version, startsWith)
-			if err != nil {
-				return nil, err
-			}
-			if entry != nil {
-				i.recordAccess(entry.Object)
-				return entry, nil
-			}
+			fallbackProbes = append(fallbackProbes, lookupProbe{ref: ref, encodedKey: prefixName, matches: startsWith})
 		}
+	}
+	entry, err = i.runProbes(ctx, claims, verSeg, version, true, fallbackProbes)
+	if err != nil {
+		return nil, err
+	}
+	if entry != nil {
+		i.recordAccess(entry.Object)
+		return entry, nil
 	}
 	return nil, nil
 }
@@ -183,23 +296,71 @@ func (i *Index) Lookup(ctx context.Context, claims cachetoken.Claims, keys []str
 // because their keys are content hashes, and a hash that merely starts with
 // the one asked for names a different build's output.
 func (i *Index) LookupExact(ctx context.Context, claims cachetoken.Claims, key, version string) (*Entry, error) {
+	return i.lookupExact(ctx, claims, key, version, true)
+}
+
+// LookupExactUnchecked resolves one key with no prefix match and skips the
+// extra blob HEAD check. Callers must immediately open the blob and call
+// MarkDirty if OpenBlob returns objectstore.ErrNotFound.
+func (i *Index) LookupExactUnchecked(ctx context.Context, claims cachetoken.Claims, key, version string) (*Entry, error) {
+	return i.lookupExact(ctx, claims, key, version, false)
+}
+
+func (i *Index) lookupExact(ctx context.Context, claims cachetoken.Claims, key, version string, verifyBlob bool) (*Entry, error) {
 	key = strings.TrimSpace(key)
-	if key == "" {
+	scopes := claims.ReadScopes()
+	if key == "" || len(scopes) == 0 || claims.RepositoryID <= 0 {
 		return nil, nil
 	}
-	versionSegment := versionSegment(version)
+	verSeg := versionSegment(version)
 	exact := func(saved string) bool { return saved == key }
-	for _, ref := range claims.ReadScopes() {
-		entry, err := i.newest(ctx, claims, ref, versionSegment, keyName(key)+".", version, exact)
-		if err != nil {
-			return nil, err
-		}
-		if entry != nil {
-			i.recordAccess(entry.Object)
-			return entry, nil
-		}
+	encoded := keyName(key) + "."
+	probes := make([]lookupProbe, len(scopes))
+	for idx, ref := range scopes {
+		probes[idx] = lookupProbe{ref: ref, encodedKey: encoded, matches: exact}
+	}
+	entry, err := i.runProbes(ctx, claims, verSeg, version, verifyBlob, probes)
+	if err != nil {
+		return nil, err
+	}
+	if entry != nil {
+		i.recordAccess(entry.Object)
+		return entry, nil
 	}
 	return nil, nil
+}
+
+// LookupPrefixUnchecked resolves the newest entry whose key starts with prefix
+// across the token's read scopes without issuing impossible exact-match
+// listings or a separate blob HEAD. Callers must immediately open the blob and
+// call MarkDirty if OpenBlob returns objectstore.ErrNotFound.
+func (i *Index) LookupPrefixUnchecked(ctx context.Context, claims cachetoken.Claims, prefix, version string) (*Entry, error) {
+	prefix = strings.TrimSpace(prefix)
+	scopes := claims.ReadScopes()
+	if prefix == "" || len(scopes) == 0 || claims.RepositoryID <= 0 {
+		return nil, nil
+	}
+	verSeg := versionSegment(version)
+	startsWith := func(saved string) bool { return strings.HasPrefix(saved, prefix) }
+	encoded := keyPrefixName(prefix)
+	probes := make([]lookupProbe, len(scopes))
+	for idx, ref := range scopes {
+		probes[idx] = lookupProbe{ref: ref, encodedKey: encoded, matches: startsWith}
+	}
+	entry, err := i.runProbes(ctx, claims, verSeg, version, false, probes)
+	if err != nil {
+		return nil, err
+	}
+	if entry != nil {
+		i.recordAccess(entry.Object)
+		return entry, nil
+	}
+	return nil, nil
+}
+
+// MarkDirty schedules repository for the next quota/dangling-entry sweep.
+func (i *Index) MarkDirty(repository string) {
+	i.markDirty(repository)
 }
 
 // newest lists one scope and returns the most recently created match that the
@@ -207,7 +368,7 @@ func (i *Index) LookupExact(ctx context.Context, claims cachetoken.Claims, key, 
 // read past, as if it were not there: a token never restores an entry saved
 // under a different GitHub repository ID, or without one. A token without an
 // ID restores nothing.
-func (i *Index) newest(ctx context.Context, claims cachetoken.Claims, ref, versionSegment, encodedKey, version string, matches func(savedKey string) bool) (*Entry, error) {
+func (i *Index) newest(ctx context.Context, claims cachetoken.Claims, ref, versionSegment, encodedKey, version string, matches func(savedKey string) bool, verifyBlob bool) (*Entry, error) {
 	if claims.RepositoryID <= 0 {
 		return nil, nil
 	}
@@ -246,6 +407,9 @@ func (i *Index) newest(ctx context.Context, claims cachetoken.Claims, ref, versi
 		}
 		if entry != nil {
 			if ownedBy(claims, entry) {
+				if !verifyBlob {
+					return entry, nil
+				}
 				return i.servable(ctx, entry, repository)
 			}
 			i.logger.Info("cache lookup read past an entry another repository saved, or one without a repository ID",
@@ -264,9 +428,18 @@ func (i *Index) newest(ctx context.Context, claims cachetoken.Claims, ref, versi
 	return nil, nil
 }
 
-// candidate reads one listed entry document. One that has gone or cannot be
-// trusted is nil with no error.
+// candidate reads one listed entry document, using the immutable metadata memo
+// after the first validated read. One that has gone or cannot be trusted is nil
+// with no error.
 func (i *Index) candidate(ctx context.Context, object, repository, ref, version string) (*Entry, error) {
+	if cached, ok := i.memo.get(object); ok {
+		if !strings.EqualFold(cached.Repository, repository) || cached.Ref != ref || cached.Version != version {
+			i.logger.Error("cache entry metadata contradicts its own location",
+				"object", object, "repository", cached.Repository, "ref", cached.Ref)
+			return nil, nil
+		}
+		return &cached, nil
+	}
 	body, err := i.store.GetBytes(ctx, object, maxEntryMetadataBytes)
 	if err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
@@ -289,6 +462,7 @@ func (i *Index) candidate(ctx context.Context, object, repository, ref, version 
 		return nil, nil
 	}
 	entry.Object = object
+	i.memo.put(object, entry)
 	return &entry, nil
 }
 

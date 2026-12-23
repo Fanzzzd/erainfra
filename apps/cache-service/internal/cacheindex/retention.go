@@ -169,19 +169,24 @@ func (i *Index) takeDirty() []string {
 	return repositories
 }
 
+// maxMetadataMemoEntries bounds the in-memory entry metadata cache between
+// sweeps so busy build caches stay within a few megabytes.
+const maxMetadataMemoEntries = 32768
+
 // metadataMemo caches parsed entry documents by object name. An entry is
 // immutable — its object name carries its key, version, scope and creation
 // millisecond — so a document read once is the document forever, and only the
-// first sweep of a repository pays a read per entry.
+// first read or sweep pays a store GET per entry.
 type metadataMemo struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	entries map[string]Entry
+	order   []string
 }
 
 func (m *metadataMemo) get(object string) (Entry, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
 	entry, ok := m.entries[object]
+	m.mu.RUnlock()
 	return entry, ok
 }
 
@@ -191,7 +196,27 @@ func (m *metadataMemo) put(object string, entry Entry) {
 	if m.entries == nil {
 		m.entries = map[string]Entry{}
 	}
+	if _, exists := m.entries[object]; exists {
+		m.entries[object] = entry
+		return
+	}
+	if len(m.entries) >= maxMetadataMemoEntries {
+		// Drop the oldest eighth in one pass to bound memory and amortize
+		// slice compaction.
+		target := maxMetadataMemoEntries - maxMetadataMemoEntries/8
+		head := 0
+		for head < len(m.order) && len(m.entries) > target {
+			delete(m.entries, m.order[head])
+			head++
+		}
+		if head > 0 {
+			remaining := copy(m.order, m.order[head:])
+			clear(m.order[remaining:])
+			m.order = m.order[:remaining]
+		}
+	}
 	m.entries[object] = entry
+	m.order = append(m.order, object)
 }
 
 func (m *metadataMemo) forget(object string) {
@@ -208,6 +233,16 @@ func (m *metadataMemo) keepOnly(prefix string, keep map[string]bool) {
 		if strings.HasPrefix(object, prefix) && !keep[object] {
 			delete(m.entries, object)
 		}
+	}
+	if len(m.order) > 0 {
+		kept := m.order[:0]
+		for _, object := range m.order {
+			if _, ok := m.entries[object]; ok {
+				kept = append(kept, object)
+			}
+		}
+		clear(m.order[len(kept):])
+		m.order = kept
 	}
 }
 
@@ -788,16 +823,91 @@ func (m Match) Matches(record Record) bool {
 	return true
 }
 
-// Entries lists one repository's entries that match. The repository is always
-// explicit: there is no call that reaches across repositories.
-func (i *Index) Entries(ctx context.Context, repository string, match Match) ([]Record, error) {
-	snapshots, err := i.scan(ctx, repository, false)
+// matchEntryPrefix narrows an S3 entry listing to the deepest path prefix that
+// match fixes structurally (repository, ref, version, key/prefix).
+func matchEntryPrefix(repository string, match Match) string {
+	prefix := entriesRoot + repositorySegment(repository) + "/"
+	if match.Ref == "" {
+		return prefix
+	}
+	prefix += refSegment(match.Ref) + "/"
+	if match.Version == "" {
+		return prefix
+	}
+	prefix += versionSegment(match.Version) + "/"
+	if match.Key != "" {
+		return prefix + keyName(match.Key) + "."
+	}
+	if match.Prefix != "" {
+		return prefix + keyPrefixName(match.Prefix)
+	}
+	return prefix
+}
+
+// matchObjectKey reports whether an entry object key can satisfy match's
+// structural fields (Ref, Version, Key, Prefix), so non-matching entries are
+// skipped before fetching their metadata documents from the store.
+func matchObjectKey(object, repoSeg string, match Match) bool {
+	rest, ok := strings.CutPrefix(object, entriesRoot+repoSeg+"/")
+	if !ok {
+		return false
+	}
+	refSeg, rest, ok := strings.Cut(rest, "/")
+	if !ok {
+		return false
+	}
+	if match.Ref != "" && refSeg != refSegment(match.Ref) {
+		return false
+	}
+	verSeg, keyRest, ok := strings.Cut(rest, "/")
+	if !ok {
+		return false
+	}
+	if match.Version != "" && verSeg != versionSegment(match.Version) {
+		return false
+	}
+	if match.Key != "" && !strings.HasPrefix(keyRest, keyName(match.Key)+".") {
+		return false
+	}
+	if match.Prefix != "" && !strings.HasPrefix(keyRest, keyPrefixName(match.Prefix)) {
+		return false
+	}
+	return true
+}
+
+func (i *Index) entriesForMatch(ctx context.Context, repository string, match Match, withAccess bool) ([]Record, error) {
+	repoSeg := repositorySegment(repository)
+	entryPrefix := matchEntryPrefix(repository, match)
+	listed, err := i.listAll(ctx, entryPrefix)
 	if err != nil {
 		return nil, err
 	}
-	snap := snapshots[repositorySegment(repository)]
-	if snap == nil {
+	snap := &snapshot{
+		repository: repoSeg,
+		markers:    map[string]objectstore.Object{},
+		adopted:    map[string]objectstore.Object{},
+	}
+	for _, object := range listed {
+		if matchObjectKey(object.Key, repoSeg, match) {
+			snap.entries = append(snap.entries, object.Key)
+		}
+	}
+	if len(snap.entries) == 0 {
 		return []Record{}, nil
+	}
+	if withAccess {
+		markers, err := i.listAll(ctx, accessRoot+entryPrefix)
+		if err != nil {
+			return nil, err
+		}
+		for _, object := range markers {
+			entryObject := strings.TrimPrefix(object.Key, accessRoot)
+			if adoptedOf, isAdoption := strings.CutSuffix(entryObject, adoptedSuffix); isAdoption {
+				snap.adopted[adoptedOf] = object
+				continue
+			}
+			snap.markers[entryObject] = object
+		}
 	}
 	records, err := i.records(ctx, snap)
 	if err != nil {
@@ -812,6 +922,12 @@ func (i *Index) Entries(ctx context.Context, repository string, match Match) ([]
 	return selected, nil
 }
 
+// Entries lists one repository's entries that match. The repository is always
+// explicit: there is no call that reaches across repositories.
+func (i *Index) Entries(ctx context.Context, repository string, match Match) ([]Record, error) {
+	return i.entriesForMatch(ctx, repository, match, true)
+}
+
 // Remove deletes one repository's entries that match, through the same path
 // eviction takes: a restore after this returns is a miss, and the bytes go once
 // nothing can still be downloading them.
@@ -822,6 +938,30 @@ func (i *Index) Remove(ctx context.Context, repository string, match Match) ([]R
 	}
 	removed := make([]Record, 0, len(selected))
 	for _, record := range selected {
+		if err := i.evict(ctx, record); err != nil {
+			return removed, err
+		}
+		removed = append(removed, record)
+	}
+	if len(removed) > 0 {
+		i.markDirty(repository)
+	}
+	return removed, nil
+}
+
+// RemoveMatching lists matching entries in a single narrowed pass without
+// reading access markers, filters them with keep (when non-nil), and evicts
+// each accepted record directly.
+func (i *Index) RemoveMatching(ctx context.Context, repository string, match Match, keep func(Record) bool) ([]Record, error) {
+	selected, err := i.entriesForMatch(ctx, repository, match, false)
+	if err != nil {
+		return nil, err
+	}
+	removed := make([]Record, 0, len(selected))
+	for _, record := range selected {
+		if keep != nil && !keep(record) {
+			continue
+		}
 		if err := i.evict(ctx, record); err != nil {
 			return removed, err
 		}
