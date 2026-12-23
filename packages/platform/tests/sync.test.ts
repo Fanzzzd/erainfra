@@ -19,15 +19,18 @@ import { SyncServer, type SyncSession } from "../src/sync/session.ts";
 import { nodeSql } from "../src/testing/nodeSql.ts";
 
 const schema = defineSchema({
-  notes: defineTable({ text: v.string(), group: v.optional(v.string()) }).index("by_group", [
-    "group",
-  ]),
+  notes: defineTable({
+    text: v.string(),
+    group: v.optional(v.string()),
+    targetId: v.optional(v.id("notes")),
+  }).index("by_group", ["group"]),
   other: defineTable({ n: v.number() }),
 });
 
 let listRuns = 0;
 const groupRuns = new Map<string, number>();
 const getRuns = new Map<string, number>();
+let followRuns = 0;
 const modules = {
   notes: {
     list: queryGeneric({
@@ -56,6 +59,15 @@ const modules = {
         return (await ctx.db.get(id))?.text ?? null;
       },
     }),
+    followTarget: queryGeneric({
+      args: { pointerId: v.id("notes") },
+      handler: async (ctx, { pointerId }) => {
+        followRuns++;
+        const pointer = await ctx.db.get(pointerId);
+        if (!pointer?.targetId) return null;
+        return (await ctx.db.get(pointer.targetId))?.text ?? null;
+      },
+    }),
     whoami: queryGeneric({
       args: {},
       handler: async (ctx) => (await ctx.auth.getUserIdentity())?.subject ?? null,
@@ -72,11 +84,17 @@ const modules = {
         ctx.db.insert("notes", group === undefined ? { text } : { text, group }),
     }),
     patchNote: mutationGeneric({
-      args: { id: v.id("notes"), text: v.optional(v.string()), group: v.optional(v.string()) },
-      handler: async (ctx, { id, text, group }) => {
+      args: {
+        id: v.id("notes"),
+        text: v.optional(v.string()),
+        group: v.optional(v.string()),
+        targetId: v.optional(v.id("notes")),
+      },
+      handler: async (ctx, { id, text, group, targetId }) => {
         const patch: Record<string, string> = {};
         if (text !== undefined) patch.text = text;
         if (group !== undefined) patch.group = group;
+        if (targetId !== undefined) patch.targetId = targetId;
         await ctx.db.patch(id, patch);
       },
     }),
@@ -353,5 +371,68 @@ describe("the sync protocol with Convex's ConvexClient", () => {
     expect(
       await nextValue<string | null>(client, "notes:byId", (value) => value === null, { id: idA }),
     ).toBeNull();
+  });
+
+  test("dynamic read-set updates re-index subscriptions and disconnect releases all buckets", async () => {
+    const { client, server } = setup();
+    followRuns = 0;
+
+    const targetA = (await client.mutation(ref("mutation", "notes:add"), { text: "A" })) as string;
+    const targetB = (await client.mutation(ref("mutation", "notes:add"), { text: "B" })) as string;
+    const pointer = (await client.mutation(ref("mutation", "notes:add"), {
+      text: "ptr",
+    })) as string;
+    await client.mutation(ref("mutation", "notes:patchNote"), { id: pointer, targetId: targetA });
+
+    const unsub = client.onUpdate(
+      ref("query", "notes:followTarget"),
+      { pointerId: pointer },
+      () => {},
+    );
+    expect(
+      await nextValue<string | null>(client, "notes:followTarget", (value) => value === "A", {
+        pointerId: pointer,
+      }),
+    ).toBe("A");
+    expect(server.subscriptionStats().docIds).toBe(2); // pointer + targetA
+
+    // Re-point from targetA to targetB: read set must drop targetA and track targetB.
+    await client.mutation(ref("mutation", "notes:patchNote"), { id: pointer, targetId: targetB });
+    expect(
+      await nextValue<string | null>(client, "notes:followTarget", (value) => value === "B", {
+        pointerId: pointer,
+      }),
+    ).toBe("B");
+    expect(server.subscriptionStats().docIds).toBe(2); // pointer + targetB
+
+    // Mutating old targetA must no longer re-run followTarget.
+    const runsAfterRepoint = followRuns;
+    await client.mutation(ref("mutation", "notes:patchNote"), { id: targetA, text: "A-ignored" });
+    expect(followRuns).toBe(runsAfterRepoint);
+
+    // Mutating new targetB immediately re-runs followTarget.
+    await client.mutation(ref("mutation", "notes:patchNote"), { id: targetB, text: "B-updated" });
+    expect(
+      await nextValue<string | null>(
+        client,
+        "notes:followTarget",
+        (value) => value === "B-updated",
+        { pointerId: pointer },
+      ),
+    ).toBe("B-updated");
+
+    // Unsubscribing and closing the client leaves zero entries in every bucket.
+    unsub();
+    await client.close();
+    clients.length = 0;
+    expect(server.size).toBe(0);
+    expect(server.subscriptionStats()).toEqual({
+      entries: 0,
+      docIds: 0,
+      exactIndexKeys: 0,
+      indexRanges: 0,
+      tableScans: 0,
+      trackedIndexes: 0,
+    });
   });
 });

@@ -6,6 +6,7 @@ export {
   readSetOverlaps,
   schemaInfo,
   Store,
+  SubscriptionIndex,
   Transaction,
   type CommitChange,
   type PaginationOptions,
@@ -13,5 +14,6 @@ export {
   type ReadRange,
   type ReadSet,
   type SchemaInfo,
+  type SubscriptionIndexStats,
   type TableInfo,
 } from "./store.ts";

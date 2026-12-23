@@ -32,10 +32,12 @@ export {
   EMPTY_COMMIT_CHANGE,
   mergeCommitChange,
   readSetOverlaps,
+  SubscriptionIndex,
   type CommitChange,
   type MutableCommitChange,
   type ReadRange,
   type ReadSet,
+  type SubscriptionIndexStats,
 } from "./invalidation.ts";
 export {
   Query,

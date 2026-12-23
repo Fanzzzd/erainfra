@@ -207,3 +207,110 @@ export function prefixRange(values: readonly (Value | undefined)[]): { lo: strin
   const prefix = encodeKey(values);
   return { lo: prefix, hi: prefixEnd(prefix) };
 }
+
+// Skips one self-delimiting encoded value starting at `start` in lowercase hex `key`.
+// Returns the end offset, or -1 if `key` does not hold a complete encoded value at `start`.
+function skipEncodedValue(key: string, start: number): number {
+  const len = key.length;
+  if (start + 2 > len) return -1;
+  // Every tag byte in TAG starts with the hex digit '0' (0x30).
+  if (key.charCodeAt(start) !== 0x30) return -1;
+  switch (key.charCodeAt(start + 1)) {
+    case 0x31: // 01: undefined
+    case 0x32: // 02: null
+      return start + 2;
+    case 0x33: // 03: int64
+    case 0x34: // 04: float64
+      return start + 18 <= len ? start + 18 : -1;
+    case 0x35: // 05: boolean
+      return start + 4 <= len ? start + 4 : -1;
+    case 0x36: // 06: string
+    case 0x37: // 07: bytes
+      for (let p = start + 2; p + 2 <= len;) {
+        if (key.charCodeAt(p) === 0x30 && key.charCodeAt(p + 1) === 0x30) {
+          if (p + 4 > len) return -1;
+          const n0 = key.charCodeAt(p + 2);
+          const n1 = key.charCodeAt(p + 3);
+          if (n0 === 0x30 && n1 === 0x30) return p + 4; // 00 00 terminator
+          if (n0 === 0x66 && n1 === 0x66) {
+            p += 4; // 00 ff escape
+            continue;
+          }
+          return -1;
+        }
+        p += 2;
+      }
+      return -1;
+    case 0x38: // 08: array
+    case 0x61: // 0a: object (entries encoded as arrays, terminated by 00)
+      for (let p = start + 2; p + 2 <= len;) {
+        if (key.charCodeAt(p) === 0x30 && key.charCodeAt(p + 1) === 0x30) return p + 2;
+        p = skipEncodedValue(key, p);
+        if (p < 0) return -1;
+      }
+      return -1;
+    default:
+      return -1;
+  }
+}
+
+/**
+ * Number of concatenated self-delimiting encoded fields that make up `key` exactly, or `0` if
+ * `key` is empty or does not end cleanly on an encoded-field boundary.
+ */
+export function encodedFieldDepth(key: string): number {
+  if (key.length === 0) return 0;
+  let offset = 0;
+  let depth = 0;
+  while (offset < key.length) {
+    const next = skipEncodedValue(key, offset);
+    if (next < 0) return 0;
+    offset = next;
+    depth++;
+  }
+  return depth;
+}
+
+/**
+ * Longest concatenation of complete encoded fields shared as a prefix by both `lo` and `hi`.
+ * Every key `k` with `lo <= k < hi` is guaranteed to start with this prefix.
+ */
+export function commonEncodedFieldPrefix(
+  lo: string,
+  hi: string,
+): { prefix: string; depth: number } {
+  let offset = 0;
+  let depth = 0;
+  const minLen = lo.length < hi.length ? lo.length : hi.length;
+  while (offset < minLen) {
+    const next = skipEncodedValue(lo, offset);
+    if (next < 0 || next > minLen) break;
+    let same = true;
+    for (let i = offset; i < next; i++) {
+      if (lo.charCodeAt(i) !== hi.charCodeAt(i)) {
+        same = false;
+        break;
+      }
+    }
+    if (!same) break;
+    offset = next;
+    depth++;
+  }
+  return { prefix: offset === 0 ? "" : lo.slice(0, offset), depth };
+}
+
+/**
+ * Writes the end offsets of up to `maxDepth` leading encoded fields of `key` into `out` and
+ * returns how many complete fields were found.
+ */
+export function encodedFieldEndOffsets(key: string, maxDepth: number, out: number[]): number {
+  let offset = 0;
+  let count = 0;
+  while (count < maxDepth && offset < key.length) {
+    const next = skipEncodedValue(key, offset);
+    if (next < 0) break;
+    offset = next;
+    out[count++] = offset;
+  }
+  return count;
+}
