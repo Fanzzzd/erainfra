@@ -70,32 +70,32 @@ export const AGENT_RELEASE: AgentRelease = {
   // Filled at v0.2.0-rc.11, the first release to publish erainfra-mesh, from the sidecars the
   // release workflow's mesh jobs wrote after building each target twice and comparing.
   mesh: {
-    "linux-x86_64": "467a03adf52e76fa919f615be518d9fd724da05b4f573ac82fff5e4f0913b629",
-    "linux-arm64": "8f2a8a848bc0072a0f4dfee8af63d9a9336280e292d2580dc123e2c6c02979e1",
-    "darwin-x86_64": "eb27e1a30bac440c83f3f779732f4eea369e1b38349d2cccddc0b8a75cf4e61f",
-    "darwin-arm64": "146568583bfec0198e1a54c7ab9310f86fc67d21be7050ae2f3dbb2bf4857860",
-    "windows-x86_64": "b4eb9cb66bcb19dc2600e86fdf2f55f6ef4fff80ac4faa0bb87b5dc1b8e65cc1",
+    "linux-x86_64": "7ef503f66183a1ce3b0ee9165f7298bbf36579c2aebf329ec65211236a18585e",
+    "linux-arm64": "093666ca58bc0be63549174bd628564a094a4108b3952f2172dff2b1038aa60a",
+    "darwin-x86_64": "62da4058cc9eaf95cf14678574a5ab87ace6b661f515eb292cec2b57828852cc",
+    "darwin-arm64": "ec2ae517670cd1863efb42b90109f09df8891eaa9ee829e69f71409bd8a941fa",
+    "windows-x86_64": "f826e3666a8fc697859025de42bddb6db5dbbd907f877dc3766b05ab0bf4103f",
   },
-  sha256: "6a038f95a0aba025f8332dd6d288fa32a4b3467fbaeaf3500e4c26037e885996",
+  sha256: "1e906fab2f154ea3902bf75d0ab6d01a0fc07b95512f0ab12e3a456bf985054a",
   infraAgent: {
-    "linux-x86_64": "9a586a9c6b22f1fc98b4b92a22e7d07a6a5d9ae48a29e47900c35a58d0948cb8",
-    "linux-arm64": "33529383dae5decb7b9f60decb22d5972ff1676238e0fd41852860e606082391",
-    "darwin-x86_64": "67f604ea9e0b953cd930ce182a1c312a905928959c200ad1354adbba2271cae3",
-    "darwin-arm64": "663f20c8528cfc1637820e0d2a1b220778ede26a3cc9de54586b3c73941b2257",
-    "windows-x86_64": "a9eabb777ef8ad3bd9e62c582e6722af4679b3838b8ba4d68f7f3e2cde57630b",
+    "linux-x86_64": "826302ff1d5a5613d9f5fc9faecf7bba77e31e6c5a226f4107482ecb34706d78",
+    "linux-arm64": "36739b3d1c7f0fe133e577cfa37bc8d481613f8b7ad1c0a4fbcbd9a3479c1a62",
+    "darwin-x86_64": "e709c2e9dadf06a8d0e83c599bf489b12b30bf7a8eae30c7f9a42e33eddcea63",
+    "darwin-arm64": "9a23d8846b8c44f53d3339e50a4bd2e0cdfa83e6c068ed6ab702313e71185df7",
+    "windows-x86_64": "0198c0c4538143c730f621c97cae58204eb46ed67b505bd21708783416957dc7",
   },
   // Populated at v0.2.0-rc.9, the first release to publish the cache-service binary (ADR 0009),
   // exactly as `infraAgent` was filled at v0.2.0-rc.6. Version-only, so the digest is a pure
   // function of source and version, not the release commit it is written into.
   cacheService: {
-    "linux-x86_64": "7ecdfae6863e1d52ed2d157811897ee8cf5343281ff9d26a1d57d1ec34ee3fcc",
+    "linux-x86_64": "10ff73e2ad56254de37054a307a9c2986dff026c77f4e0e999033b6cc0087481",
   },
   // Filled at v0.2.0-rc.11, the first release to build the controller version-only (rc.10 and
   // earlier stamped -X main.commitSHA, so no digest of theirs can be pinned), exactly as
   // `infraAgent` was at rc.6 and `cacheService` at rc.9.
   controller: {
-    "linux-x86_64": "a88499e51cff151e73e2b8188c38de182799b0e0c07bbbb1cae80e06461e40f9",
-    "linux-arm64": "a610a5e855abe087e5e7f8857506ffcdf051cb40260b5c159f23fe9dff273839",
+    "linux-x86_64": "b654ab032d7668bf97d51d3d0886b4eae336650db601a848e8595f8af78188b3",
+    "linux-arm64": "66c766c947bd9eeeb80dfcf4c78305ab772ce14767090d1eee93fb7822481d49",
   },
 };
 
