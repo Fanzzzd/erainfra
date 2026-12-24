@@ -305,8 +305,9 @@ is reached:
   runtime learns it the way TCP learns its congestion window. It opens at `MAX_STARTING`. It halves
   when the stall share reaches `IO_PRESSURE_LIMIT`, at most once per start window. It grows by one
   each time an Attempt finishes its start window with no congestion seen since it was admitted.
-  It reopens at `MAX_STARTING` once nothing is starting and a start window has passed without
-  congestion.
+  It reopens at `MAX_STARTING` once nothing is starting and a start window has passed since the
+  runtime last observed congestion. An idle runtime measures only when the Agent reads its state,
+  every 30 seconds.
   On a disk with headroom a burst of up to `MAX_STARTING` starts at once.
 - **I/O pressure**: the host's io "some" stall share, measured from the kernel's cumulative stall
   counter (`total=` in `/proc/pressure/io`) between readings at least a second apart. The kernel's

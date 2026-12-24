@@ -151,14 +151,13 @@ func TestQuietStartWindowsGrowTheWindowBack(t *testing.T) {
 	if _, err := g.Admit(context.Background()); err != nil { // waits out the burst; window 4
 		t.Fatal(err)
 	}
-	admitAtOnce(t, g, 3) // the window is full again with these
-	if _, err := g.Admit(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	// The first four started after the burst, so each finished start window grows the window. The
-	// fifth is still starting, so the window has not reopened on an idle disk.
-	if state := g.State(); state.Starting != 1 || state.MaxStarting != 8 {
-		t.Fatalf("state after quiet start windows = %+v, want 1 starting in a window grown back to 8", state)
+	_ = c.Sleep(context.Background(), 10*time.Second)
+	admitAtOnce(t, g, 3)
+	// The first start window ends while three are still open, so it grows the window by one: the
+	// window reopens in full only when nothing is starting.
+	_ = c.Sleep(context.Background(), 50*time.Second)
+	if state := g.State(); state.Starting != 3 || state.MaxStarting != 5 {
+		t.Fatalf("state after one quiet start window = %+v, want 3 starting in a window of 5", state)
 	}
 }
 
