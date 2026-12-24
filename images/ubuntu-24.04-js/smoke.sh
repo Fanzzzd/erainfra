@@ -87,13 +87,13 @@ for lib in libnss3.so libnspr4.so libgbm.so.1 libasound.so.2 libatk-bridge-2.0.s
   grep -qF "$lib" <<<"$shared_libs" || { echo "missing $lib" >&2; exit 1; }
 done
 command -v Xvfb >/dev/null
-out_matches -Fx 'v22.23.4' node --version
+out_matches -Fx 'v22.24.0' node --version
 # The second Node is in the tool cache for setup-node, not on PATH: the default
 # above must stay 22, and setup-node only takes 24 without a download if the
 # .complete marker is beside it.
-ls /opt/hostedtoolcache/node/24.22.2/*.complete >/dev/null
-for node24 in /opt/hostedtoolcache/node/24.22.2/*/bin/node; do
-  out_matches -Fx 'v24.22.2' "$node24" --version
+ls /opt/hostedtoolcache/node/24.24.0/*.complete >/dev/null
+for node24 in /opt/hostedtoolcache/node/24.24.0/*/bin/node; do
+  out_matches -Fx 'v24.24.0' "$node24" --version
 done
 out_matches -Fx '11.21.0' pnpm --version
 # A tool answering is not the pinned tool shipping. go and gh are pinned in the

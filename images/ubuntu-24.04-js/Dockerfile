@@ -16,8 +16,8 @@ FROM docker.io/library/ubuntu:24.04@sha256:561618e2c15bf2397621dd04f96926663a3b5
 
 ARG TARGETARCH
 ARG RUNNER_VERSION=2.338.2
-ARG NODE_VERSION=22.23.4
-ARG NODE_24_VERSION=24.22.2
+ARG NODE_VERSION=22.24.0
+ARG NODE_24_VERSION=24.24.0
 ARG PNPM_VERSION=11.21.0
 ARG GO_VERSION=1.27.5
 ARG GH_VERSION=2.103.3
@@ -248,8 +248,8 @@ RUN install -d \
 # hosted runner could never be restored here, and every job reinstalled from
 # the registry.
 RUN case "$TARGETARCH" in \
-      amd64) node_arch=x64; node_sha=1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce ;; \
-      arm64) node_arch=arm64; node_sha=6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b ;; \
+      amd64) node_arch=x64; node_sha=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2 ;; \
+      arm64) node_arch=arm64; node_sha=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152 ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && node_dir="/opt/hostedtoolcache/node/${NODE_VERSION}/${node_arch}" \
@@ -271,13 +271,13 @@ RUN case "$TARGETARCH" in \
 
 # A second Node, in the tool cache only. GitHub's hosted image carries several
 # Node majors there and setup-node takes an exact version straight from it, so a
-# workflow that pins Node 24 -- Payable pins 24.22.1 -- would otherwise download
+# workflow that pins another Node 24 release would otherwise download
 # about 30 MB from nodejs.org on every fresh VM. It is deliberately not linked
 # onto PATH: the default `node` stays the 22 this image was built and smoke-tested
 # around, and only a workflow that asks setup-node for 24 sees this one.
 RUN case "$TARGETARCH" in \
-      amd64) node_arch=x64; node_sha=48cc0e21e048790e54c0cf5749c2725005313d652651c40b7a21feb9697aaf75 ;; \
-      arm64) node_arch=arm64; node_sha=eb187837a2230d4047161ac0be008584e16b46f726e9c9490ee35dc6b17d9ba8 ;; \
+      amd64) node_arch=x64; node_sha=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;; \
+      arm64) node_arch=arm64; node_sha=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
   && node_dir="/opt/hostedtoolcache/node/${NODE_24_VERSION}/${node_arch}" \
