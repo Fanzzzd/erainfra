@@ -3,13 +3,31 @@ package admission
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Fanzzzd/erainfra/apps/runtime/internal/jobmetrics"
 )
 
-// IOPressureFile is where Linux publishes I/O pressure stall information.
-const IOPressureFile = "/proc/pressure/io"
+// IOPressureFile is the file whose I/O pressure says how much this runtime's own guests stall:
+// io.pressure of the cgroup the runtime runs in, which its Firecracker children share. Whole-host
+// pressure also counts work on disks no guest uses. On ubuntu0, cron jobs reading the HDD caused
+// most of the minutes over the limit, and each one held starts on an idle SSD. Without a unified
+// cgroup hierarchy the kernel keeps no such file, and whole-host pressure is the closest reading.
+func IOPressureFile(procRoot, cgroupRoot string) string {
+	host := filepath.Join(procRoot, "pressure", "io")
+	source, err := jobmetrics.ResolveCgroup(procRoot, cgroupRoot, os.Getpid())
+	if err != nil || source.V2 == "" {
+		return host
+	}
+	own := filepath.Join(source.V2, "io.pressure")
+	if _, err := FilePressure(own)(); err != nil {
+		return host
+	}
+	return own
+}
 
 // FilePressure reads io "some" pressure from path on each call. The file is a few bytes and the
 // kernel serves it from memory, so reading it once a second per waiting Attempt costs nothing.

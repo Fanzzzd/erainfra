@@ -7,13 +7,13 @@
 //
 //   - the start window: how many Attempts may be inside their first StartWindow at once. The
 //     window is learned, the way TCP learns its congestion window. It opens at MaxStarting, is
-//     halved when the host's I/O stall share reaches IOPressureLimit (at most once per
+//     halved when the guests' I/O stall share reaches IOPressureLimit (at most once per
 //     StartWindow), and grows by one each time an Attempt finishes its start window with no
 //     congestion seen since it was admitted. It reopens at MaxStarting once nothing is starting
 //     and a StartWindow has passed without congestion: a burst that ended says nothing about the
 //     disk the next one finds. On a disk with headroom the window stays at MaxStarting and a
 //     burst starts at once; on a congested one it shrinks until starts stop adding to the stall.
-//   - I/O pressure: the host's io "some" stall share, measured from the kernel's cumulative stall
+//   - I/O pressure: the io "some" stall share of the runtime's own cgroup, measured from the kernel's cumulative stall
 //     counter between two reads at least a second apart. The kernel's own avg10 trails a burst by
 //     about ten seconds; it is used only when no recent reading exists to measure against.
 //
@@ -39,7 +39,7 @@ type Budget struct {
 	// StartWindow is how long an admitted Attempt counts as starting: the stretch in which its
 	// boot, checkout and dependency install load the disk.
 	StartWindow time.Duration
-	// IOPressureLimit is the host's io "some" stall percentage at or above which starts wait and
+	// IOPressureLimit is the io "some" stall percentage at or above which starts wait and
 	// the start window is halved. 0 means pressure does not hold starts.
 	IOPressureLimit float64
 	// MaxHold is the longest an Attempt waits before it starts anyway.
@@ -73,7 +73,7 @@ func (b Budget) Validate() error {
 const (
 	ReasonQueued     = "queued"      // an earlier Attempt is still waiting
 	ReasonStarting   = "starting"    // the start window is full
-	ReasonIOPressure = "io-pressure" // the host's I/O stall share is at or above the limit
+	ReasonIOPressure = "io-pressure" // the guests' I/O stall share is at or above the limit
 )
 
 // Decision is how one Attempt was admitted.
@@ -97,7 +97,7 @@ type State struct {
 	Starting int `json:"starting"`
 	// Held is how many Attempts are waiting to start.
 	Held int `json:"held"`
-	// IOSomeAvg10 is the host's io "some" stall percentage as the Gate last measured it: over
+	// IOSomeAvg10 is the io "some" stall percentage as the Gate last measured it: over
 	// the last second or more, or the kernel's avg10 when there was no recent reading. The name
 	// is the wire name the agent and the control plane already read. PressureKnown is false when
 	// the kernel does not expose pressure, and then pressure holds nothing.
@@ -107,7 +107,7 @@ type State struct {
 	OverBudget bool `json:"overBudget"`
 }
 
-// PSI is one reading of the host's io "some" pressure.
+// PSI is one reading of io "some" pressure.
 type PSI struct {
 	// Avg10 is the kernel's 10 s moving average, a percentage.
 	Avg10 float64
@@ -115,7 +115,7 @@ type PSI struct {
 	Total time.Duration
 }
 
-// Pressure reads the host's io "some" pressure.
+// Pressure reads io "some" pressure.
 type Pressure func() (PSI, error)
 
 // Options lets tests replace the clock and the wait between checks.

@@ -199,7 +199,7 @@ func New(config Config) (*Runtime, error) {
 		runtime.cacheIssuer = issuer
 	}
 	runtime.egress = egress.NewGuard(config.Network, egress.NftApplier{Binary: config.NftBinary})
-	gate, err := admission.New(config.StartBudget, admission.FilePressure(admission.IOPressureFile), admission.Options{})
+	gate, err := admission.New(config.StartBudget, admission.FilePressure(admission.IOPressureFile("/proc", "/sys/fs/cgroup")), admission.Options{})
 	if err != nil {
 		return nil, err
 	}

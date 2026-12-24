@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -355,5 +356,45 @@ func TestStartWindowAlignmentAvoidsFullPollOvershoot(t *testing.T) {
 	}
 	if want := (Decision{Held: 1500 * time.Millisecond, Reason: ReasonStarting}); decision != want {
 		t.Fatalf("decision = %+v, want %+v", decision, want)
+	}
+}
+
+func TestIOPressureFileIsTheRuntimesOwnCgroup(t *testing.T) {
+	const reading = "some avg10=1.00 avg60=1.00 avg300=1.00 total=7\n"
+	const unified = "0::/system.slice/runner-center-runtime.service\n"
+	for name, test := range map[string]struct {
+		membership string
+		own        string // content of the cgroup's io.pressure; empty means no file
+		wantOwn    bool
+	}{
+		"unified hierarchy":          {membership: unified, own: reading, wantOwn: true},
+		"kernel without cgroup PSI":  {membership: unified},
+		"unreadable cgroup pressure": {membership: unified, own: "garbage\n"},
+		"v1 controllers":             {membership: "4:memory:/x\n3:cpu,cpuacct:/x\n" + unified, own: reading},
+	} {
+		t.Run(name, func(t *testing.T) {
+			proc, cgroups := t.TempDir(), t.TempDir()
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(filepath.Join(proc, strconv.Itoa(os.Getpid()), "cgroup"), test.membership)
+			own := filepath.Join(cgroups, "system.slice", "runner-center-runtime.service", "io.pressure")
+			if test.own != "" {
+				write(own, test.own)
+			}
+			want := filepath.Join(proc, "pressure", "io")
+			if test.wantOwn {
+				want = own
+			}
+			if got := IOPressureFile(proc, cgroups); got != want {
+				t.Errorf("IOPressureFile = %s, want %s", got, want)
+			}
+		})
 	}
 }
