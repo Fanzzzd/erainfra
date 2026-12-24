@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -359,41 +360,90 @@ func TestStartWindowAlignmentAvoidsFullPollOvershoot(t *testing.T) {
 	}
 }
 
-func TestIOPressureFileIsTheRuntimesOwnCgroup(t *testing.T) {
-	const reading = "some avg10=1.00 avg60=1.00 avg300=1.00 total=7\n"
-	const unified = "0::/system.slice/runner-center-runtime.service\n"
+// host writes a fake /proc and cgroup tree with the runtime as pid 10 and containerd as pid 20.
+type host struct {
+	t             *testing.T
+	proc, cgroups string
+}
+
+func newHost(t *testing.T) *host {
+	h := &host{t: t, proc: t.TempDir(), cgroups: t.TempDir()}
+	h.member(10, "0::/system.slice/runtime.service\n")
+	h.member(20, "0::/system.slice/containerd.service\n")
+	return h
+}
+
+func (h *host) write(path, content string) {
+	h.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *host) member(pid int, cgroup string) {
+	h.write(filepath.Join(h.proc, strconv.Itoa(pid), "cgroup"), cgroup)
+}
+
+func (h *host) stall(unit string, avg10 int) {
+	h.write(filepath.Join(h.cgroups, "system.slice", unit, "io.pressure"),
+		fmt.Sprintf("some avg10=%d.00 avg60=0.00 avg300=0.00 total=7\n", avg10))
+}
+
+func TestStartsWaitOnlyForStallsInTheMeasuredCgroups(t *testing.T) {
 	for name, test := range map[string]struct {
-		membership string
-		own        string // content of the cgroup's io.pressure; empty means no file
-		wantOwn    bool
+		runtime, containerd, cron int
+		want                      string
 	}{
-		"unified hierarchy":          {membership: unified, own: reading, wantOwn: true},
-		"kernel without cgroup PSI":  {membership: unified},
-		"unreadable cgroup pressure": {membership: unified, own: "garbage\n"},
-		"v1 controllers":             {membership: "4:memory:/x\n3:cpu,cpuacct:/x\n" + unified, own: reading},
+		"another service reads its own disk": {cron: 90},
+		"guests stall":                       {runtime: 40, want: ReasonIOPressure},
+		"containerd unpacks an image":        {containerd: 40, want: ReasonIOPressure},
+		"both stall a little":                {runtime: 20, containerd: 20, want: ReasonIOPressure},
 	} {
 		t.Run(name, func(t *testing.T) {
-			proc, cgroups := t.TempDir(), t.TempDir()
-			write := func(path, content string) {
-				t.Helper()
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-					t.Fatal(err)
-				}
+			h := newHost(t)
+			h.stall("runtime.service", test.runtime)
+			h.stall("containerd.service", test.containerd)
+			h.stall("cron.service", test.cron)
+			pressure, err := CgroupPressure(h.proc, h.cgroups, 10, 20)
+			if err != nil {
+				t.Fatal(err)
 			}
-			write(filepath.Join(proc, strconv.Itoa(os.Getpid()), "cgroup"), test.membership)
-			own := filepath.Join(cgroups, "system.slice", "runner-center-runtime.service", "io.pressure")
-			if test.own != "" {
-				write(own, test.own)
+			budget := Budget{IOPressureLimit: 30, MaxHold: 3 * time.Second}
+			c := newClock()
+			// A fresh reading every check keeps the Gate on avg10.
+			g := gate(t, budget, pressure, c)
+			decision, err := g.Admit(context.Background())
+			if err != nil {
+				t.Fatal(err)
 			}
-			want := filepath.Join(proc, "pressure", "io")
-			if test.wantOwn {
-				want = own
+			if held := decision.Reason; (test.want == "") != (held == "") || (test.want != "" && held != test.want) {
+				t.Fatalf("decision = %+v, want reason %q", decision, test.want)
 			}
-			if got := IOPressureFile(proc, cgroups); got != want {
-				t.Errorf("IOPressureFile = %s, want %s", got, want)
+		})
+	}
+}
+
+func TestCgroupPressureNeedsEveryCgroup(t *testing.T) {
+	for name, prepare := range map[string]func(h *host){
+		"kernel without cgroup pressure": func(*host) {},
+		"containerd unreadable": func(h *host) {
+			h.stall("runtime.service", 1)
+			h.write(filepath.Join(h.cgroups, "system.slice", "containerd.service", "io.pressure"), "garbage\n")
+		},
+		"cgroup v1 controllers": func(h *host) {
+			h.stall("runtime.service", 1)
+			h.stall("containerd.service", 1)
+			h.member(20, "4:memory:/x\n3:cpu,cpuacct:/x\n0::/system.slice/containerd.service\n")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHost(t)
+			prepare(h)
+			if _, err := CgroupPressure(h.proc, h.cgroups, 10, 20); err == nil {
+				t.Fatal("CgroupPressure succeeded, want an error so the caller uses whole-host pressure")
 			}
 		})
 	}

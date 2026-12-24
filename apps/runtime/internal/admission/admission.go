@@ -13,7 +13,7 @@
 //     and a StartWindow has passed without congestion: a burst that ended says nothing about the
 //     disk the next one finds. On a disk with headroom the window stays at MaxStarting and a
 //     burst starts at once; on a congested one it shrinks until starts stop adding to the stall.
-//   - I/O pressure: the io "some" stall share of the runtime's own cgroup, measured from the kernel's cumulative stall
+//   - I/O pressure: the io "some" stall share of the runtime and containerd cgroups, measured from the kernel's cumulative stall
 //     counter between two reads at least a second apart. The kernel's own avg10 trails a burst by
 //     about ten seconds; it is used only when no recent reading exists to measure against.
 //

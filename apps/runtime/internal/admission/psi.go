@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,22 +12,55 @@ import (
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/jobmetrics"
 )
 
-// IOPressureFile is the file whose I/O pressure says how much this runtime's own guests stall:
-// io.pressure of the cgroup the runtime runs in, which its Firecracker children share. Whole-host
-// pressure also counts work on disks no guest uses. On ubuntu0, cron jobs reading the HDD caused
-// most of the minutes over the limit, and each one held starts on an idle SSD. Without a unified
-// cgroup hierarchy the kernel keeps no such file, and whole-host pressure is the closest reading.
-func IOPressureFile(procRoot, cgroupRoot string) string {
-	host := filepath.Join(procRoot, "pressure", "io")
-	source, err := jobmetrics.ResolveCgroup(procRoot, cgroupRoot, os.Getpid())
-	if err != nil || source.V2 == "" {
-		return host
+// HostPressure reads whole-host I/O pressure.
+func HostPressure(procRoot string) Pressure {
+	return FilePressure(filepath.Join(procRoot, "pressure", "io"))
+}
+
+// CgroupPressure reads the I/O pressure of the cgroups the processes pids run in. It fails when
+// one of them has no readable io.pressure, as on a host without the unified hierarchy.
+//
+// Whole-host pressure also counts work on disks no guest uses. On ubuntu0, cron jobs reading the
+// HDD caused most of the minutes over the limit, and each one held starts on an idle SSD.
+//
+// The readings are summed. Stalls that overlap count twice, so the sum errs towards holding.
+func CgroupPressure(procRoot, cgroupRoot string, pids ...int) (Pressure, error) {
+	var sources []Pressure
+	seen := map[string]bool{}
+	for _, pid := range pids {
+		cgroup, err := jobmetrics.ResolveCgroup(procRoot, cgroupRoot, pid)
+		if err != nil {
+			return nil, err
+		}
+		if cgroup.V2 == "" {
+			return nil, errors.New("pressure: the host uses cgroup v1 controllers")
+		}
+		path := filepath.Join(cgroup.V2, "io.pressure")
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		source := FilePressure(path)
+		if _, err := source(); err != nil {
+			return nil, err
+		}
+		sources = append(sources, source)
 	}
-	own := filepath.Join(source.V2, "io.pressure")
-	if _, err := FilePressure(own)(); err != nil {
-		return host
+	if len(sources) == 0 {
+		return nil, errors.New("pressure: no process to measure")
 	}
-	return own
+	return func() (PSI, error) {
+		var sum PSI
+		for _, source := range sources {
+			reading, err := source()
+			if err != nil {
+				return PSI{}, err
+			}
+			sum.Avg10 = min(100, sum.Avg10+reading.Avg10)
+			sum.Total += reading.Total
+		}
+		return sum, nil
+	}, nil
 }
 
 // FilePressure reads io "some" pressure from path on each call. The file is a few bytes and the
