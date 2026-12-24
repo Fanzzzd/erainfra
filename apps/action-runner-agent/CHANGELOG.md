@@ -1,5 +1,11 @@
 # @erainfra/agent
 
+## 0.2.0-rc.29
+
+### Patch Changes
+
+- [#416](https://github.com/Fanzzzd/erainfra/pull/416) [`72b257b`](https://github.com/Fanzzzd/erainfra/commit/72b257b81b520f06de3388ec375d96fcf8591d86) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - The Windows image builder installs Node.js 24.24.0, the security release of 2026-12-07.
+
 ## 0.2.0-rc.28
 
 No changes in this release.

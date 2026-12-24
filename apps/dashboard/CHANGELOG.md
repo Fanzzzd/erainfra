@@ -1,5 +1,12 @@
 # @erainfra/dashboard
 
+## 0.2.0-rc.29
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @erainfra/backend@0.2.0-rc.29
+
 ## 0.2.0-rc.28
 
 ### Patch Changes

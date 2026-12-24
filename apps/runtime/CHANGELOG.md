@@ -1,5 +1,13 @@
 # @erainfra/runtime
 
+## 0.2.0-rc.29
+
+### Patch Changes
+
+- [#418](https://github.com/Fanzzzd/erainfra/pull/418) [`2d94c83`](https://github.com/Fanzzzd/erainfra/commit/2d94c83aab77bd1dfbb48e1ef29026c6ddea6583) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - The start budget measures I/O pressure from the cgroups of the runtime and containerd, so only stalls of guests and image work hold new starts. Work on other disks of the host no longer does.
+
+- [#417](https://github.com/Fanzzzd/erainfra/pull/417) [`87acbff`](https://github.com/Fanzzzd/erainfra/commit/87acbff80ed3a0b68d93f8d0698bc0960d7a119e) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - The start window reopens in full once nothing is starting and the disk has stayed quiet. One busy burst no longer makes later bursts start one at a time.
+
 ## 0.2.0-rc.28
 
 ### Patch Changes
