@@ -145,9 +145,9 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 	logger.SetOutput(io.Discard)
 	logger.SetLevel(logrus.PanicLevel)
 
-	// The host scheduler places the vCPU threads. v0.2.0-rc.27 pinned each guest to its own SMT
+	// The host scheduler places the vCPU threads. v0.2.0-rc.27 pinned guests to their own SMT
 	// siblings instead, so a 4 vCPU guest ran on two physical cores while the rest of the host
-	// idled, and parallel jobs took about 1.6 times as long.
+	// idled, and four busy processes did about a third less work per second.
 	machineCfg := models.MachineConfiguration{
 		VcpuCount:  fc.Int64(definition.profile.VCPUs),
 		MemSizeMib: fc.Int64(definition.profile.MemoryMiB),
