@@ -1,5 +1,11 @@
 # @erainfra/runtime
 
+## 0.2.0-rc.28
+
+### Patch Changes
+
+- [#414](https://github.com/Fanzzzd/erainfra/pull/414) [`0650b28`](https://github.com/Fanzzzd/erainfra/commit/0650b28774a913f4c49380b2cc448c459dd56760) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - Guests are no longer pinned to CPUs, and no longer see SMT siblings. v0.2.0-rc.27 pinned a guest to its own hyperthread siblings whenever one NUMA node had enough free CPUs, so a 4 vCPU guest ran on two physical cores while the rest of the host idled. On ubuntu0 (32 cores, 64 threads) four pinned processes signed 9100 RSA-2048 signatures a second against 14300 unpinned, and payable's test shards used 60% more CPU time. The host scheduler places vCPU threads again, as it did up to v0.2.0-rc.26.
+
 ## 0.2.0-rc.27
 
 ### Minor Changes
