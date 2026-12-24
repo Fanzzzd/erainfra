@@ -309,8 +309,11 @@ is reached:
   runtime last observed congestion. An idle runtime measures only when the Agent reads its state,
   every 30 seconds.
   On a disk with headroom a burst of up to `MAX_STARTING` starts at once.
-- **I/O pressure**: the host's io "some" stall share, measured from the kernel's cumulative stall
-  counter (`total=` in `/proc/pressure/io`) between readings at least a second apart. The kernel's
+- **I/O pressure**: the io "some" stall share of two cgroups added up: the runtime's, which holds its
+  guests, and containerd's, which pulls and unpacks images. It is measured from the kernel's
+  cumulative stall counter (`total=` in each cgroup's `io.pressure`) between readings at least a
+  second apart. Other work on the host does not count until it stalls one of these. Without the
+  unified cgroup hierarchy the runtime falls back to `/proc/pressure/io`. The kernel's
   avg10 trails a burst by about ten seconds, so the runtime uses it only when it has no reading
   from the last ten seconds to measure against.
 
