@@ -193,11 +193,12 @@ so no migration was needed. The host root had 612 GB free afterwards.
 9. Roll back by restoring the previous digest. Retain its base until the new image has passed
    the canary window. Garbage-collect old bases only after rollback is no longer required.
 
-## Guest-only refresh
+## Guest and Node 24 refresh
 
-A change to the guest or the Go cache helper does not need the full build.
+A change to the guest, the Go cache helper or the Node 24 release does not need the full build.
 `.github/workflows/images-full-guest.yml` takes an existing full image digest, checks the new
-guest against that image's runner environment, and appends one layer holding the two
-binaries. crane uploads only that layer and a new manifest. The result is a new candidate
+guest against that image's runner environment, and appends two layers: the two binaries, and the
+Node 24 that `images/ubuntu-24.04-js/Dockerfile` pins, in the tool cache. setup-node uses the tool
+cache only on an exact version match. crane uploads only those layers and a new manifest. The result is a new candidate
 digest that follows the same canary and repin steps as a full build. Run the full build again
 when anything else in the image changes, and at least weekly for Ubuntu security updates.

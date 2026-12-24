@@ -179,7 +179,7 @@ flowchart LR
 
 ## 开发
 
-你需要 Node.js 22.13 或更高版本（`.nvmrc` 固定为 CI 使用的 22.23.4）、pnpm 12.18.0、Go 1.27.5 或更高版本（以 `go.mod` 为准），以及一个 Convex 账号或本地 deployment；`apps/mesh` 还需要 rustup。先运行 `pnpm install`，再运行 `pnpm check`：它会执行 lint、格式检查、类型检查、900 行文件上限检查和每个包的测试，包括 Go 测试。[CONTRIBUTING.md](CONTRIBUTING.md) 列出了 CI 额外运行的 Go 和 Rust 检查以及提交规则，[Releases](docs/releases.md) 说明如何发版。
+你需要 Node.js 22.13 或更高版本（`.nvmrc` 固定为 CI 使用的 22.24.0）、pnpm 12.18.0、Go 1.27.5 或更高版本（以 `go.mod` 为准），以及一个 Convex 账号或本地 deployment；`apps/mesh` 还需要 rustup。先运行 `pnpm install`，再运行 `pnpm check`：它会执行 lint、格式检查、类型检查、900 行文件上限检查和每个包的测试，包括 Go 测试。[CONTRIBUTING.md](CONTRIBUTING.md) 列出了 CI 额外运行的 Go 和 Rust 检查以及提交规则，[Releases](docs/releases.md) 说明如何发版。
 
 ## 许可证
 

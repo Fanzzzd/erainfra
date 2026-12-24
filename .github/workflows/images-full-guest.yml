@@ -1,9 +1,11 @@
 name: EraInfra full image guest refresh
 
-# A guest-only change does not need the two-hour full image build. This job
-# appends one layer to an existing full image. The layer holds the guest and
-# the Go cache helper, built from this commit. crane uploads only that layer
-# and a new manifest, so the run takes minutes. It publishes a candidate tag
+# A guest or Node 24 change does not need the two-hour full image build. This job
+# appends two layers to an existing full image: the guest and the Go cache helper,
+# built from this commit, and the Node 24 that images/ubuntu-24.04-js/Dockerfile pins,
+# in the tool cache. setup-node skips its download only on an exact version match, and
+# the full build takes whichever 24.x was newest that day. crane uploads only these
+# layers and a new manifest, so the run takes minutes. It publishes a candidate tag
 # and changes no Profile; pin it on erainfra-canary-4vcpu-ubuntu-2404 first, as with a full build.
 on:
   workflow_dispatch:
@@ -59,18 +61,43 @@ jobs:
           [ "$(crane manifest "$image@$BASE_DIGEST" | jq -r .mediaType)" = application/vnd.oci.image.manifest.v1+json ]
           mkdir -p "$RUNNER_TEMP/base"
           crane export "$image@$BASE_DIGEST" - |
-            tar -x -C "$RUNNER_TEMP/base" --wildcards '*etc/erainfra/runner-environment.json'
+            tar -x -C "$RUNNER_TEMP/base" --wildcards '*etc/erainfra/runner-environment.json' 'etc/passwd'
           env_file=$(find "$RUNNER_TEMP/base" -name runner-environment.json -print -quit)
           [ -n "$env_file" ]
           "$RUNNER_TEMP/layer/usr/local/bin/runner-center-guest" --check-runner-environment "$env_file"
-      - name: Append the guest layer and publish a candidate
+      - name: Fetch the pinned Node 24 into a tool cache layer
+        run: |
+          set -euo pipefail
+          dockerfile=images/ubuntu-24.04-js/Dockerfile
+          version=$(sed -n 's/^ARG NODE_24_VERSION=//p' "$dockerfile")
+          [[ "$version" =~ ^24\.[0-9]+\.[0-9]+$ ]]
+          # The Dockerfile installs its default Node first and Node 24 second. A wrong
+          # pick fails the checksum below, because the file name carries the version.
+          sha=$(sed -n 's/.*amd64) node_arch=x64; node_sha=\([0-9a-f]\{64\}\) .*/\1/p' "$dockerfile" | sed -n 2p)
+          curl --fail --location --retry 5 --output "$RUNNER_TEMP/node.tar.xz" \
+            "https://nodejs.org/dist/v$version/node-v$version-linux-x64.tar.xz"
+          echo "$sha  $RUNNER_TEMP/node.tar.xz" | sha256sum --check --strict
+          cache="opt/hostedtoolcache/node/$version"
+          mkdir -p "$RUNNER_TEMP/node-layer/$cache/x64"
+          tar -xJf "$RUNNER_TEMP/node.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/node-layer/$cache/x64"
+          touch "$RUNNER_TEMP/node-layer/$cache/x64.complete"
+          [ "$("$RUNNER_TEMP/node-layer/$cache/x64/bin/node" --version)" = "v$version" ]
+          # The job account owns the tool cache. Only the version directory goes into the
+          # layer, so the directories above it keep the base image's owner and mode.
+          owner=$(awk -F: '$1 == "runner" { print $3 }' "$RUNNER_TEMP/base/etc/passwd")
+          group=$(awk -F: '$1 == "runner" { print $4 }' "$RUNNER_TEMP/base/etc/passwd")
+          [ -n "$owner" ] && [ -n "$group" ]
+          tar --sort=name --mtime=@0 --owner="$owner" --group="$group" --numeric-owner \
+            -C "$RUNNER_TEMP/node-layer" -cf "$RUNNER_TEMP/node-layer.tar" "$cache"
+      - name: Append the layers and publish a candidate
         run: |
           set -euo pipefail
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=0755 \
             -C "$RUNNER_TEMP/layer" -cf "$RUNNER_TEMP/guest-layer.tar" usr
           tar -tvf "$RUNNER_TEMP/guest-layer.tar"
           tag="guest-${GITHUB_SHA}"
-          crane append --base "$IMAGE@$BASE_DIGEST" --new_layer "$RUNNER_TEMP/guest-layer.tar" --new_tag "$IMAGE:$tag"
+          crane append --base "$IMAGE@$BASE_DIGEST" \
+            --new_layer "$RUNNER_TEMP/guest-layer.tar" --new_layer "$RUNNER_TEMP/node-layer.tar" --new_tag "$IMAGE:$tag"
           digest=$(crane digest "$IMAGE:$tag")
           # Every layer must carry an OCI media type, like the base.
           crane manifest "$IMAGE@$digest" |
