@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -48,8 +47,6 @@ type Runtime struct {
 	// hugePages tracks committed 2 MiB hugepage reservations across all live
 	// and parked microVMs so MAP_NORESERVE never overcommits the host pool.
 	hugePages *hugePagePool
-	// cpus assigns disjoint, single-NUMA, SMT-aligned CPU sets to microVMs.
-	cpus *cpuAllocator
 
 	recoveryMu   sync.Mutex
 	activeMu     sync.Mutex
@@ -212,7 +209,6 @@ func New(config Config) (*Runtime, error) {
 		return nil, fmt.Errorf("configure hugepages: %w", err)
 	}
 	runtime.hugePages = hugePages
-	runtime.cpus = newCPUAllocator(discoverCPUTopology(defaultSysfsRoot, goruntime.NumCPU()))
 	runtime.pool = newWarmPoolManager(runtime.newWarmSlot)
 	return runtime, nil
 }

@@ -19,6 +19,8 @@ import (
 	"time"
 )
 
+const defaultProcRoot = "/proc"
+
 const (
 	defaultHugePages2MDir    = "/sys/kernel/mm/hugepages/hugepages-2048kB"
 	hugePage2MSizeKiB        = 2048

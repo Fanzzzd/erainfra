@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/executor"
@@ -121,24 +120,16 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 		return nil, err
 	}
 
-	cpuRes := r.cpus.Reserve(int(definition.profile.VCPUs))
 	vmmExited := true
 	var waitVMMExit func() error
 	defer func() {
-		if returnedError == nil {
+		if returnedError == nil || hugePageRes == nil {
 			return
 		}
-		var releaseHuge, releaseCPU func()
-		if hugePageRes != nil {
-			releaseHuge = hugePageRes.Release
+		if !vmmExited {
+			slog.Warn("deferring host hugepage release after failed boot until Firecracker VMM exits", "vm", definition.id)
 		}
-		if cpuRes != nil {
-			releaseCPU = cpuRes.Release
-		}
-		if !vmmExited && (releaseHuge != nil || releaseCPU != nil) {
-			slog.Warn("deferring host hugepage/CPU release after failed boot until Firecracker VMM exits", "vm", definition.id)
-		}
-		releaseOnVMMExit(vmmExited, waitVMMExit, releaseHuge, releaseCPU)
+		releaseOnVMMExit(vmmExited, waitVMMExit, hugePageRes.Release)
 	}()
 
 	vmmContext, cancelVMM := context.WithCancel(context.Background())
@@ -154,12 +145,12 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 	logger.SetOutput(io.Discard)
 	logger.SetLevel(logrus.PanicLevel)
 
+	// The host scheduler places the vCPU threads. v0.2.0-rc.27 pinned each guest to its own SMT
+	// siblings instead, so a 4 vCPU guest ran on two physical cores while the rest of the host
+	// idled, and parallel jobs took about 1.6 times as long.
 	machineCfg := models.MachineConfiguration{
 		VcpuCount:  fc.Int64(definition.profile.VCPUs),
 		MemSizeMib: fc.Int64(definition.profile.MemoryMiB),
-	}
-	if shouldEnableGuestSMT(goruntime.GOARCH, definition.profile.VCPUs, readHostSMTActive(defaultSysfsRoot)) {
-		machineCfg.Smt = fc.Bool(true)
 	}
 
 	ensureSDKRequestTimeout()
@@ -198,31 +189,6 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 		return nil, fmt.Errorf("create Firecracker VM: %w", err)
 	}
 	waitVMMExit = func() error { return machine.Wait(context.Background()) }
-	// Pin the Firecracker VMM process before InstanceStart so Linux first-touch
-	// allocation places guest RAM and hugepages on the chosen local NUMA node,
-	// and spawned fc_vcpu threads inherit the affinity mask.
-	cpuPinned := false
-	if cpuRes != nil {
-		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(fc.Handler{
-			Name: "erainfra.PinVMMCPUs",
-			Fn: func(_ context.Context, machine *fc.Machine) error {
-				pid, pidErr := machine.PID()
-				if pidErr != nil {
-					slog.Warn("could not read Firecracker PID for CPU pinning", "vm", definition.id, "error", pidErr)
-					cpuRes.Release()
-					return nil
-				}
-				if pinErr := pinProcessCPUs(pid, cpuRes.CPUs()); pinErr != nil {
-					slog.Warn("could not pin Firecracker VMM to CPUs; continuing unpinned",
-						"vm", definition.id, "pid", pid, "node", cpuRes.NodeID(), "cpus", cpuRes.CPUs(), "error", pinErr)
-					cpuRes.Release()
-					return nil
-				}
-				cpuPinned = true
-				return nil
-			},
-		})
-	}
 	if hugePageRes != nil {
 		machine.Handlers.FcInit = machine.Handlers.FcInit.Append(fc.Handler{
 			Name: "erainfra.ConfigureHugePages",
@@ -294,19 +260,10 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 	if err != nil {
 		return nil, err
 	}
-	if cpuPinned && cpuRes != nil {
-		if pid, pidErr := machine.PID(); pidErr == nil {
-			pinVCPUThreads(defaultProcRoot, pid, cpuRes.CPUs(), pinProcessCPUs)
-		}
-	}
 
 	var releaseHugePages func()
 	if hugePageRes != nil {
 		releaseHugePages = hugePageRes.Release
-	}
-	var releaseCPUs func()
-	if cpuRes != nil {
-		releaseCPUs = cpuRes.Release
 	}
 	lease := &machineLease{
 		machine:          machine,
@@ -314,7 +271,6 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 		releaseLease:     releaseLease,
 		forgetRoot:       func() { r.roots.remove(snapshotKey) },
 		releaseHugePages: releaseHugePages,
-		releaseCPUs:      releaseCPUs,
 		cancelVMM:        cancelVMM,
 		console:          console,
 		consolePath:      consolePath,
