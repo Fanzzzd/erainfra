@@ -151,15 +151,34 @@ func TestQuietStartWindowsGrowTheWindowBack(t *testing.T) {
 	if _, err := g.Admit(context.Background()); err != nil { // waits out the burst; window 4
 		t.Fatal(err)
 	}
-	admitAtOnce(t, g, 3) // the window is full again with these
-	if _, err := g.Admit(context.Background()); err != nil {
-		t.Fatal(err)
+	_ = c.Sleep(context.Background(), 10*time.Second)
+	admitAtOnce(t, g, 3)
+	// The first start window ends while three are still open, so it grows the window by one: the
+	// window reopens in full only when nothing is starting.
+	_ = c.Sleep(context.Background(), 50*time.Second)
+	if state := g.State(); state.Starting != 3 || state.MaxStarting != 5 {
+		t.Fatalf("state after one quiet start window = %+v, want 3 starting in a window of 5", state)
 	}
-	// The first four started after the burst, so each finished start window grows the window.
-	_ = c.Sleep(context.Background(), 60*time.Second)
-	if state := g.State(); state.MaxStarting != 8 {
-		t.Fatalf("window after quiet start windows = %d, want it grown back to 8", state.MaxStarting)
+}
+
+func TestAnIdleQuietDiskReopensTheWindow(t *testing.T) {
+	c := newClock()
+	g := gate(t, DefaultBudget(), burstThenQuiet(c), c)
+	windowAt := func(elapsed time.Duration) int {
+		for c.since(time.Date(2026, 11, 12, 6, 0, 0, 0, time.UTC)) < elapsed {
+			g.State()
+			_ = c.Sleep(context.Background(), time.Second)
+		}
+		return g.State().MaxStarting
 	}
+	if window := windowAt(90 * time.Second); window != 4 {
+		t.Fatalf("window 50 s after the burst = %d, want it still halved to 4", window)
+	}
+	// The last congested reading is at 40 s, so a start window without congestion ends at 100 s.
+	if window := windowAt(101 * time.Second); window != 8 {
+		t.Fatalf("window after an idle, quiet start window = %d, want 8", window)
+	}
+	admitAtOnce(t, g, 8)
 }
 
 func TestAStartAdmittedDuringCongestionDoesNotGrowTheWindow(t *testing.T) {
