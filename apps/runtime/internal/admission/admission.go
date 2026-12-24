@@ -9,9 +9,10 @@
 //     window is learned, the way TCP learns its congestion window. It opens at MaxStarting, is
 //     halved when the host's I/O stall share reaches IOPressureLimit (at most once per
 //     StartWindow), and grows by one each time an Attempt finishes its start window with no
-//     congestion seen since it was admitted. On a disk with headroom the window stays at
-//     MaxStarting and a burst starts at once; on a congested one it shrinks until starts stop
-//     adding to the stall.
+//     congestion seen since it was admitted. It reopens at MaxStarting once nothing is starting
+//     and a StartWindow has passed without congestion: a burst that ended says nothing about the
+//     disk the next one finds. On a disk with headroom the window stays at MaxStarting and a
+//     burst starts at once; on a congested one it shrinks until starts stop adding to the stall.
 //   - I/O pressure: the host's io "some" stall share, measured from the kernel's cumulative stall
 //     counter between two reads at least a second apart. The kernel's own avg10 trails a burst by
 //     about ten seconds; it is used only when no recent reading exists to measure against.
@@ -294,7 +295,8 @@ func (g *Gate) blockedLocked(id uint64, now time.Time) string {
 
 // observeLocked brings the Gate up to now: it measures pressure, halves the window on
 // congestion, and retires the start windows that have ended, growing the window for each one
-// that saw no congestion.
+// that saw no congestion. With nothing starting on a disk that has stayed quiet, it reopens the
+// window in full.
 func (g *Gate) observeLocked(now time.Time) {
 	g.measureLocked(now)
 	if g.budget.MaxStarting == 0 {
@@ -316,6 +318,9 @@ func (g *Gate) observeLocked(now time.Time) {
 		}
 		return true
 	})
+	if len(g.starting) == 0 && now.Sub(g.seen) >= g.budget.StartWindow {
+		g.window = g.budget.MaxStarting
+	}
 }
 
 // measureLocked updates the stall share from a fresh reading. The share is the growth of the
