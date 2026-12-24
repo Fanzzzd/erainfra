@@ -35,10 +35,9 @@ type machineLease struct {
 	// forgetRoot takes the guest's root out of the runtime's live roots. It
 	// runs before releaseLease, so a live root's blocks are always still held.
 	forgetRoot func()
-	// releaseHugePages and releaseCPUs return the VM's host memory and CPU
-	// reservations only after the VMM process has exited.
+	// releaseHugePages returns the VM's host memory reservation only after the
+	// VMM process has exited.
 	releaseHugePages func()
-	releaseCPUs      func()
 	cancelVMM        context.CancelFunc
 	console          *os.File
 	consolePath      string
@@ -214,14 +213,13 @@ func (l *machineLease) cleanup(ctx context.Context, stop bool) error {
 			}
 			cancelKill()
 		}
-		if !vmmExited && (l.releaseHugePages != nil || l.releaseCPUs != nil) {
-			slog.Warn("deferring host hugepage/CPU release after teardown timeout until Firecracker VMM exits")
+		if !vmmExited && l.releaseHugePages != nil {
+			slog.Warn("deferring host hugepage release after teardown timeout until Firecracker VMM exits")
 		}
 		releaseOnVMMExit(
 			vmmExited,
 			func() error { return l.machine.Wait(context.Background()) },
 			l.releaseHugePages,
-			l.releaseCPUs,
 		)
 		if err := l.console.Close(); err != nil {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("close console log: %w", err))

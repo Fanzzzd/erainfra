@@ -268,9 +268,9 @@ func (r *hugePageReservation) Release() {
 
 // releaseOnVMMExit runs every non-nil release callback immediately when the VMM
 // is confirmed gone, or defers them to a background goroutine that waits for
-// waitFn to observe VMM exit. This prevents releasing hugepage or CPU
-// reservations while a VMM is still running, without leaking them permanently
-// when a teardown wait times out.
+// waitFn to observe VMM exit. This prevents releasing hugepage reservations
+// while a VMM is still running, without leaking them permanently when a
+// teardown wait times out.
 func releaseOnVMMExit(vmmExited bool, waitFn func() error, releases ...func()) {
 	var pending []func()
 	for _, fn := range releases {

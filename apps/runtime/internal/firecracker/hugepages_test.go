@@ -346,34 +346,22 @@ func TestReleaseOnVMMExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cpus := newCPUAllocator(cpuTopology{
-		nodes: []numaNode{{id: 0, cores: []coreGroup{{cpus: []int{0, 1}}, {cpus: []int{2, 3}}}}},
-	})
 
 	t.Run("confirmed exit releases synchronously without calling waitFn", func(t *testing.T) {
 		hpRes, err := pool.Reserve(512)
 		if err != nil || hpRes == nil {
 			t.Fatalf("Reserve(512) = %v, %v", hpRes, err)
 		}
-		cpuRes := cpus.Reserve(2)
-		if cpuRes == nil {
-			t.Fatal("cpus.Reserve(2) = nil")
-		}
 		waitCalled := false
 		releaseOnVMMExit(true, func() error {
 			waitCalled = true
 			return nil
-		}, hpRes.Release, cpuRes.Release)
+		}, hpRes.Release)
 		if waitCalled {
 			t.Fatal("waitFn should not run when vmmExited is true")
 		}
 		if pool.CommittedPages() != 0 {
 			t.Fatalf("committed = %d, want 0", pool.CommittedPages())
-		}
-		if next := cpus.Reserve(4); next == nil {
-			t.Fatal("CPUs were not released synchronously")
-		} else {
-			next.Release()
 		}
 	})
 
@@ -382,27 +370,20 @@ func TestReleaseOnVMMExit(t *testing.T) {
 		if err != nil || hpRes == nil {
 			t.Fatalf("Reserve(512) = %v, %v", hpRes, err)
 		}
-		cpuRes := cpus.Reserve(2)
-		if cpuRes == nil {
-			t.Fatal("cpus.Reserve(2) = nil")
-		}
 
 		vmmDone := make(chan struct{})
 		released := make(chan struct{})
 		releaseOnVMMExit(false, func() error {
 			<-vmmDone
 			return nil
-		}, hpRes.Release, cpuRes.Release, func() { close(released) })
+		}, hpRes.Release, func() { close(released) })
 
-		// While the VMM is still running, both reservations must remain held.
+		// While the VMM is still running, the reservation must remain held.
 		if pool.CommittedPages() != 256 {
 			t.Fatalf("committed while VMM alive = %d, want 256", pool.CommittedPages())
 		}
-		if full := cpus.Reserve(4); full != nil {
-			t.Fatalf("CPUs released while VMM still alive: %v", full.CPUs())
-		}
 
-		// Once the VMM finally exits, both reservations are freed (no permanent leak).
+		// Once the VMM finally exits, the reservation is freed (no permanent leak).
 		close(vmmDone)
 		select {
 		case <-released:
@@ -411,11 +392,6 @@ func TestReleaseOnVMMExit(t *testing.T) {
 		}
 		if pool.CommittedPages() != 0 {
 			t.Fatalf("committed after delayed VMM exit = %d, want 0", pool.CommittedPages())
-		}
-		if full := cpus.Reserve(4); full == nil {
-			t.Fatal("CPUs were not released after delayed VMM exit")
-		} else {
-			full.Release()
 		}
 	})
 }
