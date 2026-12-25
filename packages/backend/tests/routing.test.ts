@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import { FIRECRACKER_REQUIRED_CHECKS } from "../convex/isolation";
 import schema from "../convex/schema";
+import { START_HOLD_WORTH_WAITING_S } from "../convex/startBudget";
 
 const modules = import.meta.glob("../convex/**/*.ts");
 type Harness = TestConvex<typeof schema>;
@@ -604,6 +605,21 @@ describe("start budget", () => {
 
     expect(await route(t)).toMatchObject({ route: "fallback", reason: "over-start-budget" });
   });
+
+  it.each([
+    { maxHoldSeconds: START_HOLD_WORTH_WAITING_S, expected: "profile" },
+    { maxHoldSeconds: START_HOLD_WORTH_WAITING_S + 1, expected: "fallback" },
+  ])(
+    "answers $expected over budget with a hold of $maxHoldSeconds s",
+    async ({ maxHoldSeconds, expected }) => {
+      const t = convexTest(schema, modules);
+      await registerProfile(t);
+      await addReadyWorker(t, "worker-a");
+      await heartbeat(t, "worker-a", { ...overBudget, maxHoldSeconds });
+
+      expect(await route(t)).toMatchObject({ route: expected });
+    },
+  );
 
   it("routes again once the Worker reports it is under budget", async () => {
     const t = convexTest(schema, modules);

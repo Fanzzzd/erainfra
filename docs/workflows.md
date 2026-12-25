@@ -142,8 +142,10 @@ UTC day, route and reason for a repository and time range, for billing reconcili
 
 A Worker over its start budget answers the fallback too (`over-start-budget`). Its runtime holds
 an Attempt's start while its learned start window is full or the host's I/O stall is at the limit,
-for at most 120 seconds, and the Agent reports that state every 30 seconds. A job already sent to the Worker waits out the hold. The router sends the next
-one to the fallback while every ready Worker is over budget. [Start budget](workers.md#start-budget)
+for at most `RC_MAX_START_HOLD_S` (120 seconds by default), and the Agent reports that state every
+30 seconds. A job already sent to the Worker waits out the hold. The router sends the next one to
+the fallback while every ready Worker is over budget. A Worker whose longest hold is 30 seconds or
+less keeps getting jobs, because a hosted run costs more than the wait. [Start budget](workers.md#start-budget)
 lists the settings.
 
 The answer covers one job. Jobs that share it, such as a matrix, all go to the Profile on a "yes"
