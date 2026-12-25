@@ -7,8 +7,8 @@ export const fallbackReasonValidator = v.union(
   v.literal("no-controller"),
   v.literal("no-ready-worker"),
   v.literal("saturated"),
-  // Every schedulable Worker is over its start budget, so a job sent there would wait for its
-  // start (startBudget.ts).
+  // Every schedulable Worker is over its start budget and may hold a start for longer than a job
+  // should wait (startBudget.ts).
   v.literal("over-start-budget"),
 );
 

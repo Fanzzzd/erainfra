@@ -6,7 +6,6 @@ import { describe, expect, it } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import { FIRECRACKER_REQUIRED_CHECKS } from "../convex/isolation";
 import schema from "../convex/schema";
-import { START_HOLD_WORTH_WAITING_S } from "../convex/startBudget";
 
 const modules = import.meta.glob("../convex/**/*.ts");
 type Harness = TestConvex<typeof schema>;
@@ -607,8 +606,9 @@ describe("start budget", () => {
   });
 
   it.each([
-    { maxHoldSeconds: START_HOLD_WORTH_WAITING_S, expected: "profile" },
-    { maxHoldSeconds: START_HOLD_WORTH_WAITING_S + 1, expected: "fallback" },
+    { maxHoldSeconds: 0, expected: "profile" },
+    { maxHoldSeconds: 30, expected: "profile" },
+    { maxHoldSeconds: 31, expected: "fallback" },
   ])(
     "answers $expected over budget with a hold of $maxHoldSeconds s",
     async ({ maxHoldSeconds, expected }) => {
@@ -620,6 +620,17 @@ describe("start budget", () => {
       expect(await route(t)).toMatchObject({ route: expected });
     },
   );
+
+  it("routes to the Profile while one of two Workers over budget has a short hold", async () => {
+    const t = convexTest(schema, modules);
+    await registerProfile(t);
+    await addReadyWorker(t, "worker-a");
+    await addReadyWorker(t, "worker-b");
+    await heartbeat(t, "worker-a", overBudget);
+    await heartbeat(t, "worker-b", { ...overBudget, maxHoldSeconds: 20 });
+
+    expect(await route(t)).toEqual({ route: "profile", executor: "firecracker" });
+  });
 
   it("routes again once the Worker reports it is under budget", async () => {
     const t = convexTest(schema, modules);

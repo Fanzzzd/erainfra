@@ -604,7 +604,7 @@ function pump() {
 async function heartbeat() {
   try {
     // Only a Firecracker Worker has a start budget; the runtime holds starts, and the control
-    // plane routes new jobs elsewhere while this reports overBudget.
+    // plane decides from this state whether new jobs go elsewhere (convex/startBudget.ts).
     const startBudget =
       preparedFirecrackerProfiles.size > 0 ? await readAdmissionState() : undefined;
     let machine: { maxSlots: number };

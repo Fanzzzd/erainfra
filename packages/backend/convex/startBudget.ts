@@ -11,7 +11,7 @@ export const START_BUDGET_FRESH_MS = 90_000;
  * heartbeat: a shorter hold can end before the next report, and a hosted run of the same job costs
  * minutes more than the hold does.
  */
-export const START_HOLD_WORTH_WAITING_S = 30;
+const START_HOLD_WORTH_WAITING_S = 30;
 
 /**
  * Whether a job should avoid this Worker because of its start budget: the budget is spent, and the

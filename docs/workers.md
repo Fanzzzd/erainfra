@@ -329,8 +329,8 @@ Attempts start in arrival order. A 0 turns that limit off. Set them on
 (300 seconds), so keep `MAX_START_HOLD_S` well below it. The runtime logs each hold as
 `held Attempt for the start budget`. `runner-center-runtime admission` prints the current state:
 `maxStarting` is the start window now and `ioSomeAvg10` the stall share last measured. The Agent
-forwards it every 30 seconds; `/runs-on` answers the fallback while every ready Worker is over
-budget ([workflows](workflows.md)).
+forwards it every 30 seconds; [workflows](workflows.md#fall-back-to-github-hosted-runners)
+says when `/runs-on` answers the fallback because of it.
 
 Until 2026-11-16 the window was a fixed 2 per 60 seconds. After guests began keeping job writes in
 memory ([Guest writeback](#guest-writeback)) that held 329 of 338 Attempts on ubuntu0 for
