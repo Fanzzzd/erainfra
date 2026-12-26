@@ -227,7 +227,7 @@ that `--uninstall` removes:
   removal while keeping `discard_blocks = false`.
 - **Limit on `dmsetup` waits (`runner-center-udev-wait.timer`)**: `dmsetup` waits for udev to confirm
   each device change, and a lost confirmation would block every later snapshot. Every 30 seconds the
-  timer ends waits that saw no activity for a minute, on the whole host. It logs each one:
+  timer ends a blocked wait that saw no activity for a minute, on the whole host. It logs each one:
   `journalctl -t runner-center-udev-wait`.
 
 Log out and back in after the group change, then run `rc doctor`. The user-owned release binary is

@@ -2896,67 +2896,70 @@ exec /bin/cp "$@"
     const provisioner = repoFile("deploy", "provision-firecracker-host.sh").toString("utf8");
     const helper = provisioner.match(/<<'UDEVWAIT'\n([\s\S]*?)\nUDEVWAIT\n/)?.[1];
 
-    // `dmsetup create` waits until its cookie is gone, as the real one waits for udev. The cookie
-    // file holds the wait's age in minutes.
-    const dmsetup = `#!/bin/sh
-cookie="$RC_TEST_ROOT/cookie"
-case "$*" in
-  "create snap")
-    while [ -e "$cookie" ]; do sleep 0.05; done
-    echo created ;;
-  udevcookies)
-    echo "Cookie Semid Value Last semop time Last change time"
-    if [ -e "$cookie" ]; then echo "0xd4d6961 7 1"; fi ;;
-  "--yes udevcomplete_all 1")
-    if [ -e "$cookie" ] && [ "$(cat "$cookie")" -ge 1 ]; then
-      rm "$cookie"
-      echo "1 semaphores with keys prefixed by 3405 (0xd4d) destroyed. 0 skipped."
-    else
-      echo "0 semaphores with keys prefixed by 3405 (0xd4d) destroyed. 1 skipped."
-    fi ;;
-  *) echo "unexpected: $*" >&2; exit 2 ;;
-esac
-`;
+    // The table is the host's semaphores as /proc/sysvipc/sem lists them. `dmsetup create` waits
+    // until its semaphore is gone, as the real one waits for udev.
+    const stubs = {
+      dmsetup:
+        '#!/bin/sh\nwhile grep -q 223177057 "$RC_TEST_ROOT/sem"; do sleep 0.05; done\necho created\n',
+      ipcs: `#!/bin/sh
+printf 'Semaphore Array semid=%s\\nuid=0\\t gid=0\\nnsems = 1\\n' "$3"
+printf 'semnum     value      ncount     zcount     pid\\n0          1          0          %s          9\\n' "$RC_TEST_WAITING"
+`,
+      ipcrm: `#!/bin/sh
+grep -v " $2 " "$RC_TEST_ROOT/sem" > "$RC_TEST_ROOT/next"; mv "$RC_TEST_ROOT/next" "$RC_TEST_ROOT/sem"
+`,
+      logger: '#!/bin/sh\necho "$*" >> "$RC_TEST_ROOT/journal"\n',
+    };
+    const DM_KEY = 0x0d4d6961;
 
-    function host(waitedMinutes?: number) {
+    function host({ key = DM_KEY, ageSeconds = 90, waiting = 1 }) {
       const root = mkdtempSync(path.join(tmpdir(), "rc-udev-wait-"));
       sandboxes.push(root);
-      writeExecutable(path.join(root, "dmsetup"), dmsetup);
-      writeExecutable(
-        path.join(root, "logger"),
-        '#!/bin/sh\necho "$*" >> "$RC_TEST_ROOT/journal"\n',
+      for (const [name, stub] of Object.entries(stubs)) {
+        writeExecutable(path.join(root, name), stub);
+      }
+      const table = path.join(root, "sem");
+      const active = Math.floor(Date.now() / 1000) - ageSeconds;
+      writeFileSync(
+        table,
+        "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n" +
+          ` ${key}          7   600          1     0     0     0     0 ${active} ${active}\n`,
       );
-      const cookie = path.join(root, "cookie");
-      if (waitedMinutes !== undefined) writeFileSync(cookie, String(waitedMinutes));
       const run = (script: string) =>
-        spawnSync("sh", ["-c", script], {
+        spawnSync("sh", ["-c", script.replace("/proc/sysvipc/sem", table)], {
           encoding: "utf8",
-          env: { PATH: `${root}:${process.env.PATH}`, RC_TEST_ROOT: root },
+          env: {
+            PATH: `${root}:${process.env.PATH}`,
+            RC_TEST_ROOT: root,
+            RC_TEST_WAITING: String(waiting),
+          },
           timeout: 5_000,
         });
       return {
         run,
-        waits: () => existsSync(cookie),
+        semaphores: () => readFileSync(table, "utf8").trim().split("\n").length - 1,
         journal: () => readLog(path.join(root, "journal")),
       };
     }
 
     // ubuntu0, 2026-12-26: udev lost one confirmation, and containerd's dmsetup waited for hours.
     it("lets a dmsetup whose confirmation was lost finish with success, and logs it", () => {
-      const { run, journal } = host(1);
-      const result = run(`dmsetup create snap & waiting=$!\n${helper ?? ""}\nwait "$waiting"`);
+      const { run, journal } = host({});
+      const result = run(`dmsetup create snap & created=$!\n${helper ?? ""}\nwait "$created"`);
       expect(result).toMatchObject({ signal: null, status: 0, stdout: "created\n" });
       expect(journal()).toContain("-p daemon.err -t runner-center-udev-wait");
-      expect(journal()).toContain("0xd4d6961");
+      expect(journal()).toContain("cookie 0xd4d6961");
     });
 
     it.each([
-      ["a wait younger than a minute", 0],
-      ["a host where nothing waits", undefined],
-    ])("leaves %s alone", (_name, waitedMinutes) => {
-      const { run, waits, journal } = host(waitedMinutes);
+      // Its owner may have suspended a device and still be changing it.
+      ["an old cookie nobody waits on", { waiting: 0 }],
+      ["a wait younger than a minute", { ageSeconds: 20 }],
+      ["another program's semaphore", { key: 0x0d4e0001 }],
+    ])("leaves %s alone", (_name, semaphore) => {
+      const { run, semaphores, journal } = host(semaphore);
       expect(run(helper ?? "exit 9")).toMatchObject({ status: 0, stderr: "" });
-      expect(waits()).toBe(waitedMinutes !== undefined);
+      expect(semaphores()).toBe(1);
       expect(journal()).toBe("");
     });
   });

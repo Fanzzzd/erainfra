@@ -1040,7 +1040,7 @@ fi
 step 'Checking host prerequisites'
 # thin_check is provided by thin-provisioning-tools. The CNI ptp and firewall plugins and the
 # runtime's guest address recovery drive iptables.
-for tool in curl tar sha256sum dmsetup nft iptables systemctl blockdev pgrep thin_check cmp; do
+for tool in curl tar sha256sum dmsetup nft iptables systemctl blockdev pgrep thin_check cmp ipcs ipcrm; do
   command -v "$tool" >/dev/null 2>&1 || fail "$tool is required; install it first"
 done
 CONTAINERD_BIN=$(command -v containerd || true)
@@ -1347,22 +1347,27 @@ step 'Limiting how long dmsetup waits for udev'
 # When one confirmation was lost (ubuntu0, 2026-12-26), containerd's dmsetup waited
 # for hours, every later snapshot waited behind it, and no job started.
 #
-# This ends a wait that saw no activity for a minute. The kernel has finished the
-# change by then, and dmsetup returns success. dmsetup is never stopped: a stopped
-# one can leave a device suspended, or a snapshot taken from a device in use.
+# This removes the semaphore of a wait that saw no activity for a minute, if a
+# process is blocked on it. The kernel has finished the change by then, and
+# dmsetup returns success. A semaphore without a waiter stays: its owner may still
+# be changing the device. dmsetup is never stopped: a stopped one can leave a
+# device suspended, or a snapshot taken from a device in use.
 # A timer does it because containerd runs dmsetup itself and has no setting for it.
 cat > "$UDEV_WAIT_SCRIPT" <<'UDEVWAIT'
 #!/bin/sh
 # Installed by provision-firecracker-host.sh and run by runner-center-udev-wait.timer.
 set -eu
-waits=$(dmsetup udevcookies)
-[ "$(printf '%s\n' "$waits" | wc -l)" -gt 1 ] || exit 0
-ended=$(dmsetup --yes udevcomplete_all 1)
-case "$ended" in
-  '0 semaphores '*) exit 0 ;;
-esac
-logger -p daemon.err -t runner-center-udev-wait -- \
-  "udev did not confirm a device-mapper change within a minute, so dmsetup no longer waits for it. $ended Waits before: $waits"
+export LC_ALL=C
+# Key, id, last operation and creation time. device-mapper's keys are 0x0d4dNNNN.
+awk -v now="$(date +%s)" 'NR > 1 && int($1 / 65536) == 3405 && now - $9 >= 60 && now - $10 >= 60 {
+  print $1, $2 }' /proc/sysvipc/sem |
+  while read -r key id; do
+    waiting=$(ipcs -s -i "$id" | awk '$1 == "0" { print $4 }')
+    [ "${waiting:-0}" -gt 0 ] || continue
+    ipcrm -s "$id"
+    logger -p daemon.err -t runner-center-udev-wait -- \
+      "udev did not confirm the device-mapper change with cookie $(printf '0x%x' "$key") for a minute; ended the wait"
+  done
 UDEVWAIT
 chmod 0755 "$UDEV_WAIT_SCRIPT"
 
