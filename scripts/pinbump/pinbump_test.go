@@ -114,7 +114,7 @@ func fakeVerify(_ context.Context, _, signature []byte) error {
 func pinnedFiles(t *testing.T) []string {
 	t.Helper()
 	files := []string{
-		dockerfilePath, smokePath, readmePath, goModPath, provisionMacPath, provisionLinuxSh,
+		dockerfilePath, smokePath, readmePath, readmeZhPath, nvmrcPath, goModPath, provisionMacPath, provisionLinuxSh,
 		buildImagePath, provisionersTest, catalogPath, netprobePath,
 	}
 	root := repoRoot(t)
@@ -261,6 +261,10 @@ func TestBumpsEveryPinInTheRealTree(t *testing.T) {
 		"node_arch=x64; node_sha="+fixtureSHA("node-v22.99.0-linux-x64.tar.xz"),
 		"node_arch=arm64; node_sha="+fixtureSHA("node-v22.99.0-linux-arm64.tar.xz"))
 	mustContain(t, dir, smokePath, "'v22.99.0'")
+	// CI reads .nvmrc, and both READMEs quote it.
+	mustContain(t, dir, nvmrcPath, "22.99.0\n")
+	mustContain(t, dir, readmePath, "`.nvmrc` pins 22.99.0")
+	mustContain(t, dir, readmeZhPath, "22.99.0", "Go 1.27.99")
 	// The tool-cache Node 24 shares its block's variable name (node_sha) with
 	// the default Node, so its edit has to find the block by its ARG.
 	mustContain(t, dir, dockerfilePath,
@@ -316,6 +320,8 @@ func TestBumpsEveryPinInTheRealTree(t *testing.T) {
 		dockerfilePath:   {"ARG NODE_24_VERSION=" + oldNode24, oldRunner, oldNode, oldGo, oldGH, oldSetupNode, oldPnpmSetup},
 		smokePath:        {oldNode, oldNode24, oldGo, strings.ReplaceAll(oldGo, ".", `\.`), strings.ReplaceAll(oldGH, ".", `\.`), oldSetupNode},
 		readmePath:       {oldNode, oldNode24, oldGH},
+		readmeZhPath:     {oldNode, oldNode24, oldGo, oldGH},
+		nvmrcPath:        {oldNode},
 		provisionMacPath: {oldRunner},
 		catalogPath:      {"actions-runner:" + oldRunner},
 		goModPath:        {"go " + oldGo},

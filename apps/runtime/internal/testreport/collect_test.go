@@ -198,10 +198,12 @@ func TestMatchPattern(t *testing.T) {
 func TestBuildBoundsWhatAReportCarries(t *testing.T) {
 	var parsed []parsedCase
 	for index := range MaxCases + 10 {
-		parsed = append(parsed, parsedCase{Suite: "s", Name: fmt.Sprintf("fail-%04d", index), Status: StatusFailed, Message: "m"})
+		name := fmt.Sprintf("fail-%04d", index)
+		parsed = append(parsed, parsedCase{ID: CaseID("s", name), Suite: "s", Name: name, Status: StatusFailed, Message: "m"})
 	}
 	for index := range MaxPassed + 10 {
-		parsed = append(parsed, parsedCase{Suite: "s", Name: fmt.Sprintf("pass-%05d", index), Status: StatusPassed, DurationMs: int64(index)})
+		name := fmt.Sprintf("pass-%05d", index)
+		parsed = append(parsed, parsedCase{ID: CaseID("s", name), Suite: "s", Name: name, Status: StatusPassed, DurationMs: int64(index)})
 	}
 	report := Build(parsed)
 	if err := report.Validate(); err != nil {

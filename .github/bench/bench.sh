@@ -13,7 +13,7 @@
 #              then tens of thousands of small file writes
 #   typecheck  the TypeScript packages' typecheck: CPU-bound, reads node_modules once
 #   test       the TypeScript packages' tests: the shape a consumer's failing
-#              step had (#137). The three Go packages are excluded so the
+#              step had (#137). The four Go packages are excluded so the
 #              workload needs no Go toolchain on any leg
 #   seqwrite   1 GiB sequential write through the page cache, then fsync
 #
@@ -54,7 +54,7 @@ export npm_config_store_dir="$scratch/pnpm-store"
 t0=$(now); pnpm install --frozen-lockfile >"$scratch/install.log" 2>&1 || { tail -20 "$scratch/install.log"; exit 1; }
 report install "$(elapsed "$t0" "$(now)")"
 
-set -- --filter='!@erainfra/cache-service' --filter='!@erainfra/controller' --filter='!@erainfra/runtime'
+set -- --filter='!@erainfra/cache-service' --filter='!@erainfra/controller' --filter='!@erainfra/erainfra-cli' --filter='!@erainfra/runtime'
 t0=$(now); pnpm exec turbo run typecheck "$@" --no-cache >"$scratch/typecheck.log" 2>&1 || { tail -20 "$scratch/typecheck.log"; exit 1; }
 report typecheck "$(elapsed "$t0" "$(now)")"
 

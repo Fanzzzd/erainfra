@@ -706,6 +706,91 @@ describe("readiness-gated Attempt scheduling", () => {
       expect((await t.run(async (ctx) => ctx.db.get(id)))?.state).toBe("completed");
     });
 
+    it("keeps the job of a JobStarted that arrives after the executor exit", async () => {
+      const { t, id } = await readyAttempt();
+      await t.mutation(api.workerApi.reportAttempt, {
+        token: "token-alpha",
+        attemptId: id,
+        exitCode: 0,
+        runnerExit: { exitCode: 0, ranJob: true },
+      });
+      const exitedAt = (await t.run(async (ctx) => ctx.db.get(id)))?.finishedAt ?? 0;
+      const started = {
+        profile: CONTRACT.profile,
+        runnerName: "runner-a",
+        jobId: "job-1",
+        repository: "app",
+        owner: "acme",
+        displayName: "test",
+        workflowRunId: 99,
+        runnerAssignedAt: exitedAt - 5_000,
+      };
+      await t.mutation(internal.controllerApi.markJobStarted, started);
+      const facts = {
+        state: "completed",
+        repo: "app",
+        owner: "acme",
+        jobId: "job-1",
+        displayName: "test",
+        workflowRunId: 99,
+        startedAt: exitedAt - 5_000,
+        finishedAt: exitedAt,
+      };
+      expect(await t.run(async (ctx) => ctx.db.get(id))).toMatchObject(facts);
+
+      // The controller's second JobStarted brings only the branch.
+      await t.mutation(internal.controllerApi.markJobStarted, { ...started, headBranch: "main" });
+      expect(await t.run(async (ctx) => ctx.db.get(id))).toMatchObject({
+        ...facts,
+        headBranch: "main",
+      });
+    });
+
+    it("never starts a job after its executor exit when GitHub sent no assign time", async () => {
+      const { t, id } = await readyAttempt();
+      await t.mutation(api.workerApi.reportAttempt, {
+        token: "token-alpha",
+        attemptId: id,
+        exitCode: 0,
+        runnerExit: { exitCode: 0, ranJob: true },
+      });
+      await t.run(async (ctx) => ctx.db.patch(id, { finishedAt: 1_000 }));
+      await t.mutation(internal.controllerApi.markJobStarted, {
+        profile: CONTRACT.profile,
+        runnerName: "runner-a",
+      });
+      expect((await t.run(async (ctx) => ctx.db.get(id)))?.startedAt).toBe(1_000);
+    });
+
+    it.each([
+      ["Succeeded", null],
+      ["Failed", "Executor exited with code 1"],
+    ])("reports the executor's failure on a job that %s: %s", async (result, error) => {
+      const { t, id } = await readyAttempt();
+      await t.mutation(internal.controllerApi.markJobStarted, {
+        profile: CONTRACT.profile,
+        runnerName: "runner-a",
+        jobId: "job-1",
+      });
+      await t.mutation(api.workerApi.reportAttempt, {
+        token: "token-alpha",
+        attemptId: id,
+        exitCode: 1,
+      });
+      await t.mutation(internal.controllerApi.markJobCompleted, {
+        profile: CONTRACT.profile,
+        runnerName: "runner-a",
+        jobId: "job-1",
+        result,
+        finishedAt: Date.now(),
+      });
+      const view = await t.query(internal.operatorApi.attempt, { id });
+      if (view === null) throw new Error("missing attempt");
+      const json = attemptDetailJson(view);
+      expect(json).toMatchObject({ state: "completed", result, error });
+      expect(json.cause?.code ?? null).toBe(error === null ? null : "executor-failed");
+    });
+
     it("does not fail a running Attempt whatever the guest says", async () => {
       const { t, id } = await readyAttempt();
       await t.mutation(internal.controllerApi.markJobStarted, {

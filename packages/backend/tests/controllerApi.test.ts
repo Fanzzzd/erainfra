@@ -378,6 +378,27 @@ describe("scale-set Attempt protocol", () => {
     ).rejects.toThrow(/cannot be removed/);
   });
 
+  it("drops the cancel reason of an Attempt whose job GitHub reports succeeded", async () => {
+    const t = convexTest(schema, modules);
+    await registerProfile(t);
+    const runner = { profile: "erainfra-4vcpu-ubuntu-2404", runnerName: "runner-a" };
+    await t.mutation(internal.controllerApi.createAttempt, {
+      ...CONTRACT,
+      ...runner,
+      runnerId: 1,
+      encodedJITConfig: "secret",
+    });
+    await t.mutation(internal.controllerApi.cancelAttempt, { ...runner, reason: "scale down" });
+    await t.mutation(internal.controllerApi.markJobCompleted, {
+      ...runner,
+      result: "succeeded",
+      finishedAt: 400,
+    });
+    const stored = await t.run(async (ctx) => ctx.db.query("attempts").first());
+    expect(stored).toMatchObject({ state: "completed", result: "succeeded" });
+    expect(stored?.cancelReason).toBeUndefined();
+  });
+
   it("deletes the secret when reconciliation times out an unassigned Attempt", async () => {
     const t = convexTest(schema, modules);
     await registerProfile(t);

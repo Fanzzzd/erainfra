@@ -48,17 +48,21 @@ jobs:
           cat /etc/resolv.conf
           : > connects.txt
           for _ in $(seq 1 "$COUNT"); do
-            curl -so /dev/null --connect-timeout 20 --max-time 30 \
-              -w '%{time_connect} %{time_appconnect} %{http_code} %{time_namelookup}\n' https://github.com/ >> connects.txt \
-              || echo "fail fail $?" >> connects.txt
+            # curl prints its -w line, with a connect time of 0, for a failed connect too.
+            row=$(curl -so /dev/null --connect-timeout 20 --max-time 30 \
+              -w '%{time_connect} %{time_appconnect} %{http_code} %{time_namelookup}' https://github.com/) \
+              || row="fail fail $? ${row##* }"
+            echo "$row" >> connects.txt
             sleep 1
           done
           sort -n -k4 connects.txt | awk '{ d = $4 } END { printf "slowest name lookup %s s\n", d }'
           sort -n connects.txt | awk -v limit="$LIMIT" '
-            { n++; c[n] = $1 }
+            # A failed connect is over the limit and has no time, so the percentiles leave it out.
+            { n++ }
+            $1 != "fail" { c[++ok] = $1 }
             $1 == "fail" || $1 + 0 > limit + 0 { bad++ }
             END {
-              printf "connects=%d p50=%s p90=%s max=%s over_limit=%d\n", n, c[int(n * 0.5)], c[int(n * 0.9)], c[n], bad
-              printf "| connects | p50 s | p90 s | max s | over %s s |\n|---|---|---|---|---|\n| %d | %s | %s | %s | %d |\n", limit, n, c[int(n * 0.5)], c[int(n * 0.9)], c[n], bad >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "connects=%d p50=%s p90=%s max=%s over_limit=%d\n", n, c[int(ok * 0.5)], c[int(ok * 0.9)], c[ok], bad
+              printf "| connects | p50 s | p90 s | max s | over %s s |\n|---|---|---|---|---|\n| %d | %s | %s | %s | %d |\n", limit, n, c[int(ok * 0.5)], c[int(ok * 0.9)], c[ok], bad >> ENVIRON["GITHUB_STEP_SUMMARY"]
               exit bad > 0
             }'

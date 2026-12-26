@@ -166,6 +166,17 @@ func (t *tree) replaceToken(rel, old, new string, lo int) error {
 	return nil
 }
 
+// replaceInReadmes moves a version in README.md and in its Chinese
+// translation, which quotes the same pins. Neither has to name it.
+func (t *tree) replaceInReadmes(old, new string) error {
+	for _, rel := range []string{readmePath, readmeZhPath} {
+		if err := t.replaceToken(rel, old, new, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func replaceStandalone(s, old, new string) (string, int) {
 	if old == "" {
 		return s, 0
