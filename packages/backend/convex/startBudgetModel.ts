@@ -5,8 +5,8 @@ import { v, type Infer } from "convex/values";
  *
  * The runtime holds an Attempt's start while too many others are still starting or the host's
  * I/O pressure is over the limit, for at most maxHoldSeconds. A job routed to a Worker over
- * budget therefore waits; the `/runs-on` router sends new jobs to the fallback instead
- * (routing.profileRoute). Attempts already created are placed as before: their jobs are queued
+ * budget therefore waits; the `/runs-on` router sends new jobs to the fallback instead when that
+ * wait may be long (startBudget.isOverStartBudget). Attempts already created are placed as before: their jobs are queued
  * on the scale set and have nowhere else to go.
  *
  * testdata/admission-state.golden.json is the shape; the runtime's Go test writes it.

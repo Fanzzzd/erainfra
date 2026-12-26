@@ -605,6 +605,33 @@ describe("start budget", () => {
     expect(await route(t)).toMatchObject({ route: "fallback", reason: "over-start-budget" });
   });
 
+  it.each([
+    { maxHoldSeconds: 0, expected: "profile" },
+    { maxHoldSeconds: 30, expected: "profile" },
+    { maxHoldSeconds: 31, expected: "fallback" },
+  ])(
+    "answers $expected over budget with a hold of $maxHoldSeconds s",
+    async ({ maxHoldSeconds, expected }) => {
+      const t = convexTest(schema, modules);
+      await registerProfile(t);
+      await addReadyWorker(t, "worker-a");
+      await heartbeat(t, "worker-a", { ...overBudget, maxHoldSeconds });
+
+      expect(await route(t)).toMatchObject({ route: expected });
+    },
+  );
+
+  it("routes to the Profile while one of two Workers over budget has a short hold", async () => {
+    const t = convexTest(schema, modules);
+    await registerProfile(t);
+    await addReadyWorker(t, "worker-a");
+    await addReadyWorker(t, "worker-b");
+    await heartbeat(t, "worker-a", overBudget);
+    await heartbeat(t, "worker-b", { ...overBudget, maxHoldSeconds: 20 });
+
+    expect(await route(t)).toEqual({ route: "profile", executor: "firecracker" });
+  });
+
   it("routes again once the Worker reports it is under budget", async () => {
     const t = convexTest(schema, modules);
     await registerProfile(t);

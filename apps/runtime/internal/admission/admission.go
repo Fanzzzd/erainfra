@@ -18,8 +18,8 @@
 //     about ten seconds; it is used only when no recent reading exists to measure against.
 //
 // The wait is bounded, because a job routed to this Worker has nowhere else to go; past MaxHold
-// the start goes ahead anyway. The control plane reads State to route new jobs elsewhere while
-// the Worker is over budget.
+// the start goes ahead anyway. The control plane reads State to decide whether new jobs go
+// elsewhere (packages/backend/convex/startBudget.ts).
 package admission
 
 import (
