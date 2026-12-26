@@ -2912,7 +2912,7 @@ grep -v " $2 " "$RC_TEST_ROOT/sem" > "$RC_TEST_ROOT/next"; mv "$RC_TEST_ROOT/nex
     };
     const DM_KEY = 0x0d4d6961;
 
-    function host({ key = DM_KEY, ageSeconds = 90, waiting = 1 }) {
+    function host({ key = DM_KEY, shape = "600 1 0", ageSeconds = 90, waiting = 1 }) {
       const root = mkdtempSync(path.join(tmpdir(), "rc-udev-wait-"));
       sandboxes.push(root);
       for (const [name, stub] of Object.entries(stubs)) {
@@ -2923,7 +2923,7 @@ grep -v " $2 " "$RC_TEST_ROOT/sem" > "$RC_TEST_ROOT/next"; mv "$RC_TEST_ROOT/nex
       writeFileSync(
         table,
         "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n" +
-          ` ${key}          7   600          1     0     0     0     0 ${active} ${active}\n`,
+          ` ${key} 7 ${shape} 0 0 0 ${active} ${active}\n`,
       );
       const run = (script: string) =>
         spawnSync("sh", ["-c", script.replace("/proc/sysvipc/sem", table)], {
@@ -2955,7 +2955,10 @@ grep -v " $2 " "$RC_TEST_ROOT/sem" > "$RC_TEST_ROOT/next"; mv "$RC_TEST_ROOT/nex
       // Its owner may have suspended a device and still be changing it.
       ["an old cookie nobody waits on", { waiting: 0 }],
       ["a wait younger than a minute", { ageSeconds: 20 }],
-      ["another program's semaphore", { key: 0x0d4e0001 }],
+      ["a semaphore with another program's key", { key: 0x0d4e0001 }],
+      ["a set of two under a device-mapper key", { shape: "600 2 0" }],
+      ["a shared semaphore under a device-mapper key", { shape: "666 1 0" }],
+      ["another user's semaphore under a device-mapper key", { shape: "600 1 1000" }],
     ])("leaves %s alone", (_name, semaphore) => {
       const { run, semaphores, journal } = host(semaphore);
       expect(run(helper ?? "exit 9")).toMatchObject({ status: 0, stderr: "" });

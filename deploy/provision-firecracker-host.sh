@@ -1358,9 +1358,11 @@ cat > "$UDEV_WAIT_SCRIPT" <<'UDEVWAIT'
 # Installed by provision-firecracker-host.sh and run by runner-center-udev-wait.timer.
 set -eu
 export LC_ALL=C
-# Key, id, last operation and creation time. device-mapper's keys are 0x0d4dNNNN.
-awk -v now="$(date +%s)" 'NR > 1 && int($1 / 65536) == 3405 && now - $9 >= 60 && now - $10 >= 60 {
-  print $1, $2 }' /proc/sysvipc/sem |
+# Columns: key id mode count uid gid cuid cgid last-operation created. libdevmapper
+# makes one semaphore with mode 600 and a key 0x0d4dNNNN; root's are containerd's.
+awk -v now="$(date +%s)" '
+  int($1 / 65536) == 3405 && $3 == 600 && $4 == 1 && $5 == 0 && $7 == 0 &&
+    now - $9 >= 60 && now - $10 >= 60 { print $1, $2 }' /proc/sysvipc/sem |
   while read -r key id; do
     waiting=$(ipcs -s -i "$id" | awk '$1 == "0" { print $4 }')
     [ "${waiting:-0}" -gt 0 ] || continue
