@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -204,6 +205,7 @@ type session struct {
 
 	mu        sync.Mutex
 	blocks    map[string]stagedBlock
+	spooled   int
 	staged    int64
 	blob      string
 	size      int64
@@ -249,6 +251,16 @@ func (s *session) releaseBlock(claimed int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.staged -= claimed
+}
+
+// nextBlockPath names a spool file no other request writes to. A client that
+// gave up on a block sends the same id again while the first request may still
+// be writing, so a name made from the id would let the two mix.
+func (s *session) nextBlockPath() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.spooled++
+	return filepath.Join(s.dir, "blk-"+strconv.Itoa(s.spooled))
 }
 
 // stage records a block that has landed and returns the unused part of its
