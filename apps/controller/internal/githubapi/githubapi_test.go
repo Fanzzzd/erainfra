@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/httpclient"
@@ -253,6 +254,71 @@ func TestMemo(t *testing.T) {
 	}
 }
 
+// A caller that joined another's lookup does not inherit that caller's
+// cancellation or deadline: it looks again under its own context. Any other
+// error is the answer for both.
+func TestMemoJoinerOutlivesTheFirstCallersContext(t *testing.T) {
+	refused := errors.New("GitHub returned 500")
+	for name, test := range map[string]struct {
+		firstErr  error
+		want      int
+		wantErr   error
+		wantCalls int32
+	}{
+		"canceled":      {firstErr: fmt.Errorf("get: %w", context.Canceled), want: 7, wantCalls: 2},
+		"timed out":     {firstErr: fmt.Errorf("get: %w", context.DeadlineExceeded), want: 7, wantCalls: 2},
+		"GitHub failed": {firstErr: refused, wantErr: refused, wantCalls: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newMemo[int](time.Minute, 2, time.Now)
+				var calls atomic.Int32
+				release := make(chan struct{})
+				go func() {
+					_, _ = m.get(t.Context(), "k", func() (int, error) {
+						calls.Add(1)
+						<-release
+						return 0, test.firstErr
+					})
+				}()
+				synctest.Wait()
+				go func() {
+					synctest.Wait() // the lookup below has joined the first
+					close(release)
+				}()
+				value, err := m.get(t.Context(), "k", func() (int, error) {
+					calls.Add(1)
+					return 7, nil
+				})
+				if value != test.want || !errors.Is(err, test.wantErr) || calls.Load() != test.wantCalls {
+					t.Fatalf("joined get = %d, %v after %d lookups; want %d, %v after %d",
+						value, err, calls.Load(), test.want, test.wantErr, test.wantCalls)
+				}
+			})
+		})
+	}
+}
+
+// The control plane's token lookup hides its error, but not that the caller's
+// own context ended: the lookup's joiners need that to look again.
+func TestDynamicTokenSourceReportsTheCallersEndedContext(t *testing.T) {
+	lookupStarted := make(chan struct{})
+	client, err := New(Config{APIURL: "http://127.0.0.1:1", TokenSource: func(ctx context.Context) (string, error) {
+		close(lookupStarted)
+		<-ctx.Done()
+		return "", errors.New("control plane said secret-value")
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { <-lookupStarted; cancel() }()
+	if _, err := client.WorkflowRun(ctx, "o/r", 5); !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "secret-value") {
+		t.Fatalf("err = %v, want the caller's cancellation and no control-plane error", err)
+	}
+}
+
 func TestDynamicTokenSourceRefreshAndFailClosed(t *testing.T) {
 	var requests atomic.Int32
 	var credential atomic.Value
@@ -405,6 +471,57 @@ func TestRunRunnersListsAssignedUnfinishedJobs(t *testing.T) {
 	}
 	if strings.Join(runners, ",") != "erainfra-4vcpu-ubuntu-2404-a,erainfra-4vcpu-ubuntu-2404-b" {
 		t.Fatalf("runners = %q", runners)
+	}
+}
+
+// GitHub lists at most 100 jobs a page; job 101 of a run is on the second.
+func TestRunRunnersReadsEveryPage(t *testing.T) {
+	var pages []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("page")
+		pages = append(pages, page)
+		jobs := `{"status": "in_progress", "runner_name": "on-page-2"}`
+		if page != "2" {
+			jobs = strings.TrimSuffix(strings.Repeat(`{"status": "completed", "runner_name": "old"},`, 100), ",")
+		}
+		_, _ = w.Write([]byte(`{"total_count": 101, "jobs": [` + jobs + `]}`))
+	}))
+	defer server.Close()
+	client, err := New(Config{APIURL: server.URL, Token: "pat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runners, err := client.RunRunners(t.Context(), "o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(runners, ",") != "on-page-2" || strings.Join(pages, ",") != "1,2" {
+		t.Fatalf("runners = %q from pages %q, want the runner on page 2", runners, pages)
+	}
+}
+
+// A later page that fails does not cost the runners already read, but an answer
+// with none of them is an error, not "this run has no runners".
+func TestRunRunnersKeepsThePagesBeforeAFailedOne(t *testing.T) {
+	for status, want := range map[string]string{"in_progress": "on-page-1", "completed": ""} {
+		t.Run(status, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("page") != "1" {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				_, _ = w.Write([]byte(`{"total_count": 2, "jobs": [{"status": "` + status + `", "runner_name": "on-page-1"}]}`))
+			}))
+			defer server.Close()
+			client, err := New(Config{APIURL: server.URL, Token: "pat"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runners, err := client.RunRunners(t.Context(), "o/r", 7)
+			if strings.Join(runners, ",") != want || (err == nil) != (want != "") {
+				t.Fatalf("runners = %q, err = %v, want %q", runners, err, want)
+			}
+		})
 	}
 }
 

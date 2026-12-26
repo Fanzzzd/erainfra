@@ -12,6 +12,7 @@ import {
   shouldTouchLastUsed,
 } from "./apiTokenPolicy";
 import { queueWaitMs, workflowRunUrl } from "./attempts";
+import { shownFailure } from "./attemptStates";
 import type { listMachines } from "./machines";
 import type { OperatorAttempt } from "./operatorApi";
 import type { listProfiles } from "./profiles";
@@ -283,6 +284,7 @@ function fullRepositoryName(attempt: OperatorAttempt) {
 export function attemptJson(attempt: OperatorAttempt) {
   const repo = fullRepositoryName(attempt);
   const runUrl = workflowRunUrl(attempt) ?? null;
+  const failure = shownFailure(attempt);
   return {
     id: attempt._id,
     profile: attempt.profile,
@@ -302,14 +304,15 @@ export function attemptJson(attempt: OperatorAttempt) {
       attempt.startedAt !== undefined && attempt.finishedAt !== undefined
         ? Math.max(0, attempt.finishedAt - attempt.startedAt)
         : null,
-    error: attempt.lastError ?? attempt.cancelReason ?? null,
+    error: failure.lastError ?? failure.cancelReason ?? null,
     // Set when the runner, not the job's own steps, caused the failure.
-    cause: runnerCause(attempt),
+    cause: runnerCause({ result: attempt.result, ...failure }),
   };
 }
 
 /** Everything attemptJson carries, plus the fields an operator debugs with. */
 export function attemptDetailJson(attempt: OperatorAttempt) {
+  const failure = shownFailure(attempt);
   return {
     ...attemptJson(attempt),
     executor: attempt.executor,
@@ -329,8 +332,8 @@ export function attemptDetailJson(attempt: OperatorAttempt) {
     runnerAssignedAt: iso(attempt.runnerAssignedAt),
     executorFinishedAt: iso(attempt.executorFinishedAt),
     executorExitCode: attempt.executorExitCode ?? null,
-    lastError: attempt.lastError ?? null,
-    cancelReason: attempt.cancelReason ?? null,
+    lastError: failure.lastError ?? null,
+    cancelReason: failure.cancelReason ?? null,
     runnerCleanupPending: attempt.runnerCleanupPending === true,
     // Set while the Attempt waits for its controller to delete its Runner before it ends.
     retiring:

@@ -24,16 +24,15 @@ func Build(parsed []parsedCase) *Report {
 		if current.Name == "" {
 			continue
 		}
-		id := CaseID(current.Suite, current.Name)
-		merged := byID[id]
+		merged := byID[current.ID]
 		if merged == nil {
 			merged = &mergedCase{testCase: Case{
-				ID:    id,
+				ID:    current.ID,
 				Suite: current.Suite,
 				Name:  current.Name,
 				File:  current.File,
 			}}
-			byID[id] = merged
+			byID[current.ID] = merged
 		}
 		switch current.Status {
 		case StatusPassed:

@@ -14,9 +14,9 @@
 // reads as a reset. So outcomes are counts over the last hour, durations are quantiles over the
 // same hour, and the HELP text of each says so.
 
-import { ACTIVE_ATTEMPT_STATES } from "./attemptStates";
+import { ACTIVE_ATTEMPT_STATES, ATTEMPT_OUTCOMES } from "./attemptStates";
 import type { BenchmarkDimension, FleetObservation, ObservedProfile } from "./fleetObservation";
-import { ATTEMPT_OUTCOMES, BENCHMARK_DIMENSIONS } from "./fleetObservation";
+import { BENCHMARK_DIMENSIONS } from "./fleetObservation";
 import { READINESS_STATES } from "./readinessStates";
 import { runnerReleaseStanding } from "./runnerReleaseModel";
 

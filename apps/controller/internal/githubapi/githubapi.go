@@ -232,22 +232,32 @@ func (c *Client) RunRunners(ctx context.Context, repository string, runID int64)
 	if runID <= 0 {
 		return nil, fmt.Errorf("invalid workflow run ID %d", runID)
 	}
-	var body struct {
-		Jobs []struct {
-			Status     string `json:"status"`
-			RunnerName string `json:"runner_name"`
-		} `json:"jobs"`
-	}
-	if err := c.getJSON(ctx, path+"/actions/runs/"+strconv.FormatInt(runID, 10)+"/jobs?filter=latest&per_page=100", &body); err != nil {
-		return nil, fmt.Errorf("list jobs of workflow run %d: %w", runID, err)
-	}
+	jobs := path + "/actions/runs/" + strconv.FormatInt(runID, 10) + "/jobs?filter=latest&per_page=100&page="
 	var runners []string
-	for _, job := range body.Jobs {
-		if job.RunnerName != "" && job.Status != "completed" {
-			runners = append(runners, job.RunnerName)
+	for page, read := 1, 0; ; page++ {
+		var body struct {
+			TotalCount int `json:"total_count"`
+			Jobs       []struct {
+				Status     string `json:"status"`
+				RunnerName string `json:"runner_name"`
+			} `json:"jobs"`
+		}
+		if err := c.getJSON(ctx, jobs+strconv.Itoa(page), &body); err != nil {
+			if len(runners) > 0 {
+				return runners, nil // the caller asks again for a runner it does not find here
+			}
+			return nil, fmt.Errorf("list jobs of workflow run %d, page %d: %w", runID, page, err)
+		}
+		for _, job := range body.Jobs {
+			if job.RunnerName != "" && job.Status != "completed" {
+				runners = append(runners, job.RunnerName)
+			}
+		}
+		read += len(body.Jobs)
+		if len(body.Jobs) == 0 || read >= body.TotalCount {
+			return runners, nil
 		}
 	}
-	return runners, nil
 }
 
 // DefaultBranch returns the repository's default branch name, for example "main".
@@ -361,6 +371,9 @@ func (c *Client) authorization(ctx context.Context) (string, error) {
 		if err != nil || token == "" || strings.ContainsFunc(token, func(r rune) bool { return r < '!' || r > '~' }) {
 			// A control-plane error can contain credential material. Do not
 			// include it in errors that callers may log.
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			return "", errors.New("GitHub credential unavailable")
 		}
 		return "Bearer " + token, nil
@@ -486,7 +499,8 @@ func (r runResponse) workflowRun() WorkflowRun {
 
 // memo is a small TTL cache with a size bound that also collapses concurrent
 // lookups of the same key into one request. Failures are not remembered: a
-// timeout should not turn into ten minutes of cold caches.
+// timeout should not turn into ten minutes of cold caches. A lookup that ended
+// with its own caller's context is not an answer for the callers that joined it.
 type memo[V any] struct {
 	mu      sync.Mutex
 	ttl     time.Duration
@@ -508,7 +522,11 @@ func newMemo[V any](ttl time.Duration, maxEntries int, now func() time.Time) *me
 
 func (m *memo[V]) get(ctx context.Context, key string, fetch func() (V, error)) (V, error) {
 	m.mu.Lock()
-	if entry, ok := m.entries[key]; ok {
+	for {
+		entry, ok := m.entries[key]
+		if !ok {
+			break
+		}
 		select {
 		case <-entry.done:
 			if m.now().Before(entry.expires) {
@@ -520,6 +538,10 @@ func (m *memo[V]) get(ctx context.Context, key string, fetch func() (V, error)) 
 			m.mu.Unlock()
 			select {
 			case <-entry.done:
+				if contextEnded(entry.err) && ctx.Err() == nil {
+					m.mu.Lock()
+					continue
+				}
 				return entry.value, entry.err
 			case <-ctx.Done():
 				var zero V
@@ -543,6 +565,10 @@ func (m *memo[V]) get(ctx context.Context, key string, fetch func() (V, error)) 
 	m.mu.Unlock()
 	close(entry.done)
 	return value, err
+}
+
+func contextEnded(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // evictLocked keeps the memo at its bound: expired entries go first, then the
