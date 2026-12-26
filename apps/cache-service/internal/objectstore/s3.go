@@ -25,6 +25,9 @@ const (
 	defaultPartBytes      = 32 << 20
 	maxParts              = 10000
 	uploadPartConcurrency = 6
+	// abortTimeout bounds how long a failed save waits for the store to discard
+	// its parts before it answers the client.
+	abortTimeout = 10 * time.Second
 )
 
 // SliceReader is an io.Reader that can produce independent concurrent readers
@@ -702,6 +705,9 @@ func (u *s3Upload) Complete(ctx context.Context) error {
 	return nil
 }
 
+// Abort discards the upload. The usual reason to abort is that ctx ended, so the
+// request to the store does not run under ctx's own deadline: the uploaded parts
+// would keep their space in the bucket until a lifecycle rule removes them.
 func (u *s3Upload) Abort(ctx context.Context) error {
 	u.waitAndCancel()
 	u.pending, u.buffered = nil, 0
@@ -710,6 +716,8 @@ func (u *s3Upload) Abort(ctx context.Context) error {
 	}
 	query := url.Values{}
 	query.Set("uploadId", u.uploadID)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	defer cancel()
 	resp, err := u.store.do(ctx, http.MethodDelete, u.store.objectURL(u.key), query, nil, nil, 0, emptyPayloadHash)
 	u.uploadID = ""
 	if err != nil {

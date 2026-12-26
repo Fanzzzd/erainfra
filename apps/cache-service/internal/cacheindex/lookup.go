@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/objectstore"
 	"github.com/Fanzzzd/erainfra/internal/cachetoken"
@@ -449,7 +450,21 @@ func (i *Index) newest(ctx context.Context, claims cachetoken.Claims, ref, versi
 	if err != nil {
 		return nil, err
 	}
-	if truncated {
+	if truncated && len(objects) > 0 {
+		// Names sort by key, not by age, so the newest match can be on any page.
+		// A failure here costs only the pages it hid: an older match beats a miss.
+		// Half the lookup's time stays for reading the entry the first page names.
+		listing, cancel := ctx, context.CancelFunc(func() {})
+		if deadline, ok := ctx.Deadline(); ok {
+			listing, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		}
+		rest, err := i.listAfter(listing, prefix, objects[len(objects)-1].Key)
+		cancel()
+		if err != nil {
+			i.logger.Warn("list the rest of a cache key prefix; choosing from its first page",
+				"repository", repository, "ref", ref, "error", err)
+		}
+		objects = append(objects, rest...)
 		i.logger.Warn("cache key prefix has more entries than one listing page",
 			"repository", repository, "ref", ref, "candidates", len(objects))
 	}
@@ -481,16 +496,20 @@ func (i *Index) newest(ctx context.Context, claims cachetoken.Claims, ref, versi
 				if !verifyBlob {
 					return entry, nil
 				}
-				return i.servable(ctx, entry, repository)
+				served, err := i.servable(ctx, entry, repository)
+				if err != nil || served != nil {
+					return served, err
+				}
+			} else {
+				i.logger.Info("cache lookup read past an entry another repository saved, or one without a repository ID",
+					"repository", repository, "repositoryId", claims.RepositoryID,
+					"savedBy", entry.RepositoryID, "ref", ref, "key", entry.Key)
 			}
-			i.logger.Info("cache lookup read past an entry another repository saved, or one without a repository ID",
-				"repository", repository, "repositoryId", claims.RepositoryID,
-				"savedBy", entry.RepositoryID, "ref", ref, "key", entry.Key)
 		}
 		// The newest candidate is the answer almost every time. A lookup reads
 		// past it only for one that raced an eviction, one that does not parse,
-		// or one another repository saved before the name changed hands, and
-		// the first save under the new ID removes those.
+		// one whose blob is gone, or one another repository saved before the
+		// name changed hands, and the first save under the new ID removes those.
 		passed++
 		if passed >= maxPassedCandidates {
 			break
@@ -562,11 +581,11 @@ func (i *Index) candidate(ctx context.Context, object, repository, ref, version 
 // bucket's lifecycle rule, an operator with the store's own tools, or a store
 // that lost an object can. Answering such an entry would hand the job a URL that
 // 404s, which some clients survive as a warning and BuildKit does not. One HEAD
-// per hit turns every one of those into a miss.
+// per hit makes a lookup read past every one of those.
 func (i *Index) servable(ctx context.Context, entry *Entry, repository string) (*Entry, error) {
 	if _, err := i.store.Stat(ctx, entry.Blob); err != nil {
 		if errors.Is(err, objectstore.ErrNotFound) {
-			i.logger.Warn("cache entry names a blob that is gone; answering a miss",
+			i.logger.Warn("cache entry names a blob that is gone; reading past it",
 				"object", entry.Object, "blob", entry.Blob)
 			i.exact.deleteKey(entry.Repository, entry.Version, entry.Key)
 			i.exact.deleteBlob(entry.Blob)
