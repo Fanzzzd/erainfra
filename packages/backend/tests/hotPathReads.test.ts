@@ -32,11 +32,6 @@ const justifiedFullScans: Record<string, FullScanAllowance> = {
     reason:
       "Right-sizing compares each job with every operator-registered Profile it could move to.",
   },
-  "strandedJobs.ts:profiles": {
-    occurrences: 1,
-    reason:
-      "Profiles are a small operator-authored dimension; the scan reads each one's waiting jobs through by_profile_state_acquiredAt and only runs when a deployment sets an action.",
-  },
   "machines.ts:benchmarkEvidence": {
     occurrences: 1,
     reason: "There is at most one benchmark evidence row per Worker in the fleet dashboard.",
