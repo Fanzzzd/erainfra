@@ -337,6 +337,12 @@ func TestABlockThatCrossesTheEntryCeilingIsNotRetried(t *testing.T) {
 			t.Errorf("block %d = %d %s, want %d", index, put.StatusCode, text, want)
 		}
 	}
+	// The first block sent again still fits: it replaces its own copy.
+	again := h.do(http.MethodPut, path+"?comp=block&blockid="+urlEscape(blockID(0)), "",
+		bytes.NewReader(payload(40<<10)), nil)
+	if text := readAll(t, again); again.StatusCode != http.StatusCreated {
+		t.Errorf("block 0 again = %d %s, want 201", again.StatusCode, text)
+	}
 	if spooled := spooledBytes(t, h.server.config.SpoolDir); spooled != 40<<10 {
 		t.Errorf("%d bytes are on disk, want the accepted block's %d", spooled, 40<<10)
 	}

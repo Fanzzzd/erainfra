@@ -232,10 +232,13 @@ func newSession(id, dir string, limit int64, expires time.Time) (*session, error
 //
 // want of zero or less means the client did not declare a length; the whole
 // remaining budget is claimed and given back below.
-func (s *session) reserveBlock(want int64) (int64, bool) {
+//
+// A block sent again replaces the copy already staged, so that copy does not
+// count against it. Both are on disk until the new one lands.
+func (s *session) reserveBlock(id string, want int64) (int64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	remaining := s.limit - s.staged
+	remaining := s.limit - s.staged + s.blocks[id].size
 	if remaining <= 0 {
 		return 0, false
 	}

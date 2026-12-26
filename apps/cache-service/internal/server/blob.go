@@ -140,7 +140,7 @@ func (s *Server) stageBlock(w http.ResponseWriter, r *http.Request, held *sessio
 	}
 	// Claim the budget before writing a byte, so concurrent blocks cannot each
 	// be told there is room for all of it.
-	claimed, ok := held.reserveBlock(r.ContentLength)
+	claimed, ok := held.reserveBlock(blockID, r.ContentLength)
 	if !ok {
 		s.writeBlobError(w, r, http.StatusRequestEntityTooLarge, "RequestBodyTooLarge",
 			ErrEntryTooLarge.Error())
