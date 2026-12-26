@@ -214,6 +214,38 @@ func TestV2BlockUploadAssemblesInBlockListOrder(t *testing.T) {
 	}
 }
 
+// An Azure client that loses the answer to a block sends the block again under
+// the same id. The later bytes are the block, and the earlier ones leave the
+// disk.
+func TestV2ABlockSentTwiceStillCommits(t *testing.T) {
+	h := newHarness(t, nil)
+	token := h.pushToken("Fanzzzd/erainfra", "refs/heads/main")
+	path := blobPathOf(t, h.createV2(token, keySetupNode, versionSetupNode))
+	want := bytes.Repeat([]byte("z"), 2000)
+	for _, body := range [][]byte{payload(1000), want} {
+		put := h.do(http.MethodPut, path+"?comp=block&blockid="+urlEscape(blockID(0)), "",
+			bytes.NewReader(body), nil)
+		if text := readAll(t, put); put.StatusCode != http.StatusCreated {
+			t.Fatalf("block = %d %s", put.StatusCode, text)
+		}
+	}
+	if spooled := spooledBytes(t, h.server.config.SpoolDir); spooled != int64(len(want)) {
+		t.Errorf("%d bytes are on disk, want the second block's %d", spooled, len(want))
+	}
+
+	commit := h.do(http.MethodPut, path+"?comp=blocklist", "",
+		strings.NewReader("<BlockList><Latest>"+blockID(0)+"</Latest></BlockList>"), nil)
+	if text := readAll(t, commit); commit.StatusCode != http.StatusCreated {
+		t.Fatalf("commit = %d %s", commit.StatusCode, text)
+	}
+	if done := h.finalizeV2(token, keySetupNode, versionSetupNode, len(want)); !done.OK {
+		t.Fatalf("finalize = %+v", done)
+	}
+	if got := h.restoreV1(token, keySetupNode, versionSetupNode); !bytes.Equal(got, want) {
+		t.Fatalf("restored %d bytes, want the second block's %d", len(got), len(want))
+	}
+}
+
 // The block-list commit is where BuildKit segfaults if x-ms-request-id is
 // missing: go-actions-cache logs *resp.RequestID without a nil check, so the
 // build dies after every byte is already uploaded, with a message that names

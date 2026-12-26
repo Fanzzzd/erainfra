@@ -195,9 +195,10 @@ func (s *Server) gitSeedBackoff(ctx context.Context, claims cachetoken.Claims) t
 	}
 	if ownOK {
 		own := s.active(ownRefusal)
-		if own.IsZero() && !s.now().Before(ownRefusal.until()) {
-			// Expired: one ref's record would otherwise stay in the
-			// bucket after the branch is gone.
+		if own.IsZero() && !s.now().Before(ownRefusal.until().Add(gitSeedRefusalMaxBackoff)) {
+			// Long expired: one ref's record would otherwise stay in the
+			// bucket after the branch is gone. One that has only just
+			// expired holds the count the next refusal doubles from.
 			_ = s.store.Delete(ctx, ownKey)
 		}
 		if own.After(until) {

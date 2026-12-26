@@ -219,16 +219,22 @@ func hostsWithEntries(hosts []byte, name string) []byte {
 // the VM; the host reads the Attempt's result off the serial console. Only the
 // authenticated marker goes this way, so a CI job's output is not forced
 // through an emulated serial port.
-func reportResult(token string, exitCode int) error {
+func reportResult(token string, waitErr error) error {
 	console, err := os.OpenFile(consoleDevice, os.O_WRONLY, 0)
 	if err != nil {
 		return fmt.Errorf("open guest console: %w", err)
 	}
 	defer console.Close() //nolint:errcheck // the marker went out in write(2) to a character device; close flushes nothing
-	if _, err := fmt.Fprintf(console, "\x1eRUNNER_CENTER_RESULT:%s:%d\n", token, exitCode); err != nil {
+	if _, err := console.WriteString(resultMarker(token, waitErr)); err != nil {
 		return fmt.Errorf("report Experiment result: %w", err)
 	}
 	return nil
+}
+
+// resultMarker is the line the host reads an Experiment's exit code from. The
+// host refuses a code outside 0 to 255.
+func resultMarker(token string, waitErr error) string {
+	return fmt.Sprintf("\x1eRUNNER_CENTER_RESULT:%s:%d\n", token, runnerExitCode(waitErr))
 }
 
 // reportTests hands the job's JUnit results to the host on the console, the
@@ -634,15 +640,7 @@ func run(ctx context.Context) error {
 	}
 
 	if metadata.Kind == "experiment" {
-		exitCode := 0
-		if err != nil {
-			exitCode = 1
-			var exitError *exec.ExitError
-			if errors.As(err, &exitError) {
-				exitCode = exitError.ExitCode()
-			}
-		}
-		if reportErr := reportResult(metadata.ResultToken, exitCode); reportErr != nil {
+		if reportErr := reportResult(metadata.ResultToken, err); reportErr != nil {
 			return reportErr
 		}
 	}

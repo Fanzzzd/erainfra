@@ -243,6 +243,38 @@ func TestGitSeedRefusalFromAnotherRefDoesNotStopTheDefaultBranch(t *testing.T) {
 	}
 }
 
+// Every ref's backoff doubles, not only the default branch's: the lookup that
+// finds a backoff over keeps the count for the next refusal.
+func TestGitSeedRefusalOnAnotherRefBacksOffLonger(t *testing.T) {
+	h := newHarness(t, func(cfg *config.Config) { cfg.MaxEntryBytes = 1 << 10 })
+	feature := func() string { return h.pushToken("acme/app", "refs/heads/feature") }
+	refuse := func() {
+		t.Helper()
+		if status := h.putSeedLength(feature(), 1<<40); status != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized PUT = %d, want 413", status)
+		}
+	}
+	refuse()
+	h.advance(24 * time.Hour)
+	if got := h.seedWritable(feature()); got != "true" {
+		t.Fatalf("after the first day writable = %q, want true", got)
+	}
+	refuse()
+	h.advance(36 * time.Hour)
+	if got := h.seedWritable(feature()); got != "false" {
+		t.Fatalf("a second refusal backs off two days; at 36h writable = %q", got)
+	}
+
+	// A ref nobody builds again leaves no record behind.
+	h.advance(12*time.Hour + gitSeedRefusalMaxBackoff)
+	if got := h.seedWritable(feature()); got != "true" {
+		t.Fatalf("long after the backoff writable = %q, want true", got)
+	}
+	if _, kept := h.store.Object(gitSeedRefKey("acme/app", "refs/heads/feature")); kept {
+		t.Fatal("the record outlived its backoff by a whole longest backoff")
+	}
+}
+
 // A refusal recorded for one repository is not inherited by a new repository
 // created under its name.
 func TestGitSeedRefusalIsNotInheritedByANewRepositoryOfTheSameName(t *testing.T) {

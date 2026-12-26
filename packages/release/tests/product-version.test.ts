@@ -4,17 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
-import { PRODUCT_PACKAGES, syncProductVersion } from "../src/product-version.ts";
+import { PRODUCT_PACKAGES, syncProductVersion, VERSION_FILES } from "../src/product-version.ts";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..", "..");
-const FILES = [
-  "package.json",
-  "apps/mesh/Cargo.toml",
-  "apps/mesh/Cargo.lock",
-  "apps/action-runner-agent/package-lock.json",
-  "packages/backend/convex/agentRelease.ts",
-  ...PRODUCT_PACKAGES.map((dir) => `${dir}/package.json`),
-];
 const scratch: string[] = [];
 after(() => scratch.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
@@ -22,7 +14,7 @@ after(() => scratch.forEach((dir) => rmSync(dir, { recursive: true, force: true 
 function copyOfRepo() {
   const root = mkdtempSync(path.join(tmpdir(), "product-version-"));
   scratch.push(root);
-  for (const file of FILES) {
+  for (const file of VERSION_FILES) {
     mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
     cpSync(path.join(repoRoot, file), path.join(root, file));
   }
@@ -46,7 +38,7 @@ describe("syncProductVersion", () => {
     const { version, changed } = syncProductVersion(root);
 
     assert.equal(version, "9.8.7-rc.6");
-    assert.deepEqual(changed.toSorted(), FILES.slice(0, 5).toSorted());
+    assert.deepEqual(changed.toSorted(), VERSION_FILES.slice(0, 5).toSorted());
     assert.equal(JSON.parse(read(root, "package.json")).version, "9.8.7-rc.6");
     assert.match(read(root, "apps/mesh/Cargo.toml"), /^version = "9\.8\.7-rc\.6"$/m);
     assert.match(

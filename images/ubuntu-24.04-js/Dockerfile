@@ -136,23 +136,20 @@ RUN locale-gen en_US.UTF-8 \
 ENV LANG=C.UTF-8
 
 # Ubuntu 24.04 points iptables at the nft backend, which needs CONFIG_NF_TABLES
-# in the *guest* kernel. The kernel series the provisioner pins does not have
-# it: firecracker v1.13.0's microvm-kernel-ci-<arch>-6.1.config, which built the
-# 6.1.141 guest kernel, carries `# CONFIG_NF_TABLES is not set` while every
-# legacy xtables option this needs is compiled in. Left on nft, dockerd dies at
-# boot with "Failed to initialize nft: Protocol not supported" and takes the
-# runner service with it. This is the guest's own alternative and has no bearing
-# on the host's.
+# in the *guest* kernel. The 6.1.141 kernel that Workers provisioned before the
+# 6.1.188 pin still boot has `# CONFIG_NF_TABLES is not set`: left on nft,
+# dockerd dies there at boot with "Failed to initialize nft: Protocol not
+# supported" and takes the runner service with it. Both kernels compile in every
+# legacy xtables option this needs, so legacy works on either. This is the
+# guest's own alternative and has no bearing on the host's.
 #
-# The same kernel has no legacy raw table either (`# CONFIG_IP_NF_RAW is not
-# set`), which Docker 28 and later need for every container endpoint;
-# docker-raw-table.sh, installed below, handles that at boot.
+# Neither kernel has a legacy raw table (`# CONFIG_IP_NF_RAW is not set`), which
+# Docker 28 and later need for every container endpoint; docker-raw-table.sh,
+# installed below, handles that at boot.
 #
-# Firecracker's builds after the v1.15 series do set CONFIG_NF_TABLES, so
-# revisit this together with GUEST_KERNEL_SERIES in
-# deploy/provision-firecracker-host.sh. The images workflow boots this image on
-# that pinned kernel (boot-test.sh), so a kernel bump that breaks the choice
-# shows up there rather than on a Worker.
+# Revisit this once no Worker boots 6.1.141. The images workflow boots this image
+# on the kernel deploy/provision-firecracker-host.sh pins (boot-test.sh), so a
+# kernel bump that breaks the choice shows up there rather than on a Worker.
 RUN update-alternatives --set iptables /usr/sbin/iptables-legacy \
   && update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
 

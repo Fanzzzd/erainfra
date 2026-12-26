@@ -33,8 +33,8 @@ page names the tools, not the versions, so it cannot fall behind a pin bump. It 
 
 The guest's dockerd runs without the iptables `raw` rules Docker Engine 28 and later add for every
 container. Each rule drops packets that reach a container's address through any interface but the
-container's own bridge. The pinned guest kernel has no raw table (`CONFIG_IP_NF_RAW` and
-`CONFIG_NF_TABLES` are both off), and without one `docker start` fails for every container, so
+container's own bridge. The image uses the legacy iptables backend, and the pinned guest kernel has
+no legacy raw table (`CONFIG_IP_NF_RAW` is off). Without one `docker start` fails for every container, so
 `docker-raw-table.sh` checks for the table at boot and, when it is missing, starts dockerd with
 Docker's `DOCKER_INSECURE_NO_IPTABLES_RAW=1`. The rule protects against other hosts on the same
 network segment. The guest's only neighbour is its Worker, which already controls the VM, and the
