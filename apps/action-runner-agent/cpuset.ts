@@ -303,6 +303,28 @@ export class CoreAllocator {
   }
 }
 
+/**
+ * The range readiness's resource-visibility probe should use, from the
+ * allocator that pins real Attempts, so the check measures production's own
+ * arithmetic rather than a hardcoded `0-N`. The range goes back at once: a
+ * probe that held it would make an Attempt claimed meanwhile fail for lack of
+ * cores. A busy Worker has no free range; the probe then takes the first cores
+ * and says so in its detail rather than skipping and reporting a boolean
+ * nobody measured.
+ */
+export function coresForProbe(cores: CoreAllocator, vcpus: number) {
+  const key = "readiness-probe";
+  const reservation = cores.reserve(key, vcpus);
+  if (reservation !== undefined) {
+    cores.release(key);
+    return { spec: reservation.spec, exclusive: true };
+  }
+  return {
+    spec: formatCpuset(Array.from({ length: vcpus }, (_, core) => core)),
+    exclusive: false,
+  };
+}
+
 /** Thrown when a Worker has no cores left for work it has already claimed. */
 export class CoreExhaustedError extends Error {
   constructor(key: string, vcpus: number, freeCores: number, totalCores: number) {

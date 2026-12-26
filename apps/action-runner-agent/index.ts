@@ -16,8 +16,8 @@ import { config } from "./config.js";
 import {
   CoreAllocator,
   CoreExhaustedError,
+  coresForProbe,
   CPUSET_EXHAUSTED_EXIT,
-  formatCpuset,
   reconcileDockerReservations,
   RECONCILE_INTERVAL_MS,
   withCores,
@@ -45,7 +45,6 @@ import {
   prepareProfile,
   removePreparedFirecrackerProfile,
   warmPoolCapacityError,
-  type CoreLease,
   type PreflightCallResult,
   type PublishedReadinessState,
   type ReadinessFacts,
@@ -195,28 +194,6 @@ const cores = new CoreAllocator();
  */
 function coreBoundVcpus(executor: AttemptExecution["executor"], vcpus: number) {
   return executor === "docker" || executor === "firecracker" ? vcpus : undefined;
-}
-
-/**
- * Borrows a range for readiness's resource-visibility probe from the allocator
- * that pins real Attempts, so the check measures production's own arithmetic
- * rather than a hardcoded `0-N`. A busy Worker has nothing to lend; the probe
- * then shares cores for the second it takes to read `nproc`, and says so in
- * its detail rather than skipping and reporting a boolean nobody measured.
- */
-function leaseCoresForProbe(profile: string) {
-  return (vcpus: number): CoreLease => {
-    const key = `readiness:${profile}`;
-    const reservation = cores.has(key) ? undefined : cores.reserve(key, vcpus);
-    if (reservation !== undefined) {
-      return { spec: reservation.spec, exclusive: true, release: () => void cores.release(key) };
-    }
-    return {
-      spec: formatCpuset(Array.from({ length: vcpus }, (_, core) => core)),
-      exclusive: false,
-      release: () => {},
-    };
-  };
 }
 
 function scheduleBenchmark(delayMs: number) {
@@ -637,6 +614,8 @@ let discoveredProfiles: ProfileSpec[] = [];
 let refreshAgain = false;
 let readinessTimer: ReturnType<typeof setTimeout> | undefined;
 const preparedFirecrackerProfiles = new Set<string>();
+/** The contract of each Profile whose latest result, reported by this Agent, was ready. */
+const readyContracts = new Map<string, string>();
 // The first prune runs after the first full readiness pass, once every Profile was prepared.
 let lastImagePruneAt = Number.NEGATIVE_INFINITY;
 
@@ -644,6 +623,85 @@ function scheduleReadinessRefresh(delayMs: number) {
   if (shuttingDown) return;
   if (readinessTimer !== undefined) clearTimeout(readinessTimer);
   readinessTimer = setTimeout(() => void refreshProfiles(), delayMs);
+}
+
+/**
+ * Checks one Profile and reports the result.
+ *
+ * The control plane sends no job to a `preparing` Worker. So a contract this
+ * Agent last reported ready stays ready while it is checked again, and only a
+ * new or failed one is reported as preparing first.
+ */
+async function refreshProfile(
+  profile: ProfileSpec,
+  poolCapacityError: string | undefined,
+  firecrackerPreflightCache: Map<string, Promise<PreflightCallResult>>,
+): Promise<PublishedReadinessState> {
+  const contract = JSON.stringify(profile);
+  const report = {
+    token: config.machineToken,
+    profile: profile.profile,
+    executor: profile.executor,
+    imageRelease: profile.imageRelease,
+    vcpus: profile.vcpus,
+    memoryMiB: profile.memoryMiB,
+  };
+  const preparingDetail = `Checking ${profile.executor} and prewarming ${profile.imageRelease}`;
+  const reportPreparing = () =>
+    client.mutation(reportReadiness, {
+      ...report,
+      state: "preparing",
+      statusDetail: preparingDetail,
+    });
+  console.log(`${profile.profile} readiness: preparing; ${preparingDetail}`);
+  const wasReady = readyContracts.get(profile.profile) === contract;
+  if (!wasReady) await reportPreparing();
+  // Only a result the control plane accepts below makes the contract ready again.
+  readyContracts.delete(profile.profile);
+  try {
+    const blockedByPoolCapacity =
+      poolCapacityError !== undefined &&
+      profile.executor === "firecracker" &&
+      (profile.warmPool ?? 0) > 0;
+    const readiness = blockedByPoolCapacity
+      ? {
+          state: "failed" as const,
+          error: poolCapacityError,
+          isolation: "firecracker-microvm",
+          boundary: "guest-kernel" as const,
+          checks: [{ name: "warm-pool-capacity", passed: false, detail: poolCapacityError }],
+          cacheScope: "immutable-image",
+          cacheSharedWritable: false,
+        }
+      : await prepareProfile(profile, {
+          hostCores: cores.totalCores,
+          probeCores: (vcpus) => coresForProbe(cores, vcpus),
+          firecrackerPreflightCache,
+        });
+    if (profile.executor === "firecracker" && !blockedByPoolCapacity) {
+      preparedFirecrackerProfiles.add(profile.profile);
+    }
+    const statusDetail =
+      readiness.state === "ready"
+        ? `Prepared the immutable Image Release and passed ${readiness.checks.length} readiness check(s)`
+        : "Readiness check failed; retrying in five minutes";
+    const reported = await client.mutation(reportReadiness, {
+      ...report,
+      statusDetail,
+      ...readiness,
+    });
+    if (reported.state === "ready") readyContracts.set(profile.profile, contract);
+    const failed = readiness.checks.filter((check) => !check.passed).map((c) => c.name);
+    console.log(
+      `${profile.profile} readiness: ${reported.state} (${readiness.isolation}, ${readiness.boundary})` +
+        (failed.length > 0 ? `; failed: ${failed.join(", ")}` : ""),
+    );
+    return reported.state;
+  } catch (error) {
+    // The control plane still holds the last ready result, and this pass did not renew it.
+    if (wasReady) await reportPreparing().catch(() => {});
+    throw error;
+  }
 }
 
 async function refreshProfiles() {
@@ -667,6 +725,10 @@ async function refreshProfiles() {
           .filter((profile) => profile.executor === "firecracker")
           .map((profile) => profile.profile),
       );
+      const current = new Set(profiles.map((profile) => profile.profile));
+      for (const name of readyContracts.keys()) {
+        if (!current.has(name)) readyContracts.delete(name);
+      }
       const removedFirecracker = [...preparedFirecrackerProfiles].filter(
         (profile) => !currentFirecracker.has(profile),
       );
@@ -685,60 +747,13 @@ async function refreshProfiles() {
       const firecrackerPreflightCache = new Map<string, Promise<PreflightCallResult>>();
       const states = await Promise.all(
         profiles.map(async (profile): Promise<PublishedReadinessState> => {
-          const preparingDetail = `Checking ${profile.executor} and prewarming ${profile.imageRelease}`;
-          console.log(`${profile.profile} readiness: preparing; ${preparingDetail}`);
-          await client.mutation(reportReadiness, {
-            token: config.machineToken,
-            profile: profile.profile,
-            executor: profile.executor,
-            imageRelease: profile.imageRelease,
-            vcpus: profile.vcpus,
-            memoryMiB: profile.memoryMiB,
-            state: "preparing",
-            statusDetail: preparingDetail,
-          });
-          const blockedByPoolCapacity =
-            poolCapacityError !== undefined &&
-            profile.executor === "firecracker" &&
-            (profile.warmPool ?? 0) > 0;
-          const readiness = blockedByPoolCapacity
-            ? {
-                state: "failed" as const,
-                error: poolCapacityError,
-                isolation: "firecracker-microvm",
-                boundary: "guest-kernel" as const,
-                checks: [{ name: "warm-pool-capacity", passed: false, detail: poolCapacityError }],
-                cacheScope: "immutable-image",
-                cacheSharedWritable: false,
-              }
-            : await prepareProfile(profile, {
-                hostCores: cores.totalCores,
-                leaseCores: leaseCoresForProbe(profile.profile),
-                firecrackerPreflightCache,
-              });
-          if (profile.executor === "firecracker" && !blockedByPoolCapacity) {
-            preparedFirecrackerProfiles.add(profile.profile);
+          try {
+            return await refreshProfile(profile, poolCapacityError, firecrackerPreflightCache);
+          } catch (error) {
+            // One refused report must not end the pass for the other Profiles.
+            console.error(`${profile.profile} readiness could not be reported`, error);
+            return "failed";
           }
-          const statusDetail =
-            readiness.state === "ready"
-              ? `Prepared the immutable Image Release and passed ${readiness.checks.length} readiness check(s)`
-              : "Readiness check failed; retrying in five minutes";
-          const reported = await client.mutation(reportReadiness, {
-            token: config.machineToken,
-            profile: profile.profile,
-            executor: profile.executor,
-            imageRelease: profile.imageRelease,
-            vcpus: profile.vcpus,
-            memoryMiB: profile.memoryMiB,
-            statusDetail,
-            ...readiness,
-          });
-          const failed = readiness.checks.filter((check) => !check.passed).map((c) => c.name);
-          console.log(
-            `${profile.profile} readiness: ${reported.state} (${readiness.isolation}, ${readiness.boundary})` +
-              (failed.length > 0 ? `; failed: ${failed.join(", ")}` : ""),
-          );
-          return reported.state;
         }),
       );
       nextRefreshMs = readinessRefreshDelay(
@@ -757,7 +772,9 @@ async function refreshProfiles() {
     nextRefreshMs = UNHEALTHY_READINESS_REFRESH_MS;
   } finally {
     refreshingProfiles = false;
-    scheduleReadinessRefresh(nextRefreshMs);
+    // Profiles that changed after the last pass read them, during an image prune or a pass that
+    // failed, are checked at once.
+    scheduleReadinessRefresh(refreshAgain ? 0 : nextRefreshMs);
   }
 }
 

@@ -505,7 +505,19 @@ docker run --rm --pull=never --init --name "$RUNNER_NAME" \
   --env AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache \
   "$IMAGE" ./bin/Runner.Listener run &
 DOCKER_PID=$!
-wait "$ENV_WRITER_PID"
+# The writer blocks until docker opens the env file. A docker client that exits
+# before that would leave it, and this script, waiting forever.
+while still_alive "$ENV_WRITER_PID"; do
+  if ! still_alive "$DOCKER_PID"; then
+    reap "$ENV_WRITER_PID"
+    ENV_WRITER_PID=""
+    break
+  fi
+  sleep 0.05
+done
+if [ -n "$ENV_WRITER_PID" ]; then
+  wait "$ENV_WRITER_PID"
+fi
 ENV_WRITER_PID=""
 ACTIONS_RUNNER_INPUT_JITCONFIG=""
 

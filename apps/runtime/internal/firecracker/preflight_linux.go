@@ -312,82 +312,51 @@ func (r *Runtime) probeSnapshotter(ctx context.Context) (string, error) {
 	return r.config.Snapshotter + " at " + r.config.ContainerdAddress, nil
 }
 
-// probeAddressReservations fails readiness when host-local holds more guest
-// addresses than there are live Attempt leases, or when iptables still carries
-// rules for a guest that has no lease.
-//
-// A reservation is created only while its Attempt's lease is held and is
-// normally released before the lease, so reservations can never legitimately
-// outnumber leases. When they do, teardown has started leaking network state
-// (#24); failing closed stops the Worker from accepting work while the drift
-// grows. Runtime-service startup reclaims everything under the single-daemon
-// lock, while Agent reconciliation selectively reclaims server-orphaned state.
-//
-// The rules are compared against leases too, never against reservations: a
-// normal teardown releases the reservation a moment before the masquerade
-// rule and the lease after both, so only the lease is a race-free witness
-// that a guest is still being torn down rather than forgotten (#143).
+// probeAddressReservations fails readiness when guests that ended left network
+// state behind. checkGuestNetwork owns the rule.
 func (r *Runtime) probeAddressReservations(ctx context.Context) (string, error) {
-	reservations, err := readReservations(
+	return checkGuestNetwork(func() (guestNetwork, error) { return r.readGuestNetwork(ctx) })
+}
+
+// readGuestNetwork takes the leases last, so a guest that starts between the
+// reads is always leased.
+func (r *Runtime) readGuestNetwork(ctx context.Context) (guestNetwork, error) {
+	var network guestNetwork
+	var err error
+	network.reservations, err = readReservations(
 		reservationDir(netpolicy.CNIDataDir, r.config.Network.Name),
 	)
 	if err != nil {
-		return "", fmt.Errorf("list guest address reservations: %w", err)
+		return guestNetwork{}, fmt.Errorf("list guest address reservations: %w", err)
 	}
 	table, err := iptables.New()
 	if err != nil {
-		return "", fmt.Errorf("open iptables: %w", err)
+		return guestNetwork{}, fmt.Errorf("open iptables: %w", err)
 	}
-	nat, forward, err := listGuestRules(table, r.config.Network.Name)
+	network.nat, network.forward, err = listGuestRules(table, r.config.Network.Name)
 	if err != nil {
-		return "", fmt.Errorf("list guest network rules: %w", err)
+		return guestNetwork{}, fmt.Errorf("list guest network rules: %w", err)
 	}
-	if len(reservations) == 0 && len(nat) == 0 && len(forward) == 0 {
-		return "no guest addresses reserved", nil
+	if network.empty() {
+		return network, nil
 	}
 	client, err := r.containerdClient()
 	if err != nil {
-		return "", fmt.Errorf("connect to containerd: %w", err)
+		return guestNetwork{}, fmt.Errorf("connect to containerd: %w", err)
 	}
 	all, err := client.LeasesService().List(namespaces.WithNamespace(ctx, r.config.ContainerdNamespace))
 	if err != nil {
-		return "", fmt.Errorf("list containerd leases: %w", err)
+		return guestNetwork{}, fmt.Errorf("list containerd leases: %w", err)
 	}
-	leased := make(map[string]struct{})
+	network.leased = make(map[string]struct{})
 	for _, lease := range all {
 		if id, ok := strings.CutPrefix(lease.ID, attemptLeasePrefix); ok {
-			leased[id] = struct{}{}
+			network.leased[id] = struct{}{}
 		} else if id, ok := strings.CutPrefix(lease.ID, warmLeasePrefix); ok {
-			leased[id] = struct{}{}
+			network.leased[id] = struct{}{}
 		}
 	}
-	activeGuests := len(leased)
-	if len(reservations) > activeGuests {
-		return "", fmt.Errorf(
-			"%d guest addresses reserved for %d running microVMs; teardown is leaking network state — restart the Worker or runner-center-runtime to reclaim it",
-			len(reservations), activeGuests,
-		)
-	}
-	leasedIPs := make(map[string]struct{})
-	for _, reservation := range reservations {
-		if _, ok := leased[reservation.ContainerID]; ok {
-			leasedIPs[reservation.IP] = struct{}{}
-		}
-	}
-	strayNAT, strayForward := strayGuestRules(nat, forward, leasedIPs, func(containerID string) bool {
-		_, ok := leased[containerID]
-		return ok
-	})
-	if stray := len(strayNAT) + len(strayForward); stray > 0 {
-		return "", fmt.Errorf(
-			"%d iptables rules belong to microVMs that no longer exist (%d masquerade, %d forward); every guest packet walks them — restart runner-center-runtime to reclaim them",
-			stray, len(strayNAT), len(strayForward),
-		)
-	}
-	return fmt.Sprintf(
-		"%d guest addresses reserved for %d running microVMs, no stray rules",
-		len(reservations), activeGuests,
-	), nil
+	return network, nil
 }
 
 func readableRegularFile(path string) error {
