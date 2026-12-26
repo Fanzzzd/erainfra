@@ -224,10 +224,11 @@ that `--uninstall` removes:
   run with `LimitMEMLOCK=infinity` (for `io_uring` and HugePages/KVM memory pinning) and
   `IOSchedulingClass=best-effort` (`IOSchedulingPriority=0`). `containerd.toml` enables
   `async_remove = true` so snapshot teardown does not hold the snapshotter lock during `dmsetup`
-  removal while keeping `discard_blocks = false`. This containerd runs `dmsetup` through
-  `/usr/local/lib/runner-center/containerd-path/dmsetup`, which stops a call after 60 seconds and
-  logs it: `journalctl -t runner-center-dmsetup`. A lost udev confirmation otherwise blocks every
-  later snapshot. `dmsetup udevcookies` lists the confirmations still awaited.
+  removal while keeping `discard_blocks = false`.
+- **Limit on `dmsetup` waits (`runner-center-udev-wait.timer`)**: `dmsetup` waits for udev to confirm
+  each device change, and a lost confirmation would block every later snapshot. Every 30 seconds the
+  timer ends waits that saw no activity for a minute, on the whole host. It logs each one:
+  `journalctl -t runner-center-udev-wait`.
 
 Log out and back in after the group change, then run `rc doctor`. The user-owned release binary is
 only a socket client; the systemd service never executes files from `~/.runner-center`. Two operator

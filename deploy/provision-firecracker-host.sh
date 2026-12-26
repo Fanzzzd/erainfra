@@ -60,14 +60,15 @@ THIN_POOL='runner-center-thinpool'
 CONTAINERD_UNIT='runner-center-containerd.service'
 THINPOOL_UNIT='runner-center-thinpool.service'
 HOST_TUNE_UNIT='runner-center-host-tune.service'
+UDEV_WAIT_UNIT='runner-center-udev-wait.service'
+UDEV_WAIT_TIMER='runner-center-udev-wait.timer'
 RUNTIME_UNIT='runner-center-runtime.service'
 SYSCTL_CONF='/etc/sysctl.d/99-runner-center.conf'
 SYSCTL_TUNING_CONF='/etc/sysctl.d/99-runner-center-tuning.conf'
 MODULES_CONF='/etc/modules-load.d/runner-center.conf'
 UDEV_STORAGE_RULES='/etc/udev/rules.d/60-runner-center-storage.rules'
 HOST_TUNE_SCRIPT="$RC_LIB_DIR/host-tune.sh"
-# Comes first in the PATH of the dedicated containerd, and of nothing else.
-CONTAINERD_PATH_DIR="$RC_LIB_DIR/containerd-path"
+UDEV_WAIT_SCRIPT="$RC_LIB_DIR/udev-wait.sh"
 CONTAINERD_STATE='/run/runner-center-containerd'
 CONTAINERD_ROOT="$RC_STATE_DIR/containerd"
 CONTAINERD_SOCKET="$CONTAINERD_STATE/containerd.sock"
@@ -903,7 +904,8 @@ update_runtime() {
 
 uninstall() {
   step 'Stopping and removing EraInfra services'
-  for unit in "$RUNTIME_UNIT" "$CONTAINERD_UNIT" "$THINPOOL_UNIT" "$HOST_TUNE_UNIT"; do
+  for unit in "$RUNTIME_UNIT" "$CONTAINERD_UNIT" "$THINPOOL_UNIT" "$HOST_TUNE_UNIT" \
+    "$UDEV_WAIT_TIMER" "$UDEV_WAIT_UNIT"; do
     systemctl disable --now "$unit" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$unit"
   done
@@ -945,8 +947,7 @@ uninstall() {
   # `/install --role controller` keeps beside these, and an uninstall must not
   # take a Profile's job intake down with the Worker.
   rm -f "$RC_LIB_DIR/runner-center-runtime" "$RC_LIB_DIR/thinpool-setup.sh"
-  rm -f "$HOST_TUNE_SCRIPT"
-  rm -rf "$CONTAINERD_PATH_DIR"
+  rm -f "$HOST_TUNE_SCRIPT" "$UDEV_WAIT_SCRIPT"
   # --update alone writes here. Left behind, its state would steer the update of a
   # later installation.
   rm -rf "$RC_PREVIOUS_DIR"
@@ -1039,7 +1040,7 @@ fi
 step 'Checking host prerequisites'
 # thin_check is provided by thin-provisioning-tools. The CNI ptp and firewall plugins and the
 # runtime's guest address recovery drive iptables.
-for tool in curl tar sha256sum dmsetup timeout nft iptables systemctl blockdev pgrep thin_check cmp; do
+for tool in curl tar sha256sum dmsetup nft iptables systemctl blockdev pgrep thin_check cmp; do
   command -v "$tool" >/dev/null 2>&1 || fail "$tool is required; install it first"
 done
 CONTAINERD_BIN=$(command -v containerd || true)
@@ -1341,6 +1342,55 @@ ExecStart=$HOST_TUNE_SCRIPT
 WantedBy=multi-user.target
 UNIT
 
+step 'Limiting how long dmsetup waits for udev'
+# After each device change dmsetup waits, without a limit, for udev to confirm it.
+# When one confirmation was lost (ubuntu0, 2026-12-26), containerd's dmsetup waited
+# for hours, every later snapshot waited behind it, and no job started.
+#
+# This ends a wait that saw no activity for a minute. The kernel has finished the
+# change by then, and dmsetup returns success. dmsetup is never stopped: a stopped
+# one can leave a device suspended, or a snapshot taken from a device in use.
+# A timer does it because containerd runs dmsetup itself and has no setting for it.
+cat > "$UDEV_WAIT_SCRIPT" <<'UDEVWAIT'
+#!/bin/sh
+# Installed by provision-firecracker-host.sh and run by runner-center-udev-wait.timer.
+set -eu
+waits=$(dmsetup udevcookies)
+[ "$(printf '%s\n' "$waits" | wc -l)" -gt 1 ] || exit 0
+ended=$(dmsetup --yes udevcomplete_all 1)
+case "$ended" in
+  '0 semaphores '*) exit 0 ;;
+esac
+logger -p daemon.err -t runner-center-udev-wait -- \
+  "udev did not confirm a device-mapper change within a minute, so dmsetup no longer waits for it. $ended Waits before: $waits"
+UDEVWAIT
+chmod 0755 "$UDEV_WAIT_SCRIPT"
+
+cat > "/etc/systemd/system/$UDEV_WAIT_UNIT" <<UNIT
+[Unit]
+Description=EraInfra limit on dmsetup waits for udev
+Documentation=https://github.com/Fanzzzd/EraInfra
+
+[Service]
+Type=oneshot
+ExecStart=$UDEV_WAIT_SCRIPT
+TimeoutStartSec=20s
+UNIT
+
+cat > "/etc/systemd/system/$UDEV_WAIT_TIMER" <<UNIT
+[Unit]
+Description=Run the EraInfra limit on dmsetup waits for udev every 30 seconds
+Documentation=https://github.com/Fanzzzd/EraInfra
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+
 step 'Configuring the dedicated containerd instance'
 # A separate containerd keeps the devmapper snapshotter, the image content store
 # and the namespace away from whatever else this host runs. Nothing here touches
@@ -1375,33 +1425,6 @@ disabled_plugins = ["io.containerd.grpc.v1.cri"]
 CONTAINERD
 chmod 0600 "$RC_ETC_DIR/containerd.toml"
 
-# containerd's devmapper snapshotter runs dmsetup without a time limit, and
-# dmsetup waits for udev to confirm each device change. When one confirmation was
-# lost (ubuntu0, 2026-12-26), dmsetup waited for ever, every later snapshot waited
-# behind it, and no job started for hours. This dmsetup gives up instead, so
-# containerd reports an error and the next snapshot gets its turn.
-#
-# A dmsetup call takes milliseconds, or seconds on a busy disk. The limit is below
-# the start timeout of a guest, so the error names dmsetup and not the guest.
-install -d -m 0755 "$CONTAINERD_PATH_DIR"
-cat > "$CONTAINERD_PATH_DIR/dmsetup" <<'DMSETUP'
-#!/bin/sh
-# Installed by provision-firecracker-host.sh for runner-center-containerd only.
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-limit=60
-timeout -k 5 "$limit" dmsetup "$@"
-code=$?
-case "$code" in
-  124|137)
-    message="dmsetup $* did not finish in $limit seconds and was stopped; see 'dmsetup udevcookies' for a lost udev confirmation"
-    echo "$message" >&2
-    logger -p daemon.err -t runner-center-dmsetup -- "$message" || true
-    ;;
-esac
-exit "$code"
-DMSETUP
-chmod 0755 "$CONTAINERD_PATH_DIR/dmsetup"
-
 cat > "/etc/systemd/system/$CONTAINERD_UNIT" <<UNIT
 [Unit]
 Description=EraInfra containerd (devmapper snapshotter)
@@ -1411,7 +1434,6 @@ Requires=$THINPOOL_UNIT
 
 [Service]
 Type=notify
-Environment=PATH=$CONTAINERD_PATH_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=$CONTAINERD_BIN --config $RC_ETC_DIR/containerd.toml
 Restart=always
 RestartSec=5s
@@ -1504,6 +1526,7 @@ if [ -n "$HUGEPAGES_GIB" ]; then
     note "reserved $actual_pages static 2 MiB HugePages (${HUGEPAGES_GIB} GiB)"
   fi
 fi
+systemctl enable --now "$UDEV_WAIT_TIMER"
 systemctl enable --now "$THINPOOL_UNIT"
 systemctl enable "$CONTAINERD_UNIT"
 systemctl restart "$CONTAINERD_UNIT"

@@ -2892,67 +2892,72 @@ exec /bin/cp "$@"
     );
   });
 
-  describe("the dmsetup that containerd runs", () => {
+  describe("the generated limit on dmsetup waits for udev", () => {
     const provisioner = repoFile("deploy", "provision-firecracker-host.sh").toString("utf8");
-    const unit = provisioner.match(/\$CONTAINERD_UNIT" <<UNIT\n([\s\S]*?)\nUNIT\n/)?.[1] ?? "";
-    const wrapper = provisioner.match(/<<'DMSETUP'\n([\s\S]*?)\nDMSETUP\n/)?.[1];
+    const helper = provisioner.match(/<<'UDEVWAIT'\n([\s\S]*?)\nUDEVWAIT\n/)?.[1];
 
-    // Runs dmsetup as containerd's unit would find it, on a host whose own dmsetup is `real`.
-    function runDmsetup(real: string, ...args: string[]) {
-      const root = mkdtempSync(path.join(tmpdir(), "rc-dmsetup-"));
+    // `dmsetup create` waits until its cookie is gone, as the real one waits for udev. The cookie
+    // file holds the wait's age in minutes.
+    const dmsetup = `#!/bin/sh
+cookie="$RC_TEST_ROOT/cookie"
+case "$*" in
+  "create snap")
+    while [ -e "$cookie" ]; do sleep 0.05; done
+    echo created ;;
+  udevcookies)
+    echo "Cookie Semid Value Last semop time Last change time"
+    if [ -e "$cookie" ]; then echo "0xd4d6961 7 1"; fi ;;
+  "--yes udevcomplete_all 1")
+    if [ -e "$cookie" ] && [ "$(cat "$cookie")" -ge 1 ]; then
+      rm "$cookie"
+      echo "1 semaphores with keys prefixed by 3405 (0xd4d) destroyed. 0 skipped."
+    else
+      echo "0 semaphores with keys prefixed by 3405 (0xd4d) destroyed. 1 skipped."
+    fi ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+`;
+
+    function host(waitedMinutes?: number) {
+      const root = mkdtempSync(path.join(tmpdir(), "rc-udev-wait-"));
       sandboxes.push(root);
-      const host = path.join(root, "host");
-      const own = path.join(root, "own");
-      mkdirSync(host);
-      mkdirSync(own);
-      const system = `${host}:${process.env.PATH}`;
-      writeExecutable(path.join(host, "dmsetup"), real);
+      writeExecutable(path.join(root, "dmsetup"), dmsetup);
       writeExecutable(
-        path.join(host, "logger"),
-        `#!/bin/sh\necho "$*" >> '${path.join(root, "journal")}'\n`,
+        path.join(root, "logger"),
+        '#!/bin/sh\necho "$*" >> "$RC_TEST_ROOT/journal"\n',
       );
-      if (wrapper !== undefined) {
-        writeExecutable(
-          path.join(own, "dmsetup"),
-          wrapper.replace(/^PATH=.*$/m, `PATH='${system}'`).replace(/^limit=60$/m, "limit=1"),
-        );
-      }
-      const PATH = unit.includes("Environment=PATH=$CONTAINERD_PATH_DIR:")
-        ? `${own}:${system}`
-        : system;
-      const result = spawnSync("dmsetup", args, {
-        encoding: "utf8",
-        env: { PATH },
-        timeout: 10_000,
-        killSignal: "SIGKILL",
-      });
-      return { ...result, journal: readLog(path.join(root, "journal")) };
+      const cookie = path.join(root, "cookie");
+      if (waitedMinutes !== undefined) writeFileSync(cookie, String(waitedMinutes));
+      const run = (script: string) =>
+        spawnSync("sh", ["-c", script], {
+          encoding: "utf8",
+          env: { PATH: `${root}:${process.env.PATH}`, RC_TEST_ROOT: root },
+          timeout: 5_000,
+        });
+      return {
+        run,
+        waits: () => existsSync(cookie),
+        journal: () => readLog(path.join(root, "journal")),
+      };
     }
 
-    // ubuntu0, 2026-12-26: dmsetup waited for a udev confirmation that never came, and every later
-    // snapshot waited behind it.
-    it("stops a call that never returns, and says so to containerd and the journal", () => {
-      const result = runDmsetup("#!/bin/sh\nexec sleep 30\n", "create", "pool-snap-7");
-      expect(result.signal).toBeNull();
-      expect(result.status).toBe(124);
-      expect(result.stderr).toContain("dmsetup create pool-snap-7 did not finish in 1 seconds");
-      expect(result.journal).toContain("daemon.err");
-      expect(result.journal).toContain("dmsetup create pool-snap-7 did not finish");
+    // ubuntu0, 2026-12-26: udev lost one confirmation, and containerd's dmsetup waited for hours.
+    it("lets a dmsetup whose confirmation was lost finish with success, and logs it", () => {
+      const { run, journal } = host(1);
+      const result = run(`dmsetup create snap & waiting=$!\n${helper ?? ""}\nwait "$waiting"`);
+      expect(result).toMatchObject({ signal: null, status: 0, stdout: "created\n" });
+      expect(journal()).toContain("-p daemon.err -t runner-center-udev-wait");
+      expect(journal()).toContain("0xd4d6961");
     });
 
-    it("passes arguments, output and exit code of a call that returns", () => {
-      const result = runDmsetup(
-        '#!/bin/sh\necho "[$1] [$2] [$3]"\necho busy >&2\nexit 3\n',
-        "message",
-        "pool",
-        "create_snap 7 1",
-      );
-      expect(result).toMatchObject({
-        status: 3,
-        stdout: "[message] [pool] [create_snap 7 1]\n",
-        stderr: "busy\n",
-        journal: "",
-      });
+    it.each([
+      ["a wait younger than a minute", 0],
+      ["a host where nothing waits", undefined],
+    ])("leaves %s alone", (_name, waitedMinutes) => {
+      const { run, waits, journal } = host(waitedMinutes);
+      expect(run(helper ?? "exit 9")).toMatchObject({ status: 0, stderr: "" });
+      expect(waits()).toBe(waitedMinutes !== undefined);
+      expect(journal()).toBe("");
     });
   });
 
