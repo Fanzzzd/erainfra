@@ -32,10 +32,10 @@ import (
 // documents this package writes are a few hundred bytes.
 const maxEntryMetadataBytes = 64 << 10
 
-// defaultMaxCandidates bounds a prefix listing. A prefix match is already
-// narrowed to one repository, one ref and one version, so a page this size
-// being full means something pathological is happening and the log line below
-// says so rather than the newest match silently coming out of the wrong set.
+// defaultMaxCandidates is the first page of a prefix listing. A prefix match is
+// already narrowed to one repository, one ref and one version, so one page is
+// almost always all of it. A lookup that fills the page lists the rest too, and
+// logs that the prefix costs more than one listing.
 const defaultMaxCandidates = 256
 
 // Entry is one cache entry's metadata, stored as a small JSON object next to

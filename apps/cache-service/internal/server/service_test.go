@@ -322,6 +322,32 @@ func spooledBytes(t *testing.T, root string) int64 {
 	return total
 }
 
+// 503 tells an Azure client to send the block again, so a block past the
+// ceiling needs the answer that says it will never fit. Nothing of it stays on
+// disk.
+func TestABlockThatCrossesTheEntryCeilingIsNotRetried(t *testing.T) {
+	const ceiling = 64 << 10
+	h := newHarness(t, func(cfg *config.Config) { cfg.MaxEntryBytes = ceiling })
+	token := h.pushToken("Fanzzzd/erainfra", "refs/heads/main")
+	path := blobPathOf(t, h.createV2(token, keySetupNode, versionSetupNode))
+	for index, want := range []int{http.StatusCreated, http.StatusRequestEntityTooLarge} {
+		put := h.do(http.MethodPut, path+"?comp=block&blockid="+urlEscape(blockID(index)), "",
+			bytes.NewReader(payload(40<<10)), nil)
+		if text := readAll(t, put); put.StatusCode != want {
+			t.Errorf("block %d = %d %s, want %d", index, put.StatusCode, text, want)
+		}
+	}
+	// The first block sent again still fits: it replaces its own copy.
+	again := h.do(http.MethodPut, path+"?comp=block&blockid="+urlEscape(blockID(0)), "",
+		bytes.NewReader(payload(40<<10)), nil)
+	if text := readAll(t, again); again.StatusCode != http.StatusCreated {
+		t.Errorf("block 0 again = %d %s, want 201", again.StatusCode, text)
+	}
+	if spooled := spooledBytes(t, h.server.config.SpoolDir); spooled != 40<<10 {
+		t.Errorf("%d bytes are on disk, want the accepted block's %d", spooled, 40<<10)
+	}
+}
+
 // Azure clients stage blocks concurrently. Checking the remaining budget and
 // recording the block afterwards would let every one of them read the same
 // remaining capacity, be allowed all of it, and together put several times the
