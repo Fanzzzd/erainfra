@@ -2892,6 +2892,70 @@ exec /bin/cp "$@"
     );
   });
 
+  describe("the dmsetup that containerd runs", () => {
+    const provisioner = repoFile("deploy", "provision-firecracker-host.sh").toString("utf8");
+    const unit = provisioner.match(/\$CONTAINERD_UNIT" <<UNIT\n([\s\S]*?)\nUNIT\n/)?.[1] ?? "";
+    const wrapper = provisioner.match(/<<'DMSETUP'\n([\s\S]*?)\nDMSETUP\n/)?.[1];
+
+    // Runs dmsetup as containerd's unit would find it, on a host whose own dmsetup is `real`.
+    function runDmsetup(real: string, ...args: string[]) {
+      const root = mkdtempSync(path.join(tmpdir(), "rc-dmsetup-"));
+      sandboxes.push(root);
+      const host = path.join(root, "host");
+      const own = path.join(root, "own");
+      mkdirSync(host);
+      mkdirSync(own);
+      const system = `${host}:${process.env.PATH}`;
+      writeExecutable(path.join(host, "dmsetup"), real);
+      writeExecutable(
+        path.join(host, "logger"),
+        `#!/bin/sh\necho "$*" >> '${path.join(root, "journal")}'\n`,
+      );
+      if (wrapper !== undefined) {
+        writeExecutable(
+          path.join(own, "dmsetup"),
+          wrapper.replace(/^PATH=.*$/m, `PATH='${system}'`).replace(/^limit=60$/m, "limit=1"),
+        );
+      }
+      const PATH = unit.includes("Environment=PATH=$CONTAINERD_PATH_DIR:")
+        ? `${own}:${system}`
+        : system;
+      const result = spawnSync("dmsetup", args, {
+        encoding: "utf8",
+        env: { PATH },
+        timeout: 10_000,
+        killSignal: "SIGKILL",
+      });
+      return { ...result, journal: readLog(path.join(root, "journal")) };
+    }
+
+    // ubuntu0, 2026-12-26: dmsetup waited for a udev confirmation that never came, and every later
+    // snapshot waited behind it.
+    it("stops a call that never returns, and says so to containerd and the journal", () => {
+      const result = runDmsetup("#!/bin/sh\nexec sleep 30\n", "create", "pool-snap-7");
+      expect(result.signal).toBeNull();
+      expect(result.status).toBe(124);
+      expect(result.stderr).toContain("dmsetup create pool-snap-7 did not finish in 1 seconds");
+      expect(result.journal).toContain("daemon.err");
+      expect(result.journal).toContain("dmsetup create pool-snap-7 did not finish");
+    });
+
+    it("passes arguments, output and exit code of a call that returns", () => {
+      const result = runDmsetup(
+        '#!/bin/sh\necho "[$1] [$2] [$3]"\necho busy >&2\nexit 3\n',
+        "message",
+        "pool",
+        "create_snap 7 1",
+      );
+      expect(result).toMatchObject({
+        status: 3,
+        stdout: "[message] [pool] [create_snap 7 1]\n",
+        stderr: "busy\n",
+        journal: "",
+      });
+    });
+  });
+
   describe("the generated thinpool setup helper", () => {
     const provisioner = repoFile("deploy", "provision-firecracker-host.sh").toString("utf8");
     const helper = provisioner.match(/<<'THINPOOL'\n([\s\S]*?)\nTHINPOOL\n/)?.[1];

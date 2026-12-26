@@ -66,6 +66,8 @@ SYSCTL_TUNING_CONF='/etc/sysctl.d/99-runner-center-tuning.conf'
 MODULES_CONF='/etc/modules-load.d/runner-center.conf'
 UDEV_STORAGE_RULES='/etc/udev/rules.d/60-runner-center-storage.rules'
 HOST_TUNE_SCRIPT="$RC_LIB_DIR/host-tune.sh"
+# Comes first in the PATH of the dedicated containerd, and of nothing else.
+CONTAINERD_PATH_DIR="$RC_LIB_DIR/containerd-path"
 CONTAINERD_STATE='/run/runner-center-containerd'
 CONTAINERD_ROOT="$RC_STATE_DIR/containerd"
 CONTAINERD_SOCKET="$CONTAINERD_STATE/containerd.sock"
@@ -944,6 +946,7 @@ uninstall() {
   # take a Profile's job intake down with the Worker.
   rm -f "$RC_LIB_DIR/runner-center-runtime" "$RC_LIB_DIR/thinpool-setup.sh"
   rm -f "$HOST_TUNE_SCRIPT"
+  rm -rf "$CONTAINERD_PATH_DIR"
   # --update alone writes here. Left behind, its state would steer the update of a
   # later installation.
   rm -rf "$RC_PREVIOUS_DIR"
@@ -1036,7 +1039,7 @@ fi
 step 'Checking host prerequisites'
 # thin_check is provided by thin-provisioning-tools. The CNI ptp and firewall plugins and the
 # runtime's guest address recovery drive iptables.
-for tool in curl tar sha256sum dmsetup nft iptables systemctl blockdev pgrep thin_check cmp; do
+for tool in curl tar sha256sum dmsetup timeout nft iptables systemctl blockdev pgrep thin_check cmp; do
   command -v "$tool" >/dev/null 2>&1 || fail "$tool is required; install it first"
 done
 CONTAINERD_BIN=$(command -v containerd || true)
@@ -1372,6 +1375,33 @@ disabled_plugins = ["io.containerd.grpc.v1.cri"]
 CONTAINERD
 chmod 0600 "$RC_ETC_DIR/containerd.toml"
 
+# containerd's devmapper snapshotter runs dmsetup without a time limit, and
+# dmsetup waits for udev to confirm each device change. When one confirmation was
+# lost (ubuntu0, 2026-12-26), dmsetup waited for ever, every later snapshot waited
+# behind it, and no job started for hours. This dmsetup gives up instead, so
+# containerd reports an error and the next snapshot gets its turn.
+#
+# A dmsetup call takes milliseconds, or seconds on a busy disk. The limit is below
+# the start timeout of a guest, so the error names dmsetup and not the guest.
+install -d -m 0755 "$CONTAINERD_PATH_DIR"
+cat > "$CONTAINERD_PATH_DIR/dmsetup" <<'DMSETUP'
+#!/bin/sh
+# Installed by provision-firecracker-host.sh for runner-center-containerd only.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+limit=60
+timeout -k 5 "$limit" dmsetup "$@"
+code=$?
+case "$code" in
+  124|137)
+    message="dmsetup $* did not finish in $limit seconds and was stopped; see 'dmsetup udevcookies' for a lost udev confirmation"
+    echo "$message" >&2
+    logger -p daemon.err -t runner-center-dmsetup -- "$message" || true
+    ;;
+esac
+exit "$code"
+DMSETUP
+chmod 0755 "$CONTAINERD_PATH_DIR/dmsetup"
+
 cat > "/etc/systemd/system/$CONTAINERD_UNIT" <<UNIT
 [Unit]
 Description=EraInfra containerd (devmapper snapshotter)
@@ -1381,6 +1411,7 @@ Requires=$THINPOOL_UNIT
 
 [Service]
 Type=notify
+Environment=PATH=$CONTAINERD_PATH_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=$CONTAINERD_BIN --config $RC_ETC_DIR/containerd.toml
 Restart=always
 RestartSec=5s
