@@ -385,6 +385,30 @@ jobs:
             deny="$RUNNER_TEMP/deny-src/bin/cargo-deny"
           fi
           "$deny" --locked check
+
+  # The release targets build beside `mesh` rather than after its tests: in series they made it the
+  # slowest job of the workflow.
+  mesh-targets:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            file: x86-64
+          - target: linux-arm64
+            file: ARM aarch64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        working-directory: apps/mesh
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/mesh
+          key: ${{ matrix.target }}
       # A release builds these with exactly this script, so a dependency that stops compiling for
       # musl or aarch64 fails here on the pull request instead of on the tag.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -408,13 +432,14 @@ jobs:
             cp "$RUNNER_TEMP/zigbuild-src/bin/cargo-zigbuild" "$RUNNER_TEMP/zigbuild/"
           fi
           echo "$RUNNER_TEMP/zigbuild" >> "$GITHUB_PATH"
-      - name: Cross-compile the Linux release targets
-        working-directory: .
+      - name: Cross-compile the release target
         run: |
           node --experimental-strip-types packages/release/bin/build-mesh-assets.ts \
-            --target linux-x86_64 --target linux-arm64 --out dist/mesh-ci
-          file dist/mesh-ci/erainfra-mesh-linux-x86_64 | grep -E 'x86-64.*(statically|static-pie) linked'
-          file dist/mesh-ci/erainfra-mesh-linux-arm64 | grep -E 'ARM aarch64.*(statically|static-pie) linked'
+            --target ${{ matrix.target }} --out dist/mesh-ci
+          file dist/mesh-ci/erainfra-mesh-${{ matrix.target }} | grep -E '${{ matrix.file }}.*(statically|static-pie) linked'
+      - name: The built sidecar reports the product version
+        if: matrix.target == 'linux-x86_64'
+        run: |
           test "$(dist/mesh-ci/erainfra-mesh-linux-x86_64 version)" = \
             "erainfra-mesh $(node -p "require('./package.json').version")"
       # The Infra Agent drives the sidecar it just built: three Nodes on loopback (a granted consumer,
@@ -426,18 +451,22 @@ jobs:
       # streamed upload, a WebSocket) while a third Node is refused. `go test ./...` in
       # `check` skips these tests, because only this job has the binary.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: matrix.target == 'linux-x86_64'
         with:
           go-version-file: go.mod
           cache: true
       - name: The Infra Agent drives the built sidecar
-        working-directory: .
+        if: matrix.target == 'linux-x86_64'
         run: |
           MESH_TEST_BINARY="$PWD/dist/mesh-ci/erainfra-mesh-linux-x86_64" \
             go test -race -count=1 -run 'TestBuiltSidecar' -v ./apps/infra-agent/internal/agent/ ./apps/infra-agent/internal/convexnode/
       # The control socket is a named pipe on Windows, so that code only compiles there. The
       # release builds it with MSVC on a Windows runner; Zig's MinGW lets this job type-check and
-      # lint the same cfg(windows) code on every pull request without one.
+      # lint the same cfg(windows) code on every pull request without one. It rides on the arm64
+      # job, which has Zig installed and no sidecar test to run.
       - name: Lint the Windows build
+        if: matrix.target == 'linux-arm64'
+        working-directory: apps/mesh
         run: |
           rustup target add x86_64-pc-windows-gnu
           cargo-zigbuild clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
