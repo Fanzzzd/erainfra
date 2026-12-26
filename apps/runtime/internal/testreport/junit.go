@@ -22,6 +22,9 @@ const maxDepth = 64
 // parsedCase is one <testcase> element as written, before the cases of an
 // Attempt are merged by id.
 type parsedCase struct {
+	// ID is CaseID of the suite and name before their bound cuts them, so two
+	// long names that share their first MaxNameBytes stay two cases.
+	ID         string
 	Suite      string
 	Name       string
 	File       string
@@ -219,8 +222,10 @@ func placeholder(message string) bool {
 }
 
 func finishCase(current parsedCase) parsedCase {
-	current.Name = cleanText(current.Name, MaxNameBytes)
-	current.Suite = cleanText(current.Suite, MaxNameBytes)
+	name, suite := cleanText(current.Name, math.MaxInt), cleanText(current.Suite, math.MaxInt)
+	current.ID = CaseID(suite, name)
+	current.Name = truncateUTF8(name, MaxNameBytes)
+	current.Suite = truncateUTF8(suite, MaxNameBytes)
 	current.File = cleanText(current.File, MaxNameBytes)
 	current.Message = cleanText(current.Message, MaxMessageBytes)
 	if current.Status == StatusPassed && current.Retries == 0 {

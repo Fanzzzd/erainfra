@@ -207,6 +207,44 @@ func TestCleanTextDropsControlCharactersAndBoundsLength(t *testing.T) {
 	}
 }
 
+// Names past the bound that share their first MaxNameBytes were once one case,
+// so a real failure showed as flaky.
+func TestLongNamesThatShareTheirKeptPartStayTwoCases(t *testing.T) {
+	long := strings.Repeat("x", MaxNameBytes+100)
+	parse := func(suite, first, second string) *Report {
+		t.Helper()
+		document := `<testsuite name="` + suite + `"><testcase name="` + first + `"><failure message="boom"/></testcase>` +
+			`<testcase name="` + second + `"/></testsuite>`
+		cases, _, err := ParseJUnit(strings.NewReader(document), 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := Build(cases)
+		if err := report.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	report := parse("s", long+"a", long+"b")
+	if got := report.Totals; got.Tests != 2 || got.Failed != 1 || got.Passed != 1 || got.Flaky != 0 {
+		t.Fatalf("totals = %+v, want one failed and one passed", got)
+	}
+	if want := CaseID("s", long+"a"); report.Cases[0].ID != want {
+		t.Fatalf("id = %q, want %q", report.Cases[0].ID, want)
+	}
+
+	// Stored rows hold these ids: a name the bound does not cut keeps its own,
+	// hashed or not.
+	full := strings.Repeat("y", MaxNameBytes-1)
+	report = parse("s", full+"a", "short")
+	if want := CaseID("s", full+"a"); report.Cases[0].ID != want {
+		t.Fatalf("id = %q, want %q", report.Cases[0].ID, want)
+	}
+	if want := PassedHash("s::short"); report.Passed != want {
+		t.Fatalf("passed = %q, want %q", report.Passed, want)
+	}
+}
+
 func TestCaseIDKeepsLongIDsDistinct(t *testing.T) {
 	prefix := strings.Repeat("x", 600)
 	first, second := CaseID("suite", prefix+"a"), CaseID("suite", prefix+"b")

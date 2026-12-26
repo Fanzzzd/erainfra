@@ -16,6 +16,8 @@ const (
 	dockerfilePath    = "images/ubuntu-24.04-js/Dockerfile"
 	smokePath         = "images/ubuntu-24.04-js/smoke.sh"
 	readmePath        = "README.md"
+	readmeZhPath      = "README.zh-CN.md"
+	nvmrcPath         = ".nvmrc"
 	goModPath         = "go.mod"
 	provisionMacPath  = "apps/action-runner-agent/provisioners/provision-mac.sh"
 	provisionLinuxSh  = "apps/action-runner-agent/provisioners/provision-linux.sh"
@@ -248,7 +250,7 @@ func (b *bumper) bumpRunner(ctx context.Context) (*outcome, error) {
 		func() error {
 			return t.replaceOne(netprobePath, regexp.MustCompile(`(actions/runner/releases/download/v)[0-9.]+(/actions-runner-linux-x64-)[0-9.]+(\.tar\.gz)`), "${1}"+v+"${2}"+v+"${3}")
 		},
-		func() error { return t.replaceToken(readmePath, cur, v, 0) },
+		func() error { return t.replaceInReadmes(cur, v) },
 	}
 	if err := runAll(steps); err != nil {
 		return nil, err
@@ -296,7 +298,13 @@ var nodePins = []nodePin{
 		label:     "ARG NODE_VERSION",
 		pattern:   regexp.MustCompile(`(?m)^ARG NODE_VERSION=(\S+)$`),
 		artifacts: map[string]string{"amd64": "node-v%s-linux-x64.tar.xz", "arm64": "node-v%s-linux-arm64.tar.xz"},
-		apply:     imageNodeApply("NODE_VERSION"),
+		apply: func(b *bumper, old, v string, sums map[string]string) error {
+			if err := imageNodeApply("NODE_VERSION")(b, old, v, sums); err != nil {
+				return err
+			}
+			// CI and the release read .nvmrc, which names the image's default Node.
+			return b.tree.replaceToken(nvmrcPath, old, v, 1)
+		},
 	},
 	{
 		// The second, tool-cache-only Node of images/ubuntu-24.04-js. Not every
@@ -345,7 +353,7 @@ func imageNodeApply(arg string) func(b *bumper, old, new string, sums map[string
 			func() error { return b.setArchSHAs(arg, "node_sha", sums) },
 			// smoke.sh asserts the version the image shipped.
 			func() error { return b.tree.replaceToken(smokePath, old, v, 1) },
-			func() error { return b.tree.replaceToken(readmePath, old, v, 0) },
+			func() error { return b.tree.replaceInReadmes(old, v) },
 		})
 	}
 }
@@ -565,7 +573,7 @@ func (b *bumper) bumpGo(ctx context.Context) (*outcome, error) {
 		func() error { return t.replaceOne(dockerfilePath, builderPattern, "${1}"+builder) },
 		func() error { return b.setArchSHAs("GO_VERSION", "go_sha", sums) },
 		func() error { return t.replaceToken(smokePath, cur, v, 1) },
-		func() error { return t.replaceToken(readmePath, cur, v, 0) },
+		func() error { return t.replaceInReadmes(cur, v) },
 	}); err != nil {
 		return nil, err
 	}
@@ -635,7 +643,7 @@ func (b *bumper) bumpGH(ctx context.Context) (*outcome, error) {
 		func() error { return b.setDockerfileArg("GH_VERSION", v) },
 		func() error { return b.setArchSHAs("GH_VERSION", "gh_sha", sums) },
 		func() error { return t.replaceToken(smokePath, cur, v, 1) },
-		func() error { return t.replaceToken(readmePath, cur, v, 0) },
+		func() error { return t.replaceInReadmes(cur, v) },
 	}); err != nil {
 		return nil, err
 	}
