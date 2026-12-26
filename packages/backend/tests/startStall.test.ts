@@ -122,6 +122,26 @@ describe("a Worker that takes Attempts without starting them", () => {
     expect(await route(t)).toMatchObject(NOT_READY);
   });
 
+  it("breaches the no-ready-worker alert rule", async () => {
+    const { t, worker } = await fleet();
+    await insertAttempt(t, { ...placed(worker, 8), state: "preparing" });
+    await t.run((ctx) =>
+      ctx.db.insert("alertRules", {
+        name: "No ready Worker",
+        condition: { kind: "profile-no-ready-worker" },
+        forMinutes: 0,
+        cooldownMinutes: 60,
+        destinationIds: [],
+        enabled: true,
+        createdAt: NOW,
+        updatedAt: NOW,
+      }),
+    );
+    await reconcile(t);
+    const { rules } = await t.query(internal.alerts.computeBreaches, {});
+    expect(rules[0].breaches).toMatchObject([{ subject: CONTRACT.profile }]);
+  });
+
   it("strands its waiting jobs, so recovery acts on them", async () => {
     vi.stubEnv("ERAINFRA_STRANDED_JOB_ACTION", "cancel");
     const { t, worker } = await fleet();
