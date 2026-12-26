@@ -3,8 +3,8 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -138,20 +138,19 @@ func (s *Server) stageBlock(w http.ResponseWriter, r *http.Request, held *sessio
 			"comp=block needs a blockid")
 		return
 	}
-	// The block id is client-chosen base64 (capture L033: a 64-character
-	// base64 block id), so it never becomes a path element as sent.
-	path := filepath.Join(held.dir, "blk-"+hex.EncodeToString([]byte(blockID)))
 	// Claim the budget before writing a byte, so concurrent blocks cannot each
 	// be told there is room for all of it.
-	claimed, ok := held.reserveBlock(r.ContentLength)
+	claimed, ok := held.reserveBlock(blockID, r.ContentLength)
 	if !ok {
 		s.writeBlobError(w, r, http.StatusRequestEntityTooLarge, "RequestBodyTooLarge",
 			ErrEntryTooLarge.Error())
 		return
 	}
 
+	path := held.nextBlockPath()
 	size, err := writeSpoolFile(path, r.Body, claimed)
 	if err != nil {
+		_ = os.Remove(path)
 		held.releaseBlock(claimed)
 		s.blobWriteFailed(w, r, err)
 		return
@@ -357,6 +356,11 @@ func writeSpoolFile(path string, body io.Reader, limit int64) (int64, error) {
 }
 
 func (s *Server) blobWriteFailed(w http.ResponseWriter, r *http.Request, cause error) {
+	if errors.Is(cause, ErrEntryTooLarge) {
+		// 503 would make an Azure client send the same bytes again.
+		s.writeBlobError(w, r, http.StatusRequestEntityTooLarge, "RequestBodyTooLarge", cause.Error())
+		return
+	}
 	s.logger.Error("blob upload failed", "error", cause)
 	s.writeBlobError(w, r, http.StatusServiceUnavailable, "ServerBusy", "cache store unavailable")
 }

@@ -82,6 +82,27 @@ describe("machines.list", () => {
       expect.objectContaining({ name: "smoke", state: "running" }),
     ]);
   });
+
+  it("lists a Worker that reported a start budget, without its token", async () => {
+    const t = convexTest(schema, modules);
+    await seedMachine(t, "worker-a", "token-a");
+    const startBudget = {
+      maxStarting: 16,
+      startWindowSeconds: 10,
+      ioPressureLimit: 30,
+      maxHoldSeconds: 20,
+      starting: 0,
+      held: 0,
+      ioSomeAvg10: 0,
+      pressureKnown: true,
+      overBudget: false,
+    };
+    await t.mutation(api.agentApi.heartbeat, { token: "token-a", startBudget });
+
+    const [machine] = await t.withIdentity(OPERATOR).query(api.machines.list, {});
+    expect(machine?.startBudget).toMatchObject(startBudget);
+    expect(machine).not.toHaveProperty("token");
+  });
 });
 
 describe("machine indexed policies", () => {
