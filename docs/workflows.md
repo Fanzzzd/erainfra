@@ -154,7 +154,10 @@ than 7 minutes and none started in that time, the router stops choosing it (`no-
 other Worker is ready) and the scheduler places nothing on it. The Worker is ready again within a
 minute after an Attempt starts, or once no Attempt waited or failed on it for 7 minutes; if it still
 starts nothing, it is taken out again. An idle Runner looks like an Attempt that does not start, so
-up to `minRunners` claimed Attempts of a Profile may wait longer without counting. Jobs already sent
+on each Worker up to `minRunners` claimed Attempts of a Profile may wait longer without counting. A
+Profile with warm Runners therefore takes a Worker out only once more than `minRunners` of its
+Attempts are stuck there, or its boots fail. An Attempt the Worker has not claimed does not count
+either. Jobs already sent
 to the Worker stay there; [stranded job recovery](#when-a-worker-drops-after-routing) can move them
 if it is turned on.
 

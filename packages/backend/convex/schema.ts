@@ -321,9 +321,6 @@ export default defineSchema({
     machineId: v.optional(v.id("machines")),
     selectionReason: v.optional(v.string()),
     createdAt: v.number(),
-    // When the scheduler last placed the Attempt on `machineId`. Absent on Attempts placed before
-    // the field existed.
-    placedAt: v.optional(v.number()),
     claimedAt: v.optional(v.number()),
     readyAt: v.optional(v.number()),
     startedAt: v.optional(v.number()),

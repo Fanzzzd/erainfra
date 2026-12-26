@@ -47,10 +47,11 @@ async function fleet(minRunners = 0) {
 
 const reconcile = (t: Harness) => t.mutation(internal.reconcile.run, {});
 const route = (t: Harness) => t.query(internal.routing.profileRoute, { profile: CONTRACT.profile });
+/** An Attempt the Worker claimed so many minutes ago. */
 const placed = (worker: Id<"machines">, minutesAgo: number) => ({
   machineId: worker,
   createdAt: NOW - minutesAgo * MINUTE,
-  placedAt: NOW - minutesAgo * MINUTE,
+  claimedAt: NOW - minutesAgo * MINUTE,
 });
 
 const NOT_READY = { route: "fallback", reason: "no-ready-worker" };
@@ -58,12 +59,9 @@ const READY = { route: "profile", executor: "firecracker" };
 
 describe("a Worker that takes Attempts without starting them", () => {
   // 2026-12-26: containerd hung, and the Worker kept reporting ready while jobs waited on it.
-  it.each([
-    ["claimed", { state: "preparing" as const, claimedAt: NOW - 8 * MINUTE }],
-    ["never claimed", { state: "pending" as const }],
-  ])("is not ready once an Attempt it %s waited 7 minutes", async (_name, fields) => {
+  it("is not ready once an Attempt it claimed waited 7 minutes", async () => {
     const { t, worker } = await fleet();
-    await insertAttempt(t, { ...placed(worker, 8), ...fields });
+    await insertAttempt(t, { ...placed(worker, 8), state: "preparing" });
     expect(await route(t)).toEqual(READY);
 
     await reconcile(t);
@@ -175,9 +173,38 @@ describe("a Worker that starts its Attempts stays ready", () => {
   it("when the Attempt waited less than 7 minutes on it", async () => {
     const { t, worker } = await fleet();
     // It waited 20 minutes for a free slot first; only the wait on the Worker counts.
-    await insertAttempt(t, { ...placed(worker, 6), createdAt: NOW - 26 * MINUTE });
+    await insertAttempt(t, {
+      ...placed(worker, 6),
+      createdAt: NOW - 26 * MINUTE,
+      state: "preparing",
+    });
     await reconcile(t);
     expect(await route(t)).toEqual(READY);
+  });
+
+  it("when the Attempt waited for a free slot and is not claimed yet", async () => {
+    const { t, worker } = await fleet();
+    await insertAttempt(t, { machineId: worker, createdAt: NOW - 20 * MINUTE });
+    await reconcile(t);
+    expect(await route(t)).toEqual(READY);
+  });
+
+  it.each([
+    ["one stuck Attempt, which looks the same", 1, false],
+    ["more stuck Attempts than minRunners", 2, true],
+  ])("when it holds the idle Runner and another Worker has %s", async (_name, stuck, marked) => {
+    const { t, worker } = await fleet(1);
+    const other = await insertMachine(t, "worker-b", { maxSlots: 8, usedSlots: 0 });
+    await insertReadiness(t, other);
+    await insertAttempt(t, { ...placed(worker, 30), state: "preparing" });
+    for (let count = 0; count < stuck; count += 1) {
+      await insertAttempt(t, { ...placed(other, 8), state: "preparing" });
+    }
+    await reconcile(t);
+    const stalled = (id: Id<"machines">) =>
+      t.run(async (ctx) => (await ctx.db.get(id))?.startStalledSince !== undefined);
+    expect(await stalled(worker)).toBe(false);
+    expect(await stalled(other)).toBe(marked);
   });
 
   it.each([

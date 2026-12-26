@@ -284,6 +284,10 @@ refused at that check, and the rollback fails exactly when it is needed. The rol
 anything the new release wrote. Old functions never read the new fields, and every new field is
 optional, so the old code behaves as it did.
 
+`machines.startStalledSince` is such a field. The backend writes it on a Worker that takes Attempts
+without starting them and removes it once the Worker recovers. A rollback to a release that does not
+declare it must keep the optional field in the schema: a Worker can carry the mark at any time.
+
 ### When a rollback is safe
 
 The rollback branch reaches one release back: `<previous tag>`'s functions on `<tag>`'s schema. It

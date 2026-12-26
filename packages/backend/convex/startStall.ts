@@ -48,18 +48,18 @@ export async function markStartStalls(
   live: readonly Doc<"attempts">[],
   now: number,
 ) {
-  const waiting = await withoutIdleRunners(
-    ctx,
-    live.filter(
-      (attempt) =>
-        attempt.executor === "firecracker" &&
-        (attempt.state === "pending" || attempt.state === "preparing"),
-    ),
-    now,
+  const waiting = live.filter(
+    (attempt) =>
+      attempt.executor === "firecracker" &&
+      (attempt.state === "pending" || attempt.state === "preparing"),
   );
   let recovered = 0;
   for (const machine of machines) {
-    const own = waiting.filter((attempt) => attempt.machineId === machine._id);
+    const own = await withoutIdleRunners(
+      ctx,
+      waiting.filter((attempt) => attempt.machineId === machine._id),
+      now,
+    );
     const marked = isStartStalled(machine);
     if (own.length === 0 && !marked) continue;
     const stalled = await startsNothing(ctx, machine, own, live, now);
@@ -103,19 +103,18 @@ async function startsNothing(
 /**
  * Since when the Worker held an Attempt that did not start, without a longer break than a
  * replacement takes. An old failure followed by quiet minutes says nothing about the next Attempt.
+ * An Attempt counts from its claim. Nothing records when an unclaimed one was placed, and its
+ * creation time would count the wait for a free slot, so it cannot mark a Worker; it only keeps a
+ * mark that is there.
  */
 function unstartedSince(unstarted: readonly Doc<"attempts">[], now: number) {
   let since = now;
   const end = (attempt: Doc<"attempts">) => attempt.finishedAt ?? now;
   for (const attempt of unstarted.toSorted((left, right) => end(right) - end(left))) {
     if (since - end(attempt) > REPLACEMENT_GAP_MS) break;
-    since = Math.min(since, placedAt(attempt));
+    since = Math.min(since, attempt.claimedAt ?? end(attempt));
   }
   return since;
-}
-
-function placedAt(attempt: Doc<"attempts">) {
-  return attempt.placedAt ?? attempt.claimedAt ?? attempt.createdAt;
 }
 
 function finishedSince(
@@ -133,9 +132,14 @@ function finishedSince(
 }
 
 /**
- * Drops the overdue claimed Attempts that may be online already. Nothing reports a Runner as online before
- * its job starts, and two things leave one without a start: a Profile's `minRunners` wait for a
- * job, and the start is unknown while no controller holds the Profile's lease to report it.
+ * Drops one Worker's overdue claimed Attempts that may be online already. Nothing reports a Runner
+ * as online before its job starts, and two things leave one without a start: a Profile's
+ * `minRunners` wait for a job, and the start is unknown while no controller holds the Profile's
+ * lease to report it.
+ *
+ * Any Worker may hold all of a Profile's idle Runners, so each Worker is judged on its own: only
+ * more overdue Attempts than `minRunners` on that Worker prove that one of them is stuck. Counting
+ * over all Workers would blame a Worker with a healthy idle Runner for another Worker's stuck one.
  */
 async function withoutIdleRunners(
   ctx: MutationCtx,
@@ -143,7 +147,7 @@ async function withoutIdleRunners(
   now: number,
 ) {
   const mayBeIdle = (attempt: Doc<"attempts">) =>
-    attempt.state === "preparing" && placedAt(attempt) < now - START_STALL_AFTER_MS;
+    attempt.state === "preparing" && (attempt.claimedAt ?? now) < now - START_STALL_AFTER_MS;
   const kept = attempts.filter((attempt) => !mayBeIdle(attempt));
   const claimed = attempts.filter(mayBeIdle);
   for (const name of new Set(claimed.map((attempt) => attempt.profile))) {

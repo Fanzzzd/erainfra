@@ -532,7 +532,7 @@ export const tryAssign = internalMutation({
         selectionReason: placement.selectionReason,
       };
       if (placement.item.kind === "attempt") {
-        await ctx.db.patch(placement.item.work._id, { ...assignment, placedAt: now });
+        await ctx.db.patch(placement.item.work._id, assignment);
       } else {
         await ctx.db.patch(placement.item.work._id, assignment);
       }
