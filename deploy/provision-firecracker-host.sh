@@ -42,12 +42,14 @@ CNI_SHA256_arm64='56171987d3947707c3563db2f4001bccaf50fd63468611b9f3cbecb1375ee7
 # the public checksum database both attest the source for that exact revision.
 TC_REDIRECT_TAP_COMMIT='34bf829e9a5c99df47318c7feeb637576df239fc'
 
-# Firecracker's published guest kernels. 6.1 is the newest series Firecracker
-# tests against for this release line.
-GUEST_KERNEL_SERIES='v1.13'
-GUEST_KERNEL_VERSION='6.1.141'
-GUEST_KERNEL_SHA256_x86_64='b36a4a1b10f33b9cfdcde3d1a787d9c090556a3edb211cd06d1f3f9a6c7e8724'
-GUEST_KERNEL_SHA256_aarch64='69aa3308219ec1a070bc9a8e7f80c3b34056fed8ae05efb44e55f73b31adde44'
+# Firecracker's published guest kernels. The series is a prefix under
+# https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/. Since v1.15 Firecracker
+# publishes dated builds there instead of one prefix per release. Builds from
+# 2026-09-01 on set CONFIG_FUSE_FS and CONFIG_TUN, which the v1.x ones do not (#383).
+GUEST_KERNEL_SERIES='20261223-b7cee793f541-0'
+GUEST_KERNEL_VERSION='6.1.188'
+GUEST_KERNEL_SHA256_x86_64='9cb9fd35172f639bbdf0ccde6274e0a13175efb8278117fc5d1b0db1f039afef'
+GUEST_KERNEL_SHA256_aarch64='10fb17188c2e9eaabe5eac159f24edd8314a263b3e2633b40eb7a4cfb76784d9'
 
 RC_LIB_DIR='/usr/local/lib/runner-center'
 RC_ETC_DIR='/etc/runner-center'
