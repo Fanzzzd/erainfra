@@ -17,7 +17,6 @@ import {
   type ControllerCaller,
 } from "./controllerLease";
 import { profileEgressValidator } from "./egress";
-import { attemptOutcome } from "./fleetObservation";
 import { retireOffPinForProfile } from "./pinnedAttempts";
 import { conflictsOf, type ScaleSetProfile } from "./scaleSetLabels";
 import { recordAcquiredJobs, settleScaleSetJob } from "./strandedJobs";
@@ -661,11 +660,6 @@ export const markJobCompleted = internalMutation({
       ...(args.runnerRequestId === undefined ? {} : { runnerRequestId: args.runnerRequestId }),
       ...(args.jobId === undefined ? {} : { jobId: args.jobId }),
       ...(args.result === undefined ? {} : { result: args.result }),
-      // GitHub's word that the job succeeded outranks what the control plane recorded before it,
-      // such as an executor that exited nonzero after the job was done.
-      ...(attemptOutcome({ state: "completed", result: args.result }) === "succeeded"
-        ? { lastError: undefined, cancelReason: undefined }
-        : {}),
       finishedAt: args.finishedAt,
     });
     await ctx.scheduler.runAfter(0, internal.attemptScheduler.tryAssign, {});

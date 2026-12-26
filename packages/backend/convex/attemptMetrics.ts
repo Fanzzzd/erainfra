@@ -14,6 +14,7 @@ import {
   type AttemptMetricsSummary,
   type MetricsSnapshot,
 } from "./attemptMetricsModel";
+import { shownFailure } from "./attemptStates";
 import { requireDashboardAuth } from "./dashboardAuth";
 import { runnerCause, runnerCauseValidator } from "./runnerCauses";
 
@@ -182,6 +183,7 @@ export const get = query({
       const { _id: _seriesId, _creationTime: _created, attemptId: _attempt, ...rest } = seriesRow;
       series = rest;
     }
+    const failure = shownFailure(attempt);
     return {
       attempt: {
         _id: attempt._id,
@@ -197,8 +199,8 @@ export const get = query({
         displayName: attempt.displayName,
         workflowRunId: attempt.workflowRunId,
         result: attempt.result,
-        lastError: attempt.lastError,
-        cause: runnerCause(attempt, summaryRow) ?? undefined,
+        lastError: failure.lastError,
+        cause: runnerCause({ result: attempt.result, ...failure }, summaryRow) ?? undefined,
         createdAt: attempt.createdAt,
         startedAt: attempt.startedAt,
         finishedAt: attempt.finishedAt,

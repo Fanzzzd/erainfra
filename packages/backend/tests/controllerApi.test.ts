@@ -2,6 +2,7 @@ import { convexTest, type TestConvex } from "convex-test";
 import { describe, expect, it } from "vitest";
 
 import { internal } from "../convex/_generated/api";
+import { attemptDetailJson } from "../convex/operatorHttp";
 import schema from "../convex/schema";
 
 const modules = import.meta.glob("../convex/**/*.ts");
@@ -378,7 +379,7 @@ describe("scale-set Attempt protocol", () => {
     ).rejects.toThrow(/cannot be removed/);
   });
 
-  it("drops the cancel reason of an Attempt whose job GitHub reports succeeded", async () => {
+  it("keeps but does not show the cancel reason of an Attempt whose job succeeded", async () => {
     const t = convexTest(schema, modules);
     await registerProfile(t);
     const runner = { profile: "erainfra-4vcpu-ubuntu-2404", runnerName: "runner-a" };
@@ -396,7 +397,10 @@ describe("scale-set Attempt protocol", () => {
     });
     const stored = await t.run(async (ctx) => ctx.db.query("attempts").first());
     expect(stored).toMatchObject({ state: "completed", result: "succeeded" });
-    expect(stored?.cancelReason).toBeUndefined();
+    expect(stored?.cancelReason).toBe("scale down");
+    const view = await t.query(internal.operatorApi.attempt, { id: stored?._id ?? "" });
+    if (view === null) throw new Error("missing attempt");
+    expect(attemptDetailJson(view)).toMatchObject({ error: null, cancelReason: null, cause: null });
   });
 
   it("deletes the secret when reconciliation times out an unassigned Attempt", async () => {
