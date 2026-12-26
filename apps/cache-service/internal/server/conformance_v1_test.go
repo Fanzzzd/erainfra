@@ -250,6 +250,51 @@ func TestV1CommitRefusesASizeMismatch(t *testing.T) {
 	}
 }
 
+// A chunk that never arrived leaves a hole of zeros the size alone does not
+// show. A chunk sent twice covers its bytes once.
+func TestV1CommitRefusesAMissingChunk(t *testing.T) {
+	const size = 30
+	body := payload(size)
+	for _, tc := range []struct {
+		name   string
+		chunks []chunk
+		status int
+	}{
+		{"the first", []chunk{{10, 10}, {20, 10}}, http.StatusBadRequest},
+		{"the middle", []chunk{{0, 10}, {20, 10}}, http.StatusBadRequest},
+		{"the middle, with the last sent twice", []chunk{{0, 10}, {20, 10}, {20, 10}}, http.StatusBadRequest},
+		{"none, with one sent twice", []chunk{{20, 10}, {0, 10}, {0, 10}, {10, 10}}, http.StatusNoContent},
+		{"none, with chunks that overlap", []chunk{{0, 15}, {20, 10}, {5, 20}}, http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			token := h.pushToken("Fanzzzd/erainfra", "refs/heads/main")
+			var reserved struct {
+				CacheID int64 `json:"cacheId"`
+			}
+			decodeInto(t, h.postJSON(v1Path("caches"), token,
+				jsonBody(map[string]any{"key": "key-A1", "version": versionA})), &reserved)
+			path := v1Path("caches/") + itoa(reserved.CacheID)
+			for _, part := range tc.chunks {
+				patch := h.do(http.MethodPatch, path, token, bytes.NewReader(body[part.start:part.start+part.length]),
+					map[string]string{"Content-Range": contentRange(part)})
+				if text := readAll(t, patch); patch.StatusCode != http.StatusNoContent {
+					t.Fatalf("PATCH %+v = %d %s", part, patch.StatusCode, text)
+				}
+			}
+			commit := h.postJSON(path, token, jsonBody(map[string]any{"size": size}))
+			if text := readAll(t, commit); commit.StatusCode != tc.status {
+				t.Fatalf("commit = %d %s, want %d", commit.StatusCode, text, tc.status)
+			}
+			if tc.status == http.StatusNoContent {
+				if got := h.restoreV1(token, "key-A1", versionA); !bytes.Equal(got, body) {
+					t.Fatalf("restored %q, want %q", got, body)
+				}
+			}
+		})
+	}
+}
+
 // A chunk that does not deliver what its Content-Range promised is a lost
 // chunk, and committing it would be a corrupt entry.
 func TestV1UploadRefusesAShortChunk(t *testing.T) {

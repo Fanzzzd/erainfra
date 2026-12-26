@@ -85,9 +85,10 @@ type reservation struct {
 	limit   int64
 	expires time.Time
 
-	mu      sync.Mutex
-	file    *os.File
-	written int64
+	mu   sync.Mutex
+	file *os.File
+	// received is which bytes have landed.
+	received byteRanges
 }
 
 func newReservation(id int64, path string, limit int64, expires time.Time) (*reservation, error) {
@@ -126,16 +127,23 @@ func (r *reservation) writeAt(body io.Reader, offset int64) (int64, error) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if end := offset + written; end > r.written {
-		r.written = end
-	}
+	r.received.add(offset, offset+written)
 	return written, nil
 }
 
+// size is where the last byte that landed ends.
 func (r *reservation) size() int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.written
+	return r.received.end()
+}
+
+// missing is the first range before size that never landed. The spool holds
+// zeros there.
+func (r *reservation) missing() (byteRange, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.received.gap()
 }
 
 // open rewinds the spool for reading. The caller must not write to the

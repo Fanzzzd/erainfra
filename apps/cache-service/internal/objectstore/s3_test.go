@@ -612,3 +612,46 @@ func TestParallelMultipartContextCancellationOnFlushAndComplete(t *testing.T) {
 		_ = upload.Abort(context.Background())
 	})
 }
+
+// The usual reason to abort is a budget that ran out, so the abort cannot run
+// under that same context: the parts already uploaded would keep their space.
+func TestAbortReachesTheStoreAfterItsContextEnded(t *testing.T) {
+	const partBytes = 5 << 20
+	fake := fakes3.New()
+	blocked := make(chan struct{})
+	t.Cleanup(func() {
+		close(blocked)
+		fake.Close()
+	})
+	var aborts atomic.Int32
+	fake.SetFail(func(method, _ string, query map[string][]string) int {
+		if method == http.MethodDelete && len(query["uploadId"]) == 1 {
+			aborts.Add(1)
+		}
+		return 0
+	})
+	fake.SetStall(func(method, _ string) <-chan struct{} {
+		if method == http.MethodPut {
+			return blocked
+		}
+		return nil
+	})
+	upload, err := newTestStore(t, fake, partBytes).NewUpload(t.Context(), "blobs/timed-out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upload.AddPart(t.Context(), bytes.NewReader(make([]byte, partBytes)), partBytes); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := upload.Complete(ctx); err == nil {
+		t.Fatal("Complete succeeded against a store that stopped answering")
+	}
+	if err := upload.Abort(ctx); err != nil {
+		t.Errorf("Abort = %v", err)
+	}
+	if got := aborts.Load(); got != 1 {
+		t.Fatalf("the store saw %d aborts, want 1", got)
+	}
+}
