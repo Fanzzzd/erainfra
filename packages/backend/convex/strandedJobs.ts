@@ -29,7 +29,7 @@ import {
   type QueryCtx,
 } from "./_generated/server";
 import { cancelUnclaimedAttempt } from "./attemptRetirement";
-import { loadSchedulerSnapshot, type SchedulerSnapshot } from "./attemptScheduler";
+import { loadSchedulerSnapshot } from "./attemptScheduler";
 import {
   controllerApp,
   githubApiBase,
@@ -43,7 +43,7 @@ export type StrandedJobAction = "wait" | "cancel" | "rerun";
 
 export const DEFAULT_STRANDED_AFTER_MINUTES = 5;
 const MAX_STRANDED_AFTER_MINUTES = 1_440;
-/** Waiting jobs one scan looks at. The scan runs every minute. */
+/** Waiting jobs one scan reads per Profile and acts on in total. The scan runs every minute. */
 const SCAN_BATCH = 50;
 /** How often, and how many times, to check whether a cancelled run has finished: 5 minutes. */
 export const RERUN_CHECK_INTERVAL_MS = 20_000;
@@ -219,7 +219,6 @@ async function purge(ctx: MutationCtx, now: number) {
   }
 }
 
-/** The minute cron: find jobs stranded on a Profile with no ready Worker and act on them. */
 /**
  * Whether a Worker that reports this Profile ready was heard from since `cutoff`. Stranded means
  * no ready Worker for the whole threshold, not just at this instant: a Worker that went quiet
@@ -239,6 +238,7 @@ async function readyWorkerHeardSince(ctx: QueryCtx, profile: string, cutoff: num
   return false;
 }
 
+/** The minute cron: find jobs stranded on a Profile with no ready Worker and act on them. */
 export const scan = internalMutation({
   args: {},
   returns: v.null(),
@@ -249,41 +249,40 @@ export const scan = internalMutation({
     if (settings.action === "wait") return null;
     const action = settings.action;
     const cutoff = now - settings.afterMinutes * 60_000;
-    // A marked row leaves `waiting` once its outcome is recorded, within about five minutes, so
-    // the few marked rows still here cannot crowd out the unmarked ones.
-    const waiting = (
-      await ctx.db
+    const waitingOn = (profile: string) =>
+      ctx.db
         .query("scaleSetJobs")
-        .withIndex("by_state_acquiredAt", (query) =>
-          query.eq("state", "waiting").lte("acquiredAt", cutoff),
-        )
-        .take(SCAN_BATCH)
-    ).filter((row) => row.stranded === undefined);
-    const waitingProfiles = new Set(waiting.map((row) => row.profile));
-    const ready = new Map<string, boolean>();
-    let snapshot: SchedulerSnapshot | undefined;
-    for (const row of waiting) {
-      let hasReadyWorker = ready.get(row.profile);
-      if (hasReadyWorker === undefined) {
-        const profile = await ctx.db
-          .query("profiles")
-          .withIndex("by_name", (query) => query.eq("name", row.profile))
-          .unique();
-        if (profile === null) {
-          // A Profile removed under its jobs: nothing to judge readiness by, so leave them.
-          hasReadyWorker = true;
-        } else {
-          snapshot ??= await loadSchedulerSnapshot(ctx, now, undefined, {
-            onlyProfiles: waitingProfiles,
-          });
-          hasReadyWorker =
-            schedulableWorkers(snapshot, profile, now).length > 0 ||
-            (await readyWorkerHeardSince(ctx, profile.name, cutoff));
-        }
-        ready.set(row.profile, hasReadyWorker);
+        .withIndex("by_profile_state_acquiredAt", (query) =>
+          query.eq("profile", profile).eq("state", "waiting").lte("acquiredAt", cutoff),
+        );
+    // Each Profile is read on its own, so the backlog of a Profile with a ready Worker cannot hide
+    // another Profile's stranded jobs. A job whose Profile was removed is left alone: there is
+    // nothing to judge readiness by.
+    const waiting: Doc<"profiles">[] = [];
+    for (const profile of await ctx.db.query("profiles").collect()) {
+      if ((await waitingOn(profile.name).first()) !== null) waiting.push(profile);
+    }
+    if (waiting.length === 0) return null;
+    const snapshot = await loadSchedulerSnapshot(ctx, now, undefined, {
+      onlyProfiles: new Set(waiting.map((profile) => profile.name)),
+    });
+    let left = SCAN_BATCH;
+    for (const profile of waiting) {
+      if (
+        schedulableWorkers(snapshot, profile, now).length > 0 ||
+        (await readyWorkerHeardSince(ctx, profile.name, cutoff))
+      ) {
+        continue;
       }
-      if (!hasReadyWorker)
+      // A marked row leaves `waiting` once its outcome is recorded, within about five minutes, so
+      // the few marked rows still here cannot crowd out the unmarked ones.
+      const stranded = (await waitingOn(profile.name).take(SCAN_BATCH))
+        .filter((row) => row.stranded === undefined)
+        .slice(0, left);
+      left -= stranded.length;
+      for (const row of stranded) {
         await markStranded(ctx, row, { action, afterMinutes: settings.afterMinutes }, now);
+      }
     }
     return null;
   },

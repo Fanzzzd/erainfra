@@ -77,10 +77,15 @@ async function fleet(t: Harness, options: { readyWorker?: boolean } = {}) {
   }
 }
 
-async function acquire(t: Harness, runnerRequestId: string, acquiredAt: number) {
+async function acquire(
+  t: Harness,
+  runnerRequestId: string,
+  acquiredAt: number,
+  profile: string = CONTRACT.profile,
+) {
   vi.setSystemTime(acquiredAt);
   await t.mutation(internal.controllerApi.recordJobsAcquired, {
-    profile: CONTRACT.profile,
+    profile,
     jobs: [
       {
         runnerRequestId,
@@ -250,6 +255,24 @@ describe("stranded job recovery", () => {
     await scanAt(t, NOW);
     expect(calls).toHaveLength(1);
     expect((await jobRow(t, "2"))?.stranded?.detail).toBe("Handled with another job of this run");
+  });
+
+  it("finds a stranded job behind the backlog of a Profile with a ready Worker", async () => {
+    vi.stubEnv("ERAINFRA_STRANDED_JOB_ACTION", "cancel");
+    const t = convexTest(schema, modules);
+    await fleet(t, { readyWorker: true });
+    await insertProfile(t, {
+      name: "unserved",
+      scaleSetName: "unserved",
+      githubConfigUrl: "https://github.com/acme",
+    });
+    for (let job = 1; job <= 50; job += 1) await acquire(t, `busy-${job}`, NOW - 30 * MINUTE);
+    await acquire(t, "1", NOW - 6 * MINUTE, "unserved");
+    answer = () => new Response(null, { status: 202 });
+    await scanAt(t, NOW);
+    expect((await jobRow(t, "1"))?.stranded?.outcome).toBe("cancelled");
+    expect((await jobRow(t, "busy-1"))?.stranded).toBeUndefined();
+    expect(calls).toHaveLength(1);
   });
 
   it("records the missing permission when GitHub answers 403", async () => {

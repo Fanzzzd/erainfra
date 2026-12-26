@@ -235,6 +235,8 @@ exec node -e 'const c=require("crypto"),f=require("fs");const p=process.argv[1];
 ${logArgv}
 case "$1" in
   run)
+    # A client that gives up on its own flags never opens the env file.
+    [ -n "\${RC_FAKE_DOCKER_REJECT:-}" ] && exit 125
     prev=""
     for a in "$@"; do
       if [ "$prev" = "--env-file" ]; then

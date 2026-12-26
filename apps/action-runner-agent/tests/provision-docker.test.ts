@@ -97,6 +97,22 @@ describe("provision-docker.sh", () => {
     assert.match(harness.argv(), /^docker\trm\t-f\trc-test-runner$/m);
   });
 
+  it("exits with docker's code when the client never opens the env file", async () => {
+    const harness = new Harness();
+    const running = harness.start(PROVISION_DOCKER, {
+      env: env({ RC_FAKE_DOCKER_REJECT: "1" }),
+    });
+    try {
+      await waitFor(() => running.exited(), { timeoutMs: 20_000 });
+    } finally {
+      // SIGTERM, because only the script itself can end the writer it left waiting.
+      running.kill("SIGTERM");
+    }
+
+    assert.equal((await running.done).code, 125);
+    assert.match(harness.argv(), /^docker\trm\t-f\trc-test-runner$/m);
+  });
+
   it("destroys an over-time container and exits 124", async () => {
     const harness = new Harness();
     const result = await harness.run(PROVISION_DOCKER, {
