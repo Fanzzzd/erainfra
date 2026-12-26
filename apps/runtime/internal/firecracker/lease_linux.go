@@ -227,8 +227,12 @@ func (l *machineLease) cleanup(ctx context.Context, stop bool) error {
 		if l.forgetRoot != nil {
 			l.forgetRoot()
 		}
-		leaseContext := namespaces.WithNamespace(ctx, l.namespace)
-		if err := l.releaseLease(leaseContext); err != nil && !errdefs.IsNotFound(err) {
+		// The VMM exit alone may use up the caller's budget. A lease that stays
+		// pins the guest's thin-pool snapshot until the next recovery.
+		releaseContext, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		err := l.releaseLease(namespaces.WithNamespace(releaseContext, l.namespace))
+		cancelRelease()
+		if err != nil && !errdefs.IsNotFound(err) {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("release containerd lease: %w", err))
 		}
 		if err := os.RemoveAll(l.workDir); err != nil {

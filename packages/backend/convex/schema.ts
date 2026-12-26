@@ -662,6 +662,7 @@ export default defineSchema({
   scaleSetJobs: defineTable(scaleSetJobFields)
     .index("by_runnerRequestId", ["runnerRequestId"])
     .index("by_state_acquiredAt", ["state", "acquiredAt"])
+    .index("by_state_stranded_profile_acquiredAt", ["state", "stranded", "profile", "acquiredAt"])
     .index("by_workflowRunId", ["workflowRunId"]),
 
   // One row per `/runs-on` answer (routerDecisions.ts), for billing reconciliation per day and

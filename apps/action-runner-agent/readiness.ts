@@ -97,16 +97,16 @@ export type ReadinessResult = ({ state: "ready" } | { state: "failed"; error: st
   ReadinessFacts;
 
 /**
- * A core range borrowed for the resource-visibility probe. The Agent hands
- * this in rather than readiness importing the allocator, so the range the
- * probe pins to is produced by the very code that pins a real Attempt.
+ * The core range the resource-visibility probe runs on. The Agent hands this in
+ * rather than readiness importing the allocator, so the range the probe pins to
+ * is produced by the very code that pins a real Attempt. Nothing is held for
+ * the probe: an Attempt may be given the same cores.
  */
-export type CoreLease = {
+export type ProbeCores = {
   /** The range, as `--cpuset-cpus` writes it. */
   spec: string;
-  /** False when the Worker was too busy to hold it and the probe shares cores. */
+  /** False when the Worker was too busy to have such a range free. */
   exclusive: boolean;
-  release: () => void;
 };
 
 export type ProbeResult = { exitCode: number; stdout: string; stderr: string };
@@ -126,7 +126,7 @@ export type ReadinessCommandRunner = (
 
 export type PrepareProfileOptions = {
   hostCores?: number;
-  leaseCores?: (vcpus: number) => CoreLease;
+  probeCores?: (vcpus: number) => ProbeCores;
   runProbe?: (args: string[]) => Promise<ProbeResult>;
   runCommand?: ReadinessCommandRunner;
   /** Coalesces duplicate Firecracker preflight calls for identical egress policies within one pass. */
@@ -398,7 +398,7 @@ export function probeInvocation(profile: ProfileSpec, cpuset: string): string[] 
  */
 export function jobResourceVisibility(
   profile: ProfileSpec,
-  lease: CoreLease,
+  cores: ProbeCores,
   probe: ProbeResult,
 ): ReadinessCheck {
   const fail = (detail: string): ReadinessCheck => ({
@@ -447,7 +447,7 @@ export function jobResourceVisibility(
     name: CHECK_JOB_RESOURCE_VISIBILITY,
     passed: true,
     detail:
-      `nproc=${nproc} on ${lease.spec}${lease.exclusive ? "" : " (shared: the Worker was busy)"}, ` +
+      `nproc=${nproc} on ${cores.spec}${cores.exclusive ? "" : " (shared: the Worker was busy)"}, ` +
       `RC_VCPUS=${envVcpus}, RC_MEMORY_MIB=${envMemory}, ${enforced}`,
   };
 }
@@ -696,14 +696,14 @@ async function prepareDocker(
   // else measures: that a container started with this Profile's limit flags
   // agrees about its own size. The scratch-directory check above moves a job
   // failure to readiness (#9); this does the same for the resource lie (#80).
-  const lease = (options.leaseCores ?? defaultLease)(profile.vcpus);
+  const probeCores = (options.probeCores ?? defaultProbeCores)(profile.vcpus);
   let visibility: ReadinessCheck;
   try {
     const run = options.runProbe ?? runDockerProbe;
     visibility = jobResourceVisibility(
       profile,
-      lease,
-      await run(probeInvocation(profile, lease.spec)),
+      probeCores,
+      await run(probeInvocation(profile, probeCores.spec)),
     );
   } catch (error) {
     visibility = {
@@ -711,8 +711,6 @@ async function prepareDocker(
       passed: false,
       detail: `the probe container could not be run: ${message(error)}`,
     };
-  } finally {
-    lease.release();
   }
   checks.push(visibility);
   if (!visibility.passed) {
@@ -733,11 +731,10 @@ async function prepareDocker(
  * that — the probe still pins to a real range of the right width. `cpu-capacity`
  * has already proved the Worker has that many CPUs.
  */
-function defaultLease(vcpus: number): CoreLease {
+function defaultProbeCores(vcpus: number): ProbeCores {
   return {
     spec: vcpus === 1 ? "0" : `0-${vcpus - 1}`,
     exclusive: false,
-    release: () => {},
   };
 }
 
