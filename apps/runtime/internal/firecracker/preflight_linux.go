@@ -285,6 +285,10 @@ func (r *Runtime) rootsWrittenBytes(ctx context.Context, keys []string) map[stri
 }
 
 func (r *Runtime) probeSnapshotter(ctx context.Context) (string, error) {
+	// containerd answers introspection even while its snapshotter hangs.
+	if err := r.rootSnapshots.stalled(); err != nil {
+		return "", err
+	}
 	client, err := r.containerdClient()
 	if err != nil {
 		return "", fmt.Errorf("connect to containerd: %w", err)

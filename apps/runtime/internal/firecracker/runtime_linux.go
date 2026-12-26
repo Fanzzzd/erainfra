@@ -56,6 +56,8 @@ type Runtime struct {
 	// roots names every live guest's root snapshot, for the pool reserve those
 	// guests already wrote (storage.poolReserveUsedMiB).
 	roots liveRoots
+	// rootSnapshots makes those snapshots and knows when containerd stopped answering.
+	rootSnapshots *rootSnapshots
 }
 
 // containerdClient returns a shared, lazily opened containerd gRPC client so
@@ -189,7 +191,7 @@ func New(config Config) (*Runtime, error) {
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid Firecracker configuration: %w", err)
 	}
-	runtime := &Runtime{config: config, active: make(map[string]*machineLease)}
+	runtime := &Runtime{config: config, active: make(map[string]*machineLease), rootSnapshots: newRootSnapshots(rootSnapshotTimeout)}
 	runtime.rootfsIoEngine, runtime.rootfsIoEngineDetail = rootfsIoEngine(hostKernelRelease())
 	if len(config.CacheSigningKey) > 0 {
 		issuer, err := cachetoken.NewIssuer(config.CacheSigningKey, cacheBearerTTL)
@@ -401,6 +403,9 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 func (r *Runtime) Start(ctx context.Context, spec executor.Spec) (_ executor.Lease, returnedError error) {
 	if err := spec.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid Attempt: %w", err)
+	}
+	if err := r.rootSnapshots.wait(ctx); err != nil {
+		return nil, fmt.Errorf("wait for root snapshots: %w", err)
 	}
 	if _, err := r.Preflight(ctx, spec.Egress); err != nil {
 		return nil, err

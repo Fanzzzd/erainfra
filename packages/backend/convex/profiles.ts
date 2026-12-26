@@ -17,6 +17,7 @@ import {
 } from "./isolation";
 import { readinessStateValidator } from "./readinessStates";
 import { conflictsOf } from "./scaleSetLabels";
+import { startStallDetail } from "./startStall";
 import { WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
 
 const executorValidator = v.union(
@@ -172,6 +173,7 @@ export async function listProfiles(ctx: QueryCtx) {
             network: currentEvidence?.network,
             lastError:
               pinDetail(profile.workerLabels, machine.labels) ??
+              startStallDetail(machine) ??
               currentEvidence?.lastError ??
               admissionError,
           },

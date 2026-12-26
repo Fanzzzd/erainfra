@@ -148,6 +148,19 @@ hold of 30 seconds or less keeps the job on the Worker, because a hosted run cos
 wait. A job already sent to the Worker waits out the hold. [Start budget](workers.md#start-budget)
 lists the settings.
 
+A Worker is not ready while it takes Attempts without starting them. The control plane checks once a
+minute. When Firecracker Attempts have been waiting or failing on the Worker without a break for more
+than 7 minutes and none started in that time, the router stops choosing it (`no-ready-worker` when no
+other Worker is ready) and the scheduler places nothing on it. The Worker is ready again within a
+minute after an Attempt starts, or once no Attempt waited or failed on it for 7 minutes; if it still
+starts nothing, it is taken out again. An idle Runner looks like an Attempt that does not start, so
+on each Worker up to `minRunners` claimed Attempts of a Profile may wait longer without counting. A
+Profile with warm Runners therefore takes a Worker out only once more than `minRunners` of its
+Attempts are stuck there, or its boots fail. An Attempt the Worker has not claimed does not count
+either. Jobs already sent
+to the Worker stay there; [stranded job recovery](#when-a-worker-drops-after-routing) can move them
+if it is turned on.
+
 The answer covers one job. Jobs that share it, such as a matrix, all go to the Profile on a "yes"
 even when only one slot was free; the rest queue there. The router itself runs on a GitHub-hosted
 runner, a few seconds per workflow run.

@@ -85,8 +85,9 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 	}
 	snapshotKey := "runner-center-" + definition.id
 	snapshotter := client.SnapshotService(r.config.Snapshotter)
-	if _, err := snapshotter.Prepare(leaseContext, snapshotKey, identity.ChainID(rootFS).String()); err != nil {
-		return nil, fmt.Errorf("prepare writable root snapshot: %w", err)
+	mounts, err := r.rootSnapshots.create(ctx, leaseContext, snapshotter, snapshotKey, identity.ChainID(rootFS).String())
+	if err != nil {
+		return nil, err
 	}
 	r.roots.add(snapshotKey)
 	defer func() {
@@ -96,10 +97,6 @@ func (r *Runtime) bootVM(ctx context.Context, definition vmDefinition) (_ *machi
 			r.roots.remove(snapshotKey)
 		}
 	}()
-	mounts, err := snapshotter.Mounts(leaseContext, snapshotKey)
-	if err != nil {
-		return nil, fmt.Errorf("resolve root snapshot: %w", err)
-	}
 	if len(mounts) != 1 || mounts[0].Source == "" {
 		return nil, fmt.Errorf("snapshotter returned %d root mounts, want one block source", len(mounts))
 	}
