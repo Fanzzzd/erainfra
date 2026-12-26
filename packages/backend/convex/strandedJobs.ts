@@ -43,7 +43,7 @@ export type StrandedJobAction = "wait" | "cancel" | "rerun";
 
 export const DEFAULT_STRANDED_AFTER_MINUTES = 5;
 const MAX_STRANDED_AFTER_MINUTES = 1_440;
-/** Waiting jobs one scan reads per Profile and acts on in total. The scan runs every minute. */
+/** Waiting jobs one scan acts on, over all Profiles. The scan runs every minute. */
 const SCAN_BATCH = 50;
 /** How often, and how many times, to check whether a cancelled run has finished: 5 minutes. */
 export const RERUN_CHECK_INTERVAL_MS = 20_000;
@@ -238,6 +238,58 @@ async function readyWorkerHeardSince(ctx: QueryCtx, profile: string, cutoff: num
   return false;
 }
 
+/** A Profile's jobs acquired by `cutoff` that wait and are not marked yet, oldest first. */
+function unmarkedJobs(ctx: QueryCtx, profile: string, cutoff: number) {
+  return ctx.db
+    .query("scaleSetJobs")
+    .withIndex("by_state_stranded_profile_acquiredAt", (query) =>
+      query
+        .eq("state", "waiting")
+        .eq("stranded", undefined)
+        .eq("profile", profile)
+        .lte("acquiredAt", cutoff),
+    );
+}
+
+/** The oldest unmarked job of each Profile that has one acquired by `cutoff`. */
+async function oldestUnmarkedJobs(ctx: QueryCtx, cutoff: number) {
+  const oldest: Doc<"scaleSetJobs">[] = [];
+  // The index sorts by Profile and then by age, so each step reads one row: a Profile's oldest.
+  for (let after = ""; ;) {
+    const row = await ctx.db
+      .query("scaleSetJobs")
+      .withIndex("by_state_stranded_profile_acquiredAt", (query) =>
+        query.eq("state", "waiting").eq("stranded", undefined).gt("profile", after),
+      )
+      .first();
+    if (row === null) return oldest;
+    if (row.acquiredAt <= cutoff) oldest.push(row);
+    after = row.profile;
+  }
+}
+
+/**
+ * Whether the scan leaves the Profile's jobs alone: a Worker serves it, or the Profile was removed
+ * and there is nothing to judge readiness by.
+ */
+async function servedOrRemoved(
+  ctx: QueryCtx,
+  snapshot: Awaited<ReturnType<typeof loadSchedulerSnapshot>>,
+  name: string,
+  now: number,
+  cutoff: number,
+) {
+  const profile = await ctx.db
+    .query("profiles")
+    .withIndex("by_name", (query) => query.eq("name", name))
+    .unique();
+  return (
+    profile === null ||
+    schedulableWorkers(snapshot, profile, now).length > 0 ||
+    (await readyWorkerHeardSince(ctx, name, cutoff))
+  );
+}
+
 /** The minute cron: find jobs stranded on a Profile with no ready Worker and act on them. */
 export const scan = internalMutation({
   args: {},
@@ -249,40 +301,28 @@ export const scan = internalMutation({
     if (settings.action === "wait") return null;
     const action = settings.action;
     const cutoff = now - settings.afterMinutes * 60_000;
-    const waitingOn = (profile: string) =>
-      ctx.db
-        .query("scaleSetJobs")
-        .withIndex("by_profile_state_acquiredAt", (query) =>
-          query.eq("profile", profile).eq("state", "waiting").lte("acquiredAt", cutoff),
-        );
-    // Each Profile is read on its own, so the backlog of a Profile with a ready Worker cannot hide
-    // another Profile's stranded jobs. A job whose Profile was removed is left alone: there is
-    // nothing to judge readiness by.
-    const waiting: Doc<"profiles">[] = [];
-    for (const profile of await ctx.db.query("profiles").collect()) {
-      if ((await waitingOn(profile.name).first()) !== null) waiting.push(profile);
-    }
-    if (waiting.length === 0) return null;
+    const oldest = await oldestUnmarkedJobs(ctx, cutoff);
+    if (oldest.length === 0) return null;
     const snapshot = await loadSchedulerSnapshot(ctx, now, undefined, {
-      onlyProfiles: new Set(waiting.map((profile) => profile.name)),
+      onlyProfiles: new Set(oldest.map((row) => row.profile)),
     });
-    let left = SCAN_BATCH;
-    for (const profile of waiting) {
-      if (
-        schedulableWorkers(snapshot, profile, now).length > 0 ||
-        (await readyWorkerHeardSince(ctx, profile.name, cutoff))
-      ) {
-        continue;
+    // The job that waited longest goes first, whatever its Profile, so a Profile with a full batch
+    // of new jobs every minute cannot keep another Profile's older jobs waiting.
+    const served = new Map<string, boolean>();
+    for (let marked = 0; marked < SCAN_BATCH && oldest.length > 0;) {
+      const next = oldest.reduce((a, b) => (b.acquiredAt < a.acquiredAt ? b : a));
+      oldest.splice(oldest.indexOf(next), 1);
+      let isServed = served.get(next.profile);
+      if (isServed === undefined) {
+        isServed = await servedOrRemoved(ctx, snapshot, next.profile, now, cutoff);
+        served.set(next.profile, isServed);
       }
-      // A marked row leaves `waiting` once its outcome is recorded, within about five minutes, so
-      // the few marked rows still here cannot crowd out the unmarked ones.
-      const stranded = (await waitingOn(profile.name).take(SCAN_BATCH))
-        .filter((row) => row.stranded === undefined)
-        .slice(0, left);
-      left -= stranded.length;
-      for (const row of stranded) {
-        await markStranded(ctx, row, { action, afterMinutes: settings.afterMinutes }, now);
-      }
+      if (isServed) continue;
+      await markStranded(ctx, next, { action, afterMinutes: settings.afterMinutes }, now);
+      marked += 1;
+      if (marked === SCAN_BATCH) break;
+      const following = await unmarkedJobs(ctx, next.profile, cutoff).first();
+      if (following !== null) oldest.push(following);
     }
     return null;
   },
