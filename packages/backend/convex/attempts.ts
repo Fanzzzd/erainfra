@@ -3,6 +3,7 @@ import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { query } from "./_generated/server";
 import { attemptCountResultValidator, countAttemptsSince } from "./attemptCounts";
+import { shownFailure } from "./attemptStates";
 import { requireDashboardAuth } from "./dashboardAuth";
 import { egressRecordValidator } from "./egress";
 import { runnerCause, runnerCauseValidator } from "./runnerCauses";
@@ -125,9 +126,8 @@ export const list = query({
       workflowRunId: attempt.workflowRunId,
       workflowRunUrl: workflowRunUrl(attempt),
       result: attempt.result,
-      lastError: attempt.lastError,
-      cancelReason: attempt.cancelReason,
-      cause: runnerCause(attempt) ?? undefined,
+      ...shownFailure(attempt),
+      cause: runnerCause({ result: attempt.result, ...shownFailure(attempt) }) ?? undefined,
       createdAt: attempt.createdAt,
       queueTime: attempt.queueTime,
       queueWaitMs: queueWaitMs(attempt),

@@ -2,7 +2,12 @@ import type { Doc, Id } from "./_generated/dataModel";
 import type { QueryCtx } from "./_generated/server";
 import { queueWaitMs } from "./attempts";
 import { isSchedulableReadiness } from "./attemptScheduler";
-import { ACTIVE_ATTEMPT_STATES, type ActiveAttemptState } from "./attemptStates";
+import {
+  ACTIVE_ATTEMPT_STATES,
+  attemptOutcome,
+  type ActiveAttemptState,
+  type AttemptOutcome,
+} from "./attemptStates";
 import { controllerLiveness, type ControllerLiveness } from "./controllerLiveness";
 import { profileEgressOf, type ProfileEgress } from "./egress";
 import { pinDetail } from "./hostLabels";
@@ -33,34 +38,6 @@ export const LIVE_ATTEMPT_LIMIT = 1_000;
 export const RECENT_ATTEMPT_SAMPLE = 200;
 /** Controller heartbeat rows read per Profile: one per host that has run its controller. */
 export const CONTROLLER_ROW_LIMIT = 50;
-
-/**
- * How a finished Attempt ended, as a closed set so it can be a metric label and an alert input.
- * GitHub reports the job result as free text on JobCompleted (`succeeded`, `failed`, `canceled`);
- * anything else, or a completed Attempt with no result, is `unknown`. An Attempt the control plane
- * itself failed (lost Worker, provisioning error) is `failed`, because the job did not run to a
- * result either way.
- */
-export const ATTEMPT_OUTCOMES = ["succeeded", "failed", "cancelled", "unknown"] as const;
-export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
-
-export function attemptOutcome(attempt: Pick<Doc<"attempts">, "state" | "result">): AttemptOutcome {
-  if (attempt.state === "failed") return "failed";
-  if (attempt.state === "cancelled") return "cancelled";
-  switch (attempt.result?.trim().toLowerCase()) {
-    case "succeeded":
-    case "success":
-      return "succeeded";
-    case "failed":
-    case "failure":
-      return "failed";
-    case "canceled":
-    case "cancelled":
-      return "cancelled";
-    default:
-      return "unknown";
-  }
-}
 
 /**
  * The readiness state the dashboard shows. A Worker that reports `ready` but whose evidence fails

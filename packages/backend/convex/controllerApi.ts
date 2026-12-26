@@ -524,6 +524,32 @@ export const markJobStarted = internalMutation({
       throw new ConvexError("Job started for an unknown Attempt");
     }
     await settleScaleSetJob(ctx, args.runnerRequestId, "started");
+    const jobFacts = {
+      ...(args.runnerRequestId === undefined ? {} : { runnerRequestId: args.runnerRequestId }),
+      ...(args.repository === undefined ? {} : { repo: args.repository }),
+      ...(args.owner === undefined ? {} : { owner: args.owner }),
+      ...(args.jobId === undefined ? {} : { jobId: args.jobId }),
+      ...(args.workflowRef === undefined ? {} : { workflowRef: args.workflowRef }),
+      ...(args.headBranch === undefined ? {} : { headBranch: args.headBranch }),
+      ...(args.displayName === undefined ? {} : { displayName: args.displayName }),
+      ...(args.workflowRunId === undefined ? {} : { workflowRunId: args.workflowRunId }),
+      ...(args.eventName === undefined ? {} : { eventName: args.eventName }),
+      queueTime: args.queueTime,
+      assignedAt: args.assignedAt,
+      runnerAssignedAt: args.runnerAssignedAt,
+    };
+    // A job shorter than GitHub's JobStarted delay settles its Attempt first. The message still
+    // says which job the Runner took and when; the Attempt stays completed.
+    if (attempt.state === "completed" && attempt.startedAt === undefined) {
+      await ctx.db.patch(attempt._id, {
+        ...jobFacts,
+        startedAt: Math.min(
+          args.runnerAssignedAt ?? Date.now(),
+          attempt.finishedAt ?? Number.POSITIVE_INFINITY,
+        ),
+      });
+      return null;
+    }
     if (terminalStates.has(attempt.state)) {
       // A job that ran and settled before the controller's GitHub lookup came back may still
       // upload its test report, which reads the branch.
@@ -534,8 +560,8 @@ export const markJobStarted = internalMutation({
       ) {
         await ctx.db.patch(attempt._id, { headBranch: args.headBranch });
       }
-      // An Attempt that ended without ever starting had its Runner deleted by GitHub, or its
-      // executor exit, first. Neither can be running a job, so this message is late.
+      // An Attempt cancelled or failed without ever starting had its Runner deleted by GitHub, or
+      // its executor exit, first. Neither can be running a job, so this message is late.
       if (attempt.startedAt === undefined) {
         console.warn(
           `JobStarted ${args.jobId ?? "?"} for Runner ${args.runnerName} of ${args.profile} ` +
@@ -554,18 +580,7 @@ export const markJobStarted = internalMutation({
       // JobStarted late, even in the same message as the job's JobCompleted, so it may land after
       // the job finished.
       startedAt: attempt.startedAt ?? args.runnerAssignedAt ?? Date.now(),
-      ...(args.runnerRequestId === undefined ? {} : { runnerRequestId: args.runnerRequestId }),
-      ...(args.repository === undefined ? {} : { repo: args.repository }),
-      ...(args.owner === undefined ? {} : { owner: args.owner }),
-      ...(args.jobId === undefined ? {} : { jobId: args.jobId }),
-      ...(args.workflowRef === undefined ? {} : { workflowRef: args.workflowRef }),
-      ...(args.headBranch === undefined ? {} : { headBranch: args.headBranch }),
-      ...(args.displayName === undefined ? {} : { displayName: args.displayName }),
-      ...(args.workflowRunId === undefined ? {} : { workflowRunId: args.workflowRunId }),
-      ...(args.eventName === undefined ? {} : { eventName: args.eventName }),
-      queueTime: args.queueTime,
-      assignedAt: args.assignedAt,
-      runnerAssignedAt: args.runnerAssignedAt,
+      ...jobFacts,
     });
     return null;
   },

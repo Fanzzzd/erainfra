@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { attemptOutcome } from "../convex/fleetObservation";
+import { attemptOutcome } from "../convex/attemptStates";
 import { formatSampleValue, quantile, renderExposition } from "../convex/metricsFormat";
 import schema from "../convex/schema";
 import { setUpBefore } from "./support/clock.ts";

@@ -155,6 +155,20 @@ func TestNewestMatchingEntryWins(t *testing.T) {
 	}
 }
 
+// The store lists names in key order, which is not creation order, so a match
+// past the first listing page can still be the newest.
+func TestNewestMatchPastTheFirstListingPageWins(t *testing.T) {
+	f := newFixture(t, Retention{})
+	f.index.MaxCandidates = 2
+	for _, key := range []string{"k-a", "k-b", "k-c", "k-d", "k-z"} {
+		f.save(repo, main, key, "v1", 1)
+		f.advance(time.Second)
+	}
+	if got := f.restore(repo, "k-", "v1"); got == nil || got.Key != "k-z" {
+		t.Fatalf("restore = %+v, want the newest match k-z", got)
+	}
+}
+
 // The version is an exact-match dimension: a lockfile hash that differs is a
 // different entry, never a prefix match on the same key.
 func TestLookupIsScopedByVersion(t *testing.T) {

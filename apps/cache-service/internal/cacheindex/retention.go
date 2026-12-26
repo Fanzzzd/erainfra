@@ -218,8 +218,13 @@ type snapshot struct {
 }
 
 func (i *Index) listAll(ctx context.Context, prefix string) ([]objectstore.Object, error) {
+	return i.listAfter(ctx, prefix, "")
+}
+
+// listAfter lists every object under prefix whose name sorts after the one
+// given.
+func (i *Index) listAfter(ctx context.Context, prefix, after string) ([]objectstore.Object, error) {
 	var all []objectstore.Object
-	after := ""
 	for {
 		page, truncated, err := i.store.ListAfter(ctx, prefix, after, listPage)
 		if err != nil {

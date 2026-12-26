@@ -62,6 +62,11 @@ const (
 	buildWriteHeaderBudget = 30 * time.Minute
 )
 
+// buildClientPatience separates a build tool that was stopped from one that gave
+// up. A cache service that works answers in milliseconds, and a build tool can
+// set a timeout of a few seconds, so a longer wait counts against the service.
+const buildClientPatience = time.Second
+
 // BuildProxyConfig is what the guest daemon knows when it starts the proxy.
 type BuildProxyConfig struct {
 	// CacheServiceURL is EraInfra's cache service. Required.
@@ -300,7 +305,6 @@ func (p *buildProxy) serveTurbo(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := p.forward(r, "/_erainfra-build/turbo"+r.URL.Path)
 	if err != nil {
-		p.markDown(err)
 		p.degradeTurbo(w, r)
 		return
 	}
@@ -374,7 +378,6 @@ func (p *buildProxy) serveGo(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := p.forward(r, "/_erainfra-build"+r.URL.Path)
 	if err != nil {
-		p.markDown(err)
 		writeJSONBody(w, http.StatusBadGateway, `{"message":"the cache service is unreachable"}`)
 		return
 	}
@@ -383,7 +386,10 @@ func (p *buildProxy) serveGo(w http.ResponseWriter, r *http.Request) {
 }
 
 // forward sends a request to the cache service with the runner bearer and the
-// guest's architecture in place of whatever the client sent.
+// guest's architecture in place of whatever the client sent. A failure marks
+// the service down, unless the client went away within buildClientPatience: a
+// build tool that is stopped mid-request says nothing about the service, while
+// one that waited longer gave up on it.
 func (p *buildProxy) forward(r *http.Request, path string) (*http.Response, error) {
 	target := *p.cache
 	target.Path = strings.TrimSuffix(p.cache.Path, "/") + path
@@ -416,10 +422,17 @@ func (p *buildProxy) forward(r *http.Request, path string) (*http.Response, erro
 	out.Header.Set("Authorization", "Bearer "+p.token)
 	out.Header.Set(buildArchHeader, p.arch)
 
+	began := p.now()
 	response, err := p.transport.RoundTrip(out)
 	timer.Stop()
 	if err != nil {
 		cancel()
+		// net/http ends r's context when the client's connection fails, also in
+		// the middle of an upload. The header budget ends only ctx, and a service
+		// that outlasts it is down.
+		if r.Context().Err() == nil || p.now().Sub(began) > buildClientPatience {
+			p.markDown(err)
+		}
 		return nil, err
 	}
 	p.markUp()

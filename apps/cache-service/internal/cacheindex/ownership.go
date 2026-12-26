@@ -66,9 +66,10 @@ const (
 	nameMemoTTL = time.Minute
 	// maxPassedCandidates bounds how many entries a lookup reads past in one
 	// scope before it answers a miss: ones that raced an eviction, do not
-	// parse, or another repository saved. The first save under a new ID
-	// removes the last kind, so a lookup meets them only between a name
-	// changing hands and that save.
+	// parse, lost their blob, or another repository saved. The next sweep
+	// removes one that lost its blob. The first save under a new ID removes the
+	// last kind, so a lookup meets them only between a name changing hands and
+	// that save.
 	maxPassedCandidates = 8
 	// staleSaveWindow is how long after a repository takes a name a save from
 	// a smaller repository ID is refused. It is the controller's job facts

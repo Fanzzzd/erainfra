@@ -355,6 +355,24 @@ func TestAnEntryWhoseBlobIsGoneIsAMiss(t *testing.T) {
 	}
 }
 
+// The older match is served, so a lost blob costs the job one save, not its cache.
+func TestARestoreReadsPastAnEntryWhoseBlobIsGone(t *testing.T) {
+	f := newFixture(t, Retention{})
+	f.save(repo, main, "deps-a", "v1", 10)
+	f.advance(time.Second)
+	newest := f.save(repo, main, "deps-b", "v1", 10)
+	if got := f.restore(repo, "deps-", "v1"); got == nil || got.Key != "deps-b" {
+		t.Fatalf("restore = %+v, want the newest match deps-b", got)
+	}
+	f.store.Remove(newest.Blob)
+	if got := f.restore(repo, "deps-", "v1"); got == nil || got.Key != "deps-a" {
+		t.Fatalf("restore after deps-b lost its blob = %+v, want deps-a", got)
+	}
+	if !f.present(repo, "deps-b") {
+		t.Fatal("the restore removed deps-b's entry; that is the sweep's work")
+	}
+}
+
 // One process writes an entry's access marker at most once per granularity, so
 // a hot entry costs the store a write every few minutes, not one per restore.
 func TestAccessWritesAreDebounced(t *testing.T) {
