@@ -42,12 +42,14 @@ CNI_SHA256_arm64='56171987d3947707c3563db2f4001bccaf50fd63468611b9f3cbecb1375ee7
 # the public checksum database both attest the source for that exact revision.
 TC_REDIRECT_TAP_COMMIT='34bf829e9a5c99df47318c7feeb637576df239fc'
 
-# Firecracker's published guest kernels. 6.1 is the newest series Firecracker
-# tests against for this release line.
-GUEST_KERNEL_SERIES='v1.13'
-GUEST_KERNEL_VERSION='6.1.141'
-GUEST_KERNEL_SHA256_x86_64='b36a4a1b10f33b9cfdcde3d1a787d9c090556a3edb211cd06d1f3f9a6c7e8724'
-GUEST_KERNEL_SHA256_aarch64='69aa3308219ec1a070bc9a8e7f80c3b34056fed8ae05efb44e55f73b31adde44'
+# Firecracker's published guest kernels. The series is a prefix under
+# https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/. Since v1.15 Firecracker
+# publishes dated builds there instead of one prefix per release. Builds from
+# 2026-09-01 on set CONFIG_FUSE_FS and CONFIG_TUN, which the v1.x ones do not (#383).
+GUEST_KERNEL_SERIES='20261223-b7cee793f541-0'
+GUEST_KERNEL_VERSION='6.1.188'
+GUEST_KERNEL_SHA256_x86_64='9cb9fd35172f639bbdf0ccde6274e0a13175efb8278117fc5d1b0db1f039afef'
+GUEST_KERNEL_SHA256_aarch64='10fb17188c2e9eaabe5eac159f24edd8314a263b3e2633b40eb7a4cfb76784d9'
 
 RC_LIB_DIR='/usr/local/lib/runner-center'
 RC_ETC_DIR='/etc/runner-center'
@@ -60,12 +62,15 @@ THIN_POOL='runner-center-thinpool'
 CONTAINERD_UNIT='runner-center-containerd.service'
 THINPOOL_UNIT='runner-center-thinpool.service'
 HOST_TUNE_UNIT='runner-center-host-tune.service'
+UDEV_WAIT_UNIT='runner-center-udev-wait.service'
+UDEV_WAIT_TIMER='runner-center-udev-wait.timer'
 RUNTIME_UNIT='runner-center-runtime.service'
 SYSCTL_CONF='/etc/sysctl.d/99-runner-center.conf'
 SYSCTL_TUNING_CONF='/etc/sysctl.d/99-runner-center-tuning.conf'
 MODULES_CONF='/etc/modules-load.d/runner-center.conf'
 UDEV_STORAGE_RULES='/etc/udev/rules.d/60-runner-center-storage.rules'
 HOST_TUNE_SCRIPT="$RC_LIB_DIR/host-tune.sh"
+UDEV_WAIT_SCRIPT="$RC_LIB_DIR/udev-wait.sh"
 CONTAINERD_STATE='/run/runner-center-containerd'
 CONTAINERD_ROOT="$RC_STATE_DIR/containerd"
 CONTAINERD_SOCKET="$CONTAINERD_STATE/containerd.sock"
@@ -901,7 +906,8 @@ update_runtime() {
 
 uninstall() {
   step 'Stopping and removing EraInfra services'
-  for unit in "$RUNTIME_UNIT" "$CONTAINERD_UNIT" "$THINPOOL_UNIT" "$HOST_TUNE_UNIT"; do
+  for unit in "$RUNTIME_UNIT" "$CONTAINERD_UNIT" "$THINPOOL_UNIT" "$HOST_TUNE_UNIT" \
+    "$UDEV_WAIT_TIMER" "$UDEV_WAIT_UNIT"; do
     systemctl disable --now "$unit" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$unit"
   done
@@ -943,7 +949,7 @@ uninstall() {
   # `/install --role controller` keeps beside these, and an uninstall must not
   # take a Profile's job intake down with the Worker.
   rm -f "$RC_LIB_DIR/runner-center-runtime" "$RC_LIB_DIR/thinpool-setup.sh"
-  rm -f "$HOST_TUNE_SCRIPT"
+  rm -f "$HOST_TUNE_SCRIPT" "$UDEV_WAIT_SCRIPT"
   # --update alone writes here. Left behind, its state would steer the update of a
   # later installation.
   rm -rf "$RC_PREVIOUS_DIR"
@@ -1036,7 +1042,7 @@ fi
 step 'Checking host prerequisites'
 # thin_check is provided by thin-provisioning-tools. The CNI ptp and firewall plugins and the
 # runtime's guest address recovery drive iptables.
-for tool in curl tar sha256sum dmsetup nft iptables systemctl blockdev pgrep thin_check cmp; do
+for tool in curl tar sha256sum dmsetup nft iptables systemctl blockdev pgrep thin_check cmp ipcs ipcrm; do
   command -v "$tool" >/dev/null 2>&1 || fail "$tool is required; install it first"
 done
 CONTAINERD_BIN=$(command -v containerd || true)
@@ -1338,6 +1344,62 @@ ExecStart=$HOST_TUNE_SCRIPT
 WantedBy=multi-user.target
 UNIT
 
+step 'Limiting how long dmsetup waits for udev'
+# After each device change dmsetup waits, without a limit, for udev to confirm it.
+# When one confirmation was lost (ubuntu0, 2026-12-26), containerd's dmsetup waited
+# for hours, every later snapshot waited behind it, and no job started.
+#
+# This removes the semaphore of a wait that saw no activity for a minute, if a
+# process is blocked on it. The kernel has finished the change by then, and
+# dmsetup returns success. A semaphore without a waiter stays: its owner may still
+# be changing the device. dmsetup is never stopped: a stopped one can leave a
+# device suspended, or a snapshot taken from a device in use.
+# A timer does it because containerd runs dmsetup itself and has no setting for it.
+cat > "$UDEV_WAIT_SCRIPT" <<'UDEVWAIT'
+#!/bin/sh
+# Installed by provision-firecracker-host.sh and run by runner-center-udev-wait.timer.
+set -eu
+export LC_ALL=C
+# Columns: key id mode count uid gid cuid cgid last-operation created. libdevmapper
+# makes one semaphore with mode 600 and a key 0x0d4dNNNN; root's are containerd's.
+awk -v now="$(date +%s)" '
+  int($1 / 65536) == 3405 && $3 == 600 && $4 == 1 && $5 == 0 && $7 == 0 &&
+    now - $9 >= 60 && now - $10 >= 60 { print $1, $2 }' /proc/sysvipc/sem |
+  while read -r key id; do
+    waiting=$(ipcs -s -i "$id" | awk '$1 == "0" { print $4 }')
+    [ "${waiting:-0}" -gt 0 ] || continue
+    ipcrm -s "$id"
+    logger -p daemon.err -t runner-center-udev-wait -- \
+      "udev did not confirm the device-mapper change with cookie $(printf '0x%x' "$key") for a minute; ended the wait"
+  done
+UDEVWAIT
+chmod 0755 "$UDEV_WAIT_SCRIPT"
+
+cat > "/etc/systemd/system/$UDEV_WAIT_UNIT" <<UNIT
+[Unit]
+Description=EraInfra limit on dmsetup waits for udev
+Documentation=https://github.com/Fanzzzd/EraInfra
+
+[Service]
+Type=oneshot
+ExecStart=$UDEV_WAIT_SCRIPT
+TimeoutStartSec=20s
+UNIT
+
+cat > "/etc/systemd/system/$UDEV_WAIT_TIMER" <<UNIT
+[Unit]
+Description=Run the EraInfra limit on dmsetup waits for udev every 30 seconds
+Documentation=https://github.com/Fanzzzd/EraInfra
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+
 step 'Configuring the dedicated containerd instance'
 # A separate containerd keeps the devmapper snapshotter, the image content store
 # and the namespace away from whatever else this host runs. Nothing here touches
@@ -1473,6 +1535,7 @@ if [ -n "$HUGEPAGES_GIB" ]; then
     note "reserved $actual_pages static 2 MiB HugePages (${HUGEPAGES_GIB} GiB)"
   fi
 fi
+systemctl enable --now "$UDEV_WAIT_TIMER"
 systemctl enable --now "$THINPOOL_UNIT"
 systemctl enable "$CONTAINERD_UNIT"
 systemctl restart "$CONTAINERD_UNIT"

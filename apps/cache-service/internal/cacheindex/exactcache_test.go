@@ -662,3 +662,38 @@ func BenchmarkLookupExactWarmHit(b *testing.B) {
 		}
 	})
 }
+
+// brokenPages answers the first listing page and hands every later one to rest.
+type brokenPages struct {
+	objectstore.Store
+
+	rest func(context.Context) error
+}
+
+func (s brokenPages) ListAfter(ctx context.Context, _, _ string, _ int) ([]objectstore.Object, bool, error) {
+	return nil, false, s.rest(ctx)
+}
+
+func TestABrokenLaterListingPageStillRestoresFromTheFirst(t *testing.T) {
+	for name, rest := range map[string]func(context.Context) error{
+		"fails": func(context.Context) error { return errors.New("slow down") },
+		"hangs": func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, Retention{})
+			f.index.MaxCandidates = 2
+			for _, key := range []string{"k-a", "k-b", "k-c"} {
+				f.save(repo, main, key, "v1", 1)
+				f.advance(time.Second)
+			}
+			f.index.store = brokenPages{f.index.store, rest}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			claims := cachetoken.Claims{Repository: repo, RepositoryID: testRepositoryID, Ref: main}
+			got, err := f.index.Lookup(ctx, claims, []string{"k-"}, "v1")
+			if err != nil || got == nil || got.Key != "k-b" {
+				t.Fatalf("restore = %+v, %v, want k-b, the newest on the first page", got, err)
+			}
+		})
+	}
+}

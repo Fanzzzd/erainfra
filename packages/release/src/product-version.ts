@@ -69,6 +69,12 @@ const EDITS: Edit[] = [
   },
 ];
 
+/** Every file that carries the product version, the ones Changesets does not edit first. */
+export const VERSION_FILES = [
+  ...EDITS.map((edit) => edit.file),
+  ...PRODUCT_PACKAGES.map((dir) => `${dir}/package.json`),
+];
+
 function packageVersion(repoRoot: string, dir: string): string {
   return JSON.parse(readFileSync(path.join(repoRoot, dir, "package.json"), "utf8")).version;
 }

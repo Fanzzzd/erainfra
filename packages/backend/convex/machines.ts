@@ -16,6 +16,7 @@ import { normalizeHostLabels, pinDetail } from "./hostLabels";
 import { readinessAdmissionError } from "./isolation";
 import { retireOffPinOnWorker } from "./pinnedAttempts";
 import { readinessStateValidator } from "./readinessStates";
+import schema from "./schema";
 import { startStallDetail } from "./startStall";
 import { largestServedProfileMemoryMiB } from "./workerPolicy";
 
@@ -23,23 +24,16 @@ const REGISTRATION_TOKEN_TTL_MS = 15 * 60 * 1_000;
 
 const osValidator = v.union(v.literal("linux"), v.literal("mac"), v.literal("win"));
 
+// Every stored field of a Worker but its credential, taken from the schema so that a field added there
+// cannot fail the list's return validation.
+const { token: _credential, ...storedMachineFields } = schema.tables.machines.validator.fields;
+
 const machineListItemValidator = v.object({
   _id: v.id("machines"),
   _creationTime: v.number(),
-  name: v.string(),
-  os: osValidator,
-  labels: v.array(v.string()),
-  arch: v.optional(v.string()),
-  cpus: v.optional(v.number()),
-  memoryMiB: v.optional(v.number()),
-  slotPolicy: v.optional(v.union(v.literal("auto"), v.literal("fixed"))),
-  configuredSlots: v.optional(v.number()),
-  resourceRecommendedSlots: v.optional(v.number()),
-  recommendedSlots: v.optional(v.number()),
+  ...storedMachineFields,
+  // The full report from benchmarkEvidence, not the row's compact summary.
   benchmark: v.optional(storedBenchmarkValidator),
-  maxSlots: v.number(),
-  usedSlots: v.number(),
-  lastSeen: v.number(),
   currentAttempts: v.array(
     v.object({
       _id: v.id("attempts"),

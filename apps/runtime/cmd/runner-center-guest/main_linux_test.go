@@ -429,6 +429,21 @@ func TestRunnerExitCodeReadsStatusAndSignal(t *testing.T) {
 	}
 }
 
+// The host refuses a marker outside 0 to 255, so an Experiment a signal ended
+// must not report ExitCode's -1.
+func TestResultMarkerCarriesTheSignalThatEndedAnExperiment(t *testing.T) {
+	for script, want := range map[string]string{
+		"exit 0":        "\x1eRUNNER_CENTER_RESULT:token:0\n",
+		"exit 7":        "\x1eRUNNER_CENTER_RESULT:token:7\n",
+		"kill -KILL $$": "\x1eRUNNER_CENTER_RESULT:token:137\n",
+	} {
+		err := exec.CommandContext(t.Context(), "sh", "-c", script).Run()
+		if got := resultMarker("token", err); got != want {
+			t.Errorf("%q: marker = %q, want %q", script, got, want)
+		}
+	}
+}
+
 // A container image ships an empty /etc/hosts (Docker fills it at run time), so
 // a Firecracker guest built from one has no localhost entry unless the guest
 // writes it: Node's dns.lookup("localhost") then fails with ENOTFOUND, which is

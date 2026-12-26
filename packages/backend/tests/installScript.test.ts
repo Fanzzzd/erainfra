@@ -2892,6 +2892,83 @@ exec /bin/cp "$@"
     );
   });
 
+  describe("the generated limit on dmsetup waits for udev", () => {
+    const provisioner = repoFile("deploy", "provision-firecracker-host.sh").toString("utf8");
+    const helper = provisioner.match(/<<'UDEVWAIT'\n([\s\S]*?)\nUDEVWAIT\n/)?.[1];
+
+    // The table is the host's semaphores as /proc/sysvipc/sem lists them. `dmsetup create` waits
+    // until its semaphore is gone, as the real one waits for udev.
+    const stubs = {
+      dmsetup:
+        '#!/bin/sh\nwhile grep -q 223177057 "$RC_TEST_ROOT/sem"; do sleep 0.05; done\necho created\n',
+      ipcs: `#!/bin/sh
+printf 'Semaphore Array semid=%s\\nuid=0\\t gid=0\\nnsems = 1\\n' "$3"
+printf 'semnum     value      ncount     zcount     pid\\n0          1          0          %s          9\\n' "$RC_TEST_WAITING"
+`,
+      ipcrm: `#!/bin/sh
+grep -v " $2 " "$RC_TEST_ROOT/sem" > "$RC_TEST_ROOT/next"; mv "$RC_TEST_ROOT/next" "$RC_TEST_ROOT/sem"
+`,
+      logger: '#!/bin/sh\necho "$*" >> "$RC_TEST_ROOT/journal"\n',
+    };
+    const DM_KEY = 0x0d4d6961;
+
+    function host({ key = DM_KEY, shape = "600 1 0", ageSeconds = 90, waiting = 1 }) {
+      const root = mkdtempSync(path.join(tmpdir(), "rc-udev-wait-"));
+      sandboxes.push(root);
+      for (const [name, stub] of Object.entries(stubs)) {
+        writeExecutable(path.join(root, name), stub);
+      }
+      const table = path.join(root, "sem");
+      const active = Math.floor(Date.now() / 1000) - ageSeconds;
+      writeFileSync(
+        table,
+        "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n" +
+          ` ${key} 7 ${shape} 0 0 0 ${active} ${active}\n`,
+      );
+      const runScript = (script: string) =>
+        spawnSync("sh", ["-c", script.replace("/proc/sysvipc/sem", table)], {
+          encoding: "utf8",
+          env: {
+            PATH: `${root}:${process.env.PATH}`,
+            RC_TEST_ROOT: root,
+            RC_TEST_WAITING: String(waiting),
+          },
+          timeout: 5_000,
+        });
+      return {
+        runScript,
+        semaphores: () => readFileSync(table, "utf8").trim().split("\n").length - 1,
+        journal: () => readLog(path.join(root, "journal")),
+      };
+    }
+
+    // ubuntu0, 2026-12-26: udev lost one confirmation, and containerd's dmsetup waited for hours.
+    it("lets a dmsetup whose confirmation was lost finish with success, and logs it", () => {
+      const { runScript, journal } = host({});
+      const result = runScript(
+        `dmsetup create snap & created=$!\n${helper ?? ""}\nwait "$created"`,
+      );
+      expect(result).toMatchObject({ signal: null, status: 0, stdout: "created\n" });
+      expect(journal()).toContain("-p daemon.err -t runner-center-udev-wait");
+      expect(journal()).toContain("cookie 0xd4d6961");
+    });
+
+    it.each([
+      // Its owner may have suspended a device and still be changing it.
+      ["an old cookie nobody waits on", { waiting: 0 }],
+      ["a wait younger than a minute", { ageSeconds: 20 }],
+      ["a semaphore with another program's key", { key: 0x0d4e0001 }],
+      ["a set of two under a device-mapper key", { shape: "600 2 0" }],
+      ["a shared semaphore under a device-mapper key", { shape: "666 1 0" }],
+      ["another user's semaphore under a device-mapper key", { shape: "600 1 1000" }],
+    ])("leaves %s alone", (_name, semaphore) => {
+      const { runScript, semaphores, journal } = host(semaphore);
+      expect(runScript(helper ?? "exit 9")).toMatchObject({ status: 0, stderr: "" });
+      expect(semaphores()).toBe(1);
+      expect(journal()).toBe("");
+    });
+  });
+
   describe("the generated thinpool setup helper", () => {
     const provisioner = repoFile("deploy", "provision-firecracker-host.sh").toString("utf8");
     const helper = provisioner.match(/<<'THINPOOL'\n([\s\S]*?)\nTHINPOOL\n/)?.[1];

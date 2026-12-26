@@ -14,9 +14,9 @@
 #   `raw': Table does not exist
 #
 # The pinned guest kernel (Firecracker's microvm-kernel-ci 6.1 build, see
-# GUEST_KERNEL_* in deploy/provision-firecracker-host.sh) sets neither
-# CONFIG_IP_NF_RAW nor CONFIG_NF_TABLES, and CONFIG_MODULES is off, so there is
-# no raw table to load. Docker's documented switch for such kernels is
+# GUEST_KERNEL_* in deploy/provision-firecracker-host.sh) does not set
+# CONFIG_IP_NF_RAW, and CONFIG_MODULES is off, so the legacy backend this image
+# selects has no raw table to load. Docker's documented switch for such kernels is
 # DOCKER_INSECURE_NO_IPTABLES_RAW=1, which skips every raw-table rule.
 #
 # What that gives up, here: the rule guards containers against hosts on the
