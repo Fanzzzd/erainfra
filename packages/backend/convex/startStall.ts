@@ -55,11 +55,7 @@ export async function markStartStalls(
   );
   let recovered = 0;
   for (const machine of machines) {
-    const own = await withoutIdleRunners(
-      ctx,
-      waiting.filter((attempt) => attempt.machineId === machine._id),
-      now,
-    );
+    const own = waiting.filter((attempt) => attempt.machineId === machine._id);
     const marked = isStartStalled(machine);
     if (own.length === 0 && !marked) continue;
     const stalled = await startsNothing(ctx, machine, own, live, now);
@@ -83,12 +79,16 @@ async function startsNothing(
     return false;
   }
   const failed = await finishedSince(ctx, machine._id, "failed", since);
-  const unstarted = [
-    ...waiting,
-    ...failed.filter(
-      (attempt) => attempt.executor === "firecracker" && attempt.startedAt === undefined,
-    ),
-  ];
+  const unstarted = await withoutIdleRunners(
+    ctx,
+    [
+      ...waiting,
+      ...failed.filter(
+        (attempt) => attempt.executor === "firecracker" && attempt.startedAt === undefined,
+      ),
+    ],
+    now,
+  );
   const stalled = isStartStalled(machine)
     ? unstarted.length > 0
     : unstartedSince(unstarted, now) < since;
@@ -109,10 +109,9 @@ async function startsNothing(
  */
 function unstartedSince(unstarted: readonly Doc<"attempts">[], now: number) {
   let since = now;
-  const end = (attempt: Doc<"attempts">) => attempt.finishedAt ?? now;
-  for (const attempt of unstarted.toSorted((left, right) => end(right) - end(left))) {
-    if (since - end(attempt) > REPLACEMENT_GAP_MS) break;
-    since = Math.min(since, attempt.claimedAt ?? end(attempt));
+  for (const attempt of unstarted.toSorted((left, right) => endOf(right, now) - endOf(left, now))) {
+    if (since - endOf(attempt, now) > REPLACEMENT_GAP_MS) break;
+    since = Math.min(since, attempt.claimedAt ?? endOf(attempt, now));
   }
   return since;
 }
@@ -131,27 +130,31 @@ function finishedSince(
     .collect();
 }
 
+function endOf(attempt: Doc<"attempts">, now: number) {
+  return attempt.finishedAt ?? now;
+}
+
 /**
- * Drops one Worker's overdue claimed Attempts that may be online already. Nothing reports a Runner
- * as online before its job starts, and two things leave one without a start: a Profile's
- * `minRunners` wait for a job, and the start is unknown while no controller holds the Profile's
- * lease to report it.
+ * Drops the Attempts of one Worker that may be, or may have been, healthy Runners without a job.
+ * Nothing reports a Runner as online before its job starts, and two things leave one without a
+ * start: a Profile's `minRunners` wait for a job, and the start is unknown while no controller
+ * holds the Profile's lease to report it.
  *
  * Any Worker may hold all of a Profile's idle Runners, so each Worker is judged on its own: only
- * more overdue Attempts than `minRunners` on that Worker prove that one of them is stuck. Counting
- * over all Workers would blame a Worker with a healthy idle Runner for another Worker's stuck one.
+ * more claimed Attempts than `minRunners` on that Worker prove that one of them is not idle, and
+ * only more overdue ones prove that one is stuck. An idle Runner also ends as failed, when its 45
+ * minutes run out (reconcile.ts), so a long wait that failed proves nothing either. A boot that
+ * fails ends within the runtime's 300-second timeout and still counts.
  */
 async function withoutIdleRunners(
   ctx: MutationCtx,
   attempts: readonly Doc<"attempts">[],
   now: number,
 ) {
-  const mayBeIdle = (attempt: Doc<"attempts">) =>
-    attempt.state === "preparing" && (attempt.claimedAt ?? now) < now - START_STALL_AFTER_MS;
-  const kept = attempts.filter((attempt) => !mayBeIdle(attempt));
-  const claimed = attempts.filter(mayBeIdle);
-  for (const name of new Set(claimed.map((attempt) => attempt.profile))) {
-    const own = claimed.filter((attempt) => attempt.profile === name);
+  const overdue = (attempt: Doc<"attempts">) =>
+    endOf(attempt, now) - (attempt.claimedAt ?? endOf(attempt, now)) > START_STALL_AFTER_MS;
+  const kept: Doc<"attempts">[] = [];
+  for (const name of new Set(attempts.map((attempt) => attempt.profile))) {
     const [profile, lease] = await Promise.all([
       ctx.db
         .query("profiles")
@@ -163,7 +166,17 @@ async function withoutIdleRunners(
         .first(),
     ]);
     const reported = lease !== null && lease.holder !== undefined && lease.expiresAt > now;
-    if (reported && own.length > (profile?.minRunners ?? 0)) kept.push(...own);
+    const idle = reported ? (profile?.minRunners ?? 0) : Number.POSITIVE_INFINITY;
+    const own = attempts.filter((attempt) => attempt.profile === name);
+    const claimed = own.filter((attempt) => attempt.state === "preparing");
+    const stuck = claimed.filter(overdue).length > idle;
+    kept.push(
+      ...own.filter((attempt) => {
+        if (attempt.state === "pending") return true;
+        if (attempt.state === "failed") return idle === 0 || !overdue(attempt);
+        return claimed.length > idle && (stuck || !overdue(attempt));
+      }),
+    );
   }
   return kept;
 }

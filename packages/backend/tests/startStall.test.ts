@@ -120,6 +120,16 @@ describe("a Worker that takes Attempts without starting them", () => {
     expect(await route(t)).toMatchObject(NOT_READY);
   });
 
+  it("is not ready while each boot of a warm Runner times out and is replaced", async () => {
+    const { t, worker } = await fleet(1);
+    const boot = { machineId: worker, state: "failed" as const };
+    await insertAttempt(t, { ...boot, ...placed(worker, 10), finishedAt: NOW - 5 * MINUTE });
+    await insertAttempt(t, { ...boot, ...placed(worker, 5), finishedAt: NOW });
+    await insertAttempt(t, { ...placed(worker, 0), state: "preparing" });
+    await reconcile(t);
+    expect(await route(t)).toMatchObject(NOT_READY);
+  });
+
   it("breaches the no-ready-worker alert rule", async () => {
     const { t, worker } = await fleet();
     await insertAttempt(t, { ...placed(worker, 8), state: "preparing" });
@@ -221,6 +231,23 @@ describe("a Worker that starts its Attempts stays ready", () => {
   it("when the claimed Attempt is one of the Profile's idle minRunners", async () => {
     const { t, worker } = await fleet(1);
     await insertAttempt(t, { ...placed(worker, 30), state: "preparing" });
+    await reconcile(t);
+    expect(await route(t)).toEqual(READY);
+  });
+
+  // reconcile.ts retires an Attempt that has not started after 45 minutes, idle or not.
+  it.each([
+    ["was retired after 45 minutes", 45, 0],
+    ["was retired and its replacement is idle too", 50, 5],
+    ["failed to boot and its replacement is idle", 8, 6],
+  ])("when the idle Runner %s", async (_name, claimed, replaced) => {
+    const { t, worker } = await fleet(1);
+    await insertAttempt(t, {
+      ...placed(worker, claimed),
+      state: "failed",
+      finishedAt: NOW - replaced * MINUTE,
+    });
+    await insertAttempt(t, { ...placed(worker, replaced), state: "preparing" });
     await reconcile(t);
     expect(await route(t)).toEqual(READY);
   });
