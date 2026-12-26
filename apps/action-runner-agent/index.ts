@@ -264,6 +264,7 @@ function workKey(kind: WorkItem["kind"], id: string) {
 async function runScaleSetAttempt(item: Extract<WorkItem, { kind: "attempt" }>) {
   let exitCode = 1;
   let claimedByThisAgent = false;
+  let firecracker = false;
   let recordDirectory: string | undefined;
   const key = workKey(item.kind, item.id);
   try {
@@ -277,7 +278,8 @@ async function runScaleSetAttempt(item: Extract<WorkItem, { kind: "attempt" }>) 
     // A private directory per Attempt, so the runtime's record lands where
     // only this Agent reads it and nothing from another Attempt is mistaken
     // for it.
-    if (claimed.executor === "firecracker") {
+    firecracker = claimed.executor === "firecracker";
+    if (firecracker) {
       recordDirectory = await mkdtemp(join(tmpdir(), "rc-egress-"));
     }
     const egressRecordFile =
@@ -371,6 +373,8 @@ async function runScaleSetAttempt(item: Extract<WorkItem, { kind: "attempt" }>) 
       await rm(recordDirectory, { recursive: true, force: true }).catch(() => undefined);
     }
     if (claimedByThisAgent) {
+      // The failure may be the host's, and a healthy Worker's next readiness pass is hours away.
+      if (firecracker && exitCode !== 0) void refreshProfiles();
       try {
         await reportAttemptWithRunnerExit(
           (args) => client.mutation(reportAttempt, args),

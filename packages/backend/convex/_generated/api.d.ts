@@ -100,6 +100,7 @@ import type * as runnerReleases from "../runnerReleases.js";
 import type * as siteUrl from "../siteUrl.js";
 import type * as startBudget from "../startBudget.js";
 import type * as startBudgetModel from "../startBudgetModel.js";
+import type * as startStall from "../startStall.js";
 import type * as strandedJobs from "../strandedJobs.js";
 import type * as strandedJobsModel from "../strandedJobsModel.js";
 import type * as testReports from "../testReports.js";
@@ -206,6 +207,7 @@ declare const fullApi: ApiFromModules<{
   siteUrl: typeof siteUrl;
   startBudget: typeof startBudget;
   startBudgetModel: typeof startBudgetModel;
+  startStall: typeof startStall;
   strandedJobs: typeof strandedJobs;
   strandedJobsModel: typeof strandedJobsModel;
   testReports: typeof testReports;

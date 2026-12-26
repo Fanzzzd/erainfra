@@ -18,6 +18,7 @@ import {
 } from "./runnerReleaseModel";
 import { loadRunnerReleases } from "./runnerReleases";
 import { conflictsOf } from "./scaleSetLabels";
+import { startStallDetail } from "./startStall";
 import { WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
 
 // What `/metrics` and the alert evaluator both read about the fleet, loaded through indexes with a
@@ -397,6 +398,7 @@ export async function loadFleetObservation(
         // itself reported, because it is why the row does not count.
         const detail =
           pinDetail(profile.workerLabels, machine.labels) ??
+          startStallDetail(machine) ??
           currentEvidence?.lastError ??
           readinessAdmissionError(row, rowEvidence, profileEgress) ??
           currentEvidence?.statusDetail;

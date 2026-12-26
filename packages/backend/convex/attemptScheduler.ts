@@ -12,6 +12,7 @@ import { profileEgressOf, type ProfileEgress } from "./egress";
 import { carriesHostLabels } from "./hostLabels";
 import { hasSnapshotHeadroomForGuests, readinessAdmissionError } from "./isolation";
 import { READINESS_STATES } from "./readinessStates";
+import { isStartStalled } from "./startStall";
 import { usableHostCapacity, WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
 
 export const READINESS_STALE_AFTER_MS = 12 * 60 * 60_000;
@@ -60,7 +61,8 @@ export function isSchedulableReadiness(
     now - readiness.checkedAt < READINESS_STALE_AFTER_MS &&
     readinessAdmissionError(readiness, evidence, profileEgress) === undefined &&
     machine !== undefined &&
-    now - machine.lastSeen < WORKER_OFFLINE_AFTER_MS
+    now - machine.lastSeen < WORKER_OFFLINE_AFTER_MS &&
+    !isStartStalled(machine)
   );
 }
 
@@ -530,7 +532,7 @@ export const tryAssign = internalMutation({
         selectionReason: placement.selectionReason,
       };
       if (placement.item.kind === "attempt") {
-        await ctx.db.patch(placement.item.work._id, assignment);
+        await ctx.db.patch(placement.item.work._id, { ...assignment, placedAt: now });
       } else {
         await ctx.db.patch(placement.item.work._id, assignment);
       }

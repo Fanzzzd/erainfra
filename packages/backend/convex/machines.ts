@@ -16,6 +16,7 @@ import { normalizeHostLabels, pinDetail } from "./hostLabels";
 import { readinessAdmissionError } from "./isolation";
 import { retireOffPinOnWorker } from "./pinnedAttempts";
 import { readinessStateValidator } from "./readinessStates";
+import { startStallDetail } from "./startStall";
 import { largestServedProfileMemoryMiB } from "./workerPolicy";
 
 const REGISTRATION_TOKEN_TTL_MS = 15 * 60 * 1_000;
@@ -206,6 +207,7 @@ export async function listMachines(ctx: QueryCtx) {
             statusDetail: currentEvidence?.statusDetail,
             lastError:
               pinDetail(workerLabelsByProfile.get(entry.profile), machine.labels) ??
+              startStallDetail(machine) ??
               currentEvidence?.lastError ??
               admissionError,
           };

@@ -234,7 +234,9 @@ async function readyWorkerHeardSince(ctx: QueryCtx, profile: string, cutoff: num
     .take(100);
   for (const row of rows) {
     const machine = await ctx.db.get(row.machineId);
-    if (machine !== null && machine.lastSeen >= cutoff) return true;
+    if (machine === null || machine.lastSeen < cutoff) continue;
+    // A Worker that starts nothing (startStall.ts) still reports; it dropped when it was marked.
+    if (machine.startStalledSince === undefined || machine.startStalledSince >= cutoff) return true;
   }
   return false;
 }

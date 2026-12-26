@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
+import type { Doc } from "./_generated/dataModel";
 import { internalMutation } from "./_generated/server";
 import { backfillAttemptCountBucketsBatch, queryExpiredAttemptCountBuckets } from "./attemptCounts";
 import {
@@ -18,6 +19,7 @@ import {
   TERMINAL_EXPERIMENT_STATES,
 } from "./attemptStates";
 import { deleteAttemptEgress } from "./egress";
+import { markStartStalls } from "./startStall";
 import { WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
 
 // Measured from the moment the Worker claimed the Attempt, not from when it was
@@ -81,17 +83,23 @@ export const run = internalMutation({
         row.machineId === undefined ? [] : [row.machineId],
       ),
     );
-    const [referencedMachines, machinesWithSlots] = await Promise.all([
+    const [referencedMachines, machinesWithSlots, stalledMachines] = await Promise.all([
       Promise.all([...referencedMachineIds].map((machineId) => ctx.db.get(machineId))),
       ctx.db
         .query("machines")
         .withIndex("by_usedSlots", (query) => query.gt("usedSlots", 0))
         .collect(),
+      ctx.db
+        .query("machines")
+        .withIndex("by_startStalledSince", (query) => query.gt("startStalledSince", 0))
+        .collect(),
     ]);
     const machinesById = new Map(
-      [...referencedMachines.filter((machine) => machine !== null), ...machinesWithSlots].map(
-        (machine) => [machine._id, machine],
-      ),
+      [
+        ...referencedMachines.filter((machine) => machine !== null),
+        ...machinesWithSlots,
+        ...stalledMachines,
+      ].map((machine) => [machine._id, machine]),
     );
     const machines = [...machinesById.values()];
 
@@ -106,6 +114,7 @@ export const run = internalMutation({
     let abandoned = 0;
     let expired = 0;
 
+    const onReportingWorkers: Doc<"attempts">[] = [];
     for (const attempt of attempts) {
       if (attempt.machineId === undefined) {
         if (now - attempt.createdAt > QUEUE_EXPIRED_MS) {
@@ -177,9 +186,12 @@ export const run = internalMutation({
               : "Worker stopped reporting while preparing the runner",
         );
         abandoned += 1;
+      } else if (offlineFor <= WORKER_OFFLINE_AFTER_MS) {
+        onReportingWorkers.push(attempt);
       }
       countActiveSlot(attempt.machineId);
     }
+    const startsRecovered = await markStartStalls(ctx, machines, onReportingWorkers, now);
 
     for (const experiment of experiments) {
       if (experiment.machineId === undefined) {
@@ -364,7 +376,7 @@ export const run = internalMutation({
       slotsRepaired += 1;
     }
 
-    if (requeued > 0 || abandoned > 0 || expired > 0 || slotsRepaired > 0) {
+    if (requeued > 0 || abandoned > 0 || expired > 0 || slotsRepaired > 0 || startsRecovered > 0) {
       await ctx.scheduler.runAfter(0, internal.attemptScheduler.tryAssign, {});
     }
 

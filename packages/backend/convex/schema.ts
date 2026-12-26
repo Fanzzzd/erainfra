@@ -118,12 +118,16 @@ export default defineSchema({
     // The runtime's start budget from the latest heartbeat (startBudgetModel.ts). Absent on a Worker
     // without a Firecracker runtime or with an Agent older than v0.2.0-rc.18.
     startBudget: v.optional(storedStartBudgetValidator),
+    // Since when the Worker takes Attempts without starting them (startStall.ts). While it is set
+    // the Worker is not ready for any Profile. Absent on a Worker that starts its Attempts.
+    startStalledSince: v.optional(v.number()),
     token: v.string(),
   })
     .index("by_name", ["name"])
     .index("by_token", ["token"])
     .index("by_lastSeen", ["lastSeen"])
-    .index("by_usedSlots", ["usedSlots"]),
+    .index("by_usedSlots", ["usedSlots"])
+    .index("by_startStalledSince", ["startStalledSince"]),
 
   // A Profile is the stable `runs-on` contract workflows target. Controllers
   // publish the exact executor, immutable image, and resource envelope; Workers
@@ -317,6 +321,9 @@ export default defineSchema({
     machineId: v.optional(v.id("machines")),
     selectionReason: v.optional(v.string()),
     createdAt: v.number(),
+    // When the scheduler last placed the Attempt on `machineId`. Absent on Attempts placed before
+    // the field existed.
+    placedAt: v.optional(v.number()),
     claimedAt: v.optional(v.number()),
     readyAt: v.optional(v.number()),
     startedAt: v.optional(v.number()),
