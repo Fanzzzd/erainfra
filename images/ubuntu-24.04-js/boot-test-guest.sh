@@ -23,6 +23,12 @@ fail() {
 
 echo "boot-test: kernel $(uname -r)"
 
+# AppImage, sshfs and VPN actions open these. The guest kernel has no modules, so a kernel built
+# without them cannot gain them later (#383).
+for device in /dev/fuse /dev/net/tun; do
+  [ -c "$device" ] || fail "$device is missing"
+done
+
 # The runtime passes rootflags on the kernel command line (KernelArgs in
 # apps/runtime/internal/firecracker/config.go). Check they survived boot,
 # including systemd's remount of / from fstab.
