@@ -2925,7 +2925,7 @@ grep -v " $2 " "$RC_TEST_ROOT/sem" > "$RC_TEST_ROOT/next"; mv "$RC_TEST_ROOT/nex
         "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n" +
           ` ${key} 7 ${shape} 0 0 0 ${active} ${active}\n`,
       );
-      const run = (script: string) =>
+      const runScript = (script: string) =>
         spawnSync("sh", ["-c", script.replace("/proc/sysvipc/sem", table)], {
           encoding: "utf8",
           env: {
@@ -2936,7 +2936,7 @@ grep -v " $2 " "$RC_TEST_ROOT/sem" > "$RC_TEST_ROOT/next"; mv "$RC_TEST_ROOT/nex
           timeout: 5_000,
         });
       return {
-        run,
+        runScript,
         semaphores: () => readFileSync(table, "utf8").trim().split("\n").length - 1,
         journal: () => readLog(path.join(root, "journal")),
       };
@@ -2944,8 +2944,10 @@ grep -v " $2 " "$RC_TEST_ROOT/sem" > "$RC_TEST_ROOT/next"; mv "$RC_TEST_ROOT/nex
 
     // ubuntu0, 2026-12-26: udev lost one confirmation, and containerd's dmsetup waited for hours.
     it("lets a dmsetup whose confirmation was lost finish with success, and logs it", () => {
-      const { run, journal } = host({});
-      const result = run(`dmsetup create snap & created=$!\n${helper ?? ""}\nwait "$created"`);
+      const { runScript, journal } = host({});
+      const result = runScript(
+        `dmsetup create snap & created=$!\n${helper ?? ""}\nwait "$created"`,
+      );
       expect(result).toMatchObject({ signal: null, status: 0, stdout: "created\n" });
       expect(journal()).toContain("-p daemon.err -t runner-center-udev-wait");
       expect(journal()).toContain("cookie 0xd4d6961");
@@ -2960,8 +2962,8 @@ grep -v " $2 " "$RC_TEST_ROOT/sem" > "$RC_TEST_ROOT/next"; mv "$RC_TEST_ROOT/nex
       ["a shared semaphore under a device-mapper key", { shape: "666 1 0" }],
       ["another user's semaphore under a device-mapper key", { shape: "600 1 1000" }],
     ])("leaves %s alone", (_name, semaphore) => {
-      const { run, semaphores, journal } = host(semaphore);
-      expect(run(helper ?? "exit 9")).toMatchObject({ status: 0, stderr: "" });
+      const { runScript, semaphores, journal } = host(semaphore);
+      expect(runScript(helper ?? "exit 9")).toMatchObject({ status: 0, stderr: "" });
       expect(semaphores()).toBe(1);
       expect(journal()).toBe("");
     });
