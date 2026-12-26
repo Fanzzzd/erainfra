@@ -389,6 +389,7 @@ jobs:
   # The release targets build beside `mesh` rather than after its tests: in series they made it the
   # slowest job of the workflow.
   mesh-targets:
+    name: mesh-targets (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
