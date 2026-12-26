@@ -394,9 +394,9 @@ jobs:
       matrix:
         include:
           - target: linux-x86_64
-            file: x86-64
+            check-header: file dist/mesh-ci/erainfra-mesh-linux-x86_64 | grep -E 'x86-64.*(statically|static-pie) linked'
           - target: linux-arm64
-            file: ARM aarch64
+            check-header: file dist/mesh-ci/erainfra-mesh-linux-arm64 | grep -E 'ARM aarch64.*(statically|static-pie) linked'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -436,7 +436,7 @@ jobs:
         run: |
           node --experimental-strip-types packages/release/bin/build-mesh-assets.ts \
             --target ${{ matrix.target }} --out dist/mesh-ci
-          file dist/mesh-ci/erainfra-mesh-${{ matrix.target }} | grep -E '${{ matrix.file }}.*(statically|static-pie) linked'
+          ${{ matrix.check-header }}
       - name: The built sidecar reports the product version
         if: matrix.target == 'linux-x86_64'
         run: |
