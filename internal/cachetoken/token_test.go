@@ -1,7 +1,10 @@
 package cachetoken
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -352,15 +355,28 @@ func TestScopeAcceptsColdFactsWithoutARepositoryID(t *testing.T) {
 	}
 }
 
+// The cases are shared with the guest's copy of the rule in
+// apps/runtime/internal/jobhint.
 func TestValidateRepository(t *testing.T) {
-	for _, good := range []string{"Fanzzzd/erainfra", "a/b", "org-name/repo.name_1"} {
-		if err := ValidateRepository(good); err != nil {
-			t.Errorf("ValidateRepository(%q) = %v", good, err)
-		}
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "repository-name-cases.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, bad := range []string{"", "erainfra", "a/b/c", "-lead/repo", "own er/repo", "own\ner/repo", "a/"} {
-		if err := ValidateRepository(bad); err == nil {
-			t.Errorf("ValidateRepository(%q) accepted it", bad)
+	var file struct {
+		Cases []struct {
+			Repository string `json:"repository"`
+			Valid      bool   `json:"valid"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Cases) == 0 {
+		t.Fatal("the case file has no cases")
+	}
+	for _, tc := range file.Cases {
+		if err := ValidateRepository(tc.Repository); (err == nil) != tc.Valid {
+			t.Errorf("ValidateRepository(%q) = %v, want valid %v", tc.Repository, err, tc.Valid)
 		}
 	}
 }

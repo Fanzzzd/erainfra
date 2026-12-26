@@ -74,11 +74,15 @@ var (
 	ErrShortSigningKey = fmt.Errorf("cache signing key must be at least %d bytes", MinSigningKeyLen)
 )
 
-// repositorySegment is one side of "owner/name". GitHub's own rules are
-// narrower than this; the point here is that a claim which cannot be turned
-// into a safe object-key segment is refused at the door rather than escaped
-// downstream.
-var repositorySegment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+// repositoryOwner and repositoryName are the two sides of "owner/name". GitHub's
+// own rules are narrower than this; the point here is that a claim which cannot
+// be turned into a safe object-key segment is refused at the door rather than
+// escaped downstream. A name may start with a dot, as an organization's .github
+// repository does, but "." and ".." are not segments an object store keeps.
+var (
+	repositoryOwner = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	repositoryName  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+)
 
 // runnerNamePattern is the shape of a runner name — the same safe-identity charset
 // the executor uses for RunnerName, so a runner token key is safe to look facts up
@@ -435,13 +439,15 @@ func (v *Verifier) VerifyRunner(token string, now time.Time) (RunnerClaims, erro
 
 // ValidateRepository refuses anything that is not "owner/name" in a charset
 // that survives being an object-key segment. It is exported because both ends
-// of the seam need the same answer to "is this a repository claim at all".
+// of the seam need the same answer to "is this a repository claim at all". The
+// cases it answers are in testdata/repository-name-cases.json, which the guest's
+// copy (apps/runtime/internal/jobhint) runs too.
 func ValidateRepository(repository string) error {
 	if repository == "" {
 		return ErrNoRepository
 	}
 	owner, name, found := strings.Cut(repository, "/")
-	if !found || !repositorySegment.MatchString(owner) || !repositorySegment.MatchString(name) {
+	if !found || !repositoryOwner.MatchString(owner) || !repositoryName.MatchString(name) || name == "." || name == ".." {
 		return fmt.Errorf("%w: %q is not owner/name", ErrNoRepository, repository)
 	}
 	return nil

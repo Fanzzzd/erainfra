@@ -2,6 +2,7 @@ package guestcache
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -9,10 +10,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/cache-service/cachetest"
@@ -383,6 +386,135 @@ func TestBuildProxyFailsOpenWhenTheCacheServiceIsUnreachable(t *testing.T) {
 	if got := log.snapshot(); len(got) != 1 || !strings.Contains(got[0], "unreachable") {
 		t.Fatalf("log = %q, want one line", got)
 	}
+}
+
+// A build tool that is stopped mid-request says nothing about the cache
+// service: the next request is still forwarded and the proxy logs nothing.
+func TestBuildProxyStaysUpWhenTheClientGoesAway(t *testing.T) {
+	const upload = 1 << 20
+	for _, prefix := range []string{"/go/", "/v8/artifacts/"} {
+		for _, method := range []string{http.MethodGet, http.MethodPut} {
+			t.Run(method+" "+prefix, func(t *testing.T) {
+				entered := make(chan struct{}, 1)
+				service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, "/dropped") {
+						entered <- struct{}{}
+						_, _ = io.Copy(io.Discard, r.Body)
+						<-r.Context().Done()
+					}
+				}))
+				defer service.Close()
+				log := &lines{}
+				client, handled := serveThroughProxy(t, BuildProxyConfig{CacheServiceURL: service.URL, RunnerToken: "t", Logf: log.logf})
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var body io.Reader
+				if method == http.MethodPut {
+					// Half the upload, then the client drops the connection.
+					body = io.MultiReader(bytes.NewReader(make([]byte, upload/2)), iotest.ErrReader(errors.New("killed")))
+				} else {
+					go func() { <-entered; cancel() }()
+				}
+				request, err := http.NewRequestWithContext(ctx, method, client+prefix+"dropped", body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if method == http.MethodPut {
+					request.ContentLength = upload
+				}
+				request.Header.Set("Authorization", turbo["Authorization"])
+				if response, err := http.DefaultClient.Do(request); err == nil {
+					_ = response.Body.Close()
+					t.Fatalf("setup: the dropped request was answered %d", response.StatusCode)
+				}
+				<-handled
+
+				if status, got, _ := send(t, http.MethodGet, client+prefix+"next", nil, turbo); status != http.StatusOK {
+					t.Errorf("the next request = %d %s, want it forwarded", status, got)
+				}
+				if got := log.snapshot(); len(got) != 0 {
+					t.Errorf("log = %q, want nothing", got)
+				}
+			})
+		}
+	}
+}
+
+// A build tool that waited past a lookup's limit gave up on the service, so the
+// next request does not wait for the same hang.
+func TestBuildProxyMarksAHungServiceDownWhenTheClientGivesUp(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	service := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer service.Close()
+	var waited atomic.Int64
+	started := time.Now()
+	log := &lines{}
+	client, handled := serveThroughProxy(t, BuildProxyConfig{
+		CacheServiceURL: service.URL, RunnerToken: "t", Logf: log.logf,
+		Now: func() time.Time { return started.Add(time.Duration(waited.Load())) },
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		<-entered
+		waited.Store(int64(6 * time.Second))
+		cancel()
+	}()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, client+"/go/hung", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response, err := http.DefaultClient.Do(request); err == nil {
+		_ = response.Body.Close()
+		t.Fatal("setup: the hung request was answered")
+	}
+	<-handled
+	if got := log.snapshot(); len(got) != 1 || !strings.Contains(got[0], "unreachable") {
+		t.Fatalf("log = %q, want one line about the unreachable service", got)
+	}
+}
+
+// A service that drops the connection in the middle of an upload is down, even
+// though the proxy was still reading the client's body.
+func TestBuildProxyMarksAServiceThatCutsAnUploadDown(t *testing.T) {
+	service := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	defer service.Close()
+	log := &lines{}
+	client, handled := serveThroughProxy(t, BuildProxyConfig{CacheServiceURL: service.URL, RunnerToken: "t", Logf: log.logf})
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPut, client+"/go/cut", bytes.NewReader(make([]byte, 8<<20)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The proxy may answer before the client has sent the whole body, so the
+	// client can see either the answer or a write error.
+	if response, err := http.DefaultClient.Do(request); err == nil {
+		_ = response.Body.Close()
+	}
+	<-handled
+	if got := log.snapshot(); len(got) != 1 || !strings.Contains(got[0], "unreachable") {
+		t.Fatalf("log = %q, want one line about the unreachable service", got)
+	}
+}
+
+// serveThroughProxy serves the proxy's handler from a test server that reports
+// when each request's handler has returned. It returns the server's URL.
+func serveThroughProxy(t *testing.T, cfg BuildProxyConfig) (string, <-chan struct{}) {
+	t.Helper()
+	handler := startProxy(t, cfg).handler
+	handled := make(chan struct{}, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { handled <- struct{}{} }()
+		r.Host = handler.host
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, handled
 }
 
 // A service that answers again is used again once the cooldown has passed,

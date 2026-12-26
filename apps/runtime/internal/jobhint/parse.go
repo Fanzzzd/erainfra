@@ -27,10 +27,14 @@ import (
 	"strings"
 )
 
-// repositorySegment is the cache service's own rule for an owner or a name
-// (cachetoken.ValidateRepository). It is copied, not imported: the guest image
-// builds from apps/runtime alone.
-var repositorySegment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+// repositoryOwner and repositoryName are the cache service's own rule for
+// "owner/name" (cachetoken.ValidateRepository). It is copied, not imported: the
+// guest image builds from apps/runtime alone. Both run the cases in
+// testdata/repository-name-cases.json at the repository root.
+var (
+	repositoryOwner = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	repositoryName  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+)
 
 // Hint is the claim the guest makes about its job. The JSON names are the
 // cache service's wire format.
@@ -43,7 +47,7 @@ type Hint struct {
 // Validate checks a Hint built from the job's own, untrusted, data.
 func (h Hint) Validate() error {
 	owner, name, found := strings.Cut(h.Repository, "/")
-	if !found || !repositorySegment.MatchString(owner) || !repositorySegment.MatchString(name) {
+	if !found || !repositoryOwner.MatchString(owner) || !repositoryName.MatchString(name) || name == "." || name == ".." {
 		return fmt.Errorf("%q is not owner/name", h.Repository)
 	}
 	if h.RunID <= 0 {

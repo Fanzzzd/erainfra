@@ -662,3 +662,23 @@ func BenchmarkLookupExactWarmHit(b *testing.B) {
 		}
 	})
 }
+
+// failingPages answers the first listing page and fails on every later one.
+type failingPages struct{ objectstore.Store }
+
+func (failingPages) ListAfter(context.Context, string, string, int) ([]objectstore.Object, bool, error) {
+	return nil, false, errors.New("slow down")
+}
+
+func TestAFailedLaterListingPageStillRestoresFromTheFirst(t *testing.T) {
+	f := newFixture(t, Retention{})
+	f.index.MaxCandidates = 2
+	for _, key := range []string{"k-a", "k-b", "k-c"} {
+		f.save(repo, main, key, "v1", 1)
+		f.advance(time.Second)
+	}
+	f.index.store = failingPages{f.index.store}
+	if got := f.restore(repo, "k-", "v1"); got == nil || got.Key != "k-b" {
+		t.Fatalf("restore = %+v, want k-b, the newest on the first page", got)
+	}
+}

@@ -447,12 +447,12 @@ journalctl -u erainfra-cache-service -f
 | `v1 restore degraded to a miss` / `v2 restore degraded to a miss` | the store did not answer in budget; **investigate the store**                                                    |
 | `cache token rejected`                                            | signing key mismatch, or an expired token                                                                        |
 | `refused a cache write to a read-only token`                      | rule 2 working: a fork pull request tried to save                                                                |
-| `cache key prefix has more entries than one listing page`         | a prefix has grown past one page; "newest wins" may be picking out of a partial set                              |
+| `cache key prefix has more entries than one listing page`         | a prefix has grown past one page; each restore by it lists every entry under it                                  |
 | `cache entry metadata contradicts its own location`               | the bucket has been written to by something other than this service                                              |
 | `cache entry evicted`                                             | one deletion; `reason` is `idle`, `quota` or `blob missing`                                                      |
 | `cache eviction sweep finished`                                   | the periodic sweep, with counts of what it evicted and deleted                                                   |
 | `cache eviction sweep failed`                                     | the store refused a listing or a delete; check `s3:DeleteObject` (§4)                                            |
-| `cache entry names a blob that is gone; answering a miss`         | an entry's bytes went outside the service, often the lifecycle rule; swept next                                  |
+| `cache entry names a blob that is gone; reading past it`          | an entry's bytes went outside the service, often the lifecycle rule; swept next                                  |
 | `cache entries deleted by an operator`                            | an `admin delete` or `admin clear` (§9)                                                                          |
 | `cache admin request rejected`                                    | a bad, stale or replayed admin signature                                                                         |
 | `no job facts for runner`                                         | the controller's push for this runner did not land within `ERAINFRA_CACHE_FACTS_WAIT`, or its facts expired (§8) |

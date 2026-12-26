@@ -1,0 +1,25 @@
+{
+  "_comment": "Which owner/name strings are a repository claim the job cache accepts. This file owns the rule. Two implementations run it as a table test: ValidateRepository in internal/cachetoken/token.go and Hint.Validate in apps/runtime/internal/jobhint/parse.go, which cannot import the first because the guest image builds from apps/runtime alone. An owner starts with a letter or digit. A name may start with any allowed character, as an organization's .github repository does, but . and .. are not object-key segments.",
+  "cases": [
+    { "repository": "Fanzzzd/erainfra", "valid": true },
+    { "repository": "a/b", "valid": true },
+    { "repository": "org-name/repo.name_1", "valid": true },
+    { "repository": "octo-org/.github", "valid": true },
+    { "repository": "octo-org/_private", "valid": true },
+    { "repository": "octo-org/-dash", "valid": true },
+    { "repository": "octo-org/...", "valid": true },
+    { "repository": "octo-org/.", "valid": false },
+    { "repository": "octo-org/..", "valid": false },
+    { "repository": "", "valid": false },
+    { "repository": "erainfra", "valid": false },
+    { "repository": "a/b/c", "valid": false },
+    { "repository": "a/", "valid": false },
+    { "repository": "/b", "valid": false },
+    { "repository": "-lead/repo", "valid": false },
+    { "repository": ".github/repo", "valid": false },
+    { "repository": "../repo", "valid": false },
+    { "repository": "own er/repo", "valid": false },
+    { "repository": "own\ner/repo", "valid": false },
+    { "repository": "owner/repo\n", "valid": false }
+  ]
+}

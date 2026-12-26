@@ -2,6 +2,7 @@ package jobhint
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -179,5 +180,32 @@ func TestWatchStopsQuietlyWhenNoJobStarts(t *testing.T) {
 	defer cancel()
 	if _, err := fastWatcher(t.TempDir()).Watch(ctx); !errors.Is(err, ErrNoJob) {
 		t.Fatalf("Watch = %v, want ErrNoJob", err)
+	}
+}
+
+// The cases are shared with the cache service's rule,
+// cachetoken.ValidateRepository.
+func TestHintRepositoryFollowsTheCacheServicesRule(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "testdata", "repository-name-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Cases []struct {
+			Repository string `json:"repository"`
+			Valid      bool   `json:"valid"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Cases) == 0 {
+		t.Fatal("the case file has no cases")
+	}
+	for _, tc := range file.Cases {
+		err := Hint{Repository: tc.Repository, RunID: 1, RunAttempt: 1}.Validate()
+		if (err == nil) != tc.Valid {
+			t.Errorf("Validate(%q) = %v, want valid %v", tc.Repository, err, tc.Valid)
+		}
 	}
 }

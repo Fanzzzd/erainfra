@@ -249,6 +249,14 @@ func (s *Server) v1Commit(w http.ResponseWriter, r *http.Request, rawID string) 
 			"message": fmt.Sprintf("commit claims %d bytes and %d arrived", int64(request.Size), got)})
 		return
 	}
+	if gap, ok := held.missing(); ok {
+		// The last chunk landed and an earlier one did not. The size matches, but
+		// every restore would get zeros where that chunk belongs.
+		s.dropReservation(held.id)
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"message": fmt.Sprintf("bytes %d-%d never arrived", gap.start, gap.end-1)})
+		return
+	}
 
 	ctx, cancel := s.deadline(w, r, s.config.TransferTimeout)
 	defer cancel()
