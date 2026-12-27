@@ -36,15 +36,16 @@ func seedRefs(t *testing.T, o *origin, seed []byte) string {
 	return runGit(t, o.env, o.bare, "bundle", "list-heads", path)
 }
 
-// everyTipBundle is a seed as it was saved before it held one branch only.
+// everyTipBundle is a seed as the guest of 2026-12-27 saved it. This guest reads
+// nothing from it and replaces it.
 func (o *origin) everyTipBundle(t *testing.T) []byte {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tips.bundle")
 	runGit(t, o.env, dir, "init", "--quiet", "--bare", "mirror")
 	mirror := filepath.Join(dir, "mirror")
-	runGit(t, o.env, mirror, "fetch", "--quiet", "--no-tags", "--depth=1", "file://"+o.bare, "+refs/heads/*:"+tipsPrefix+"*")
-	runGit(t, o.env, mirror, "bundle", "create", "--quiet", path, "--glob="+tipsPrefix+"*")
+	runGit(t, o.env, mirror, "fetch", "--quiet", "--no-tags", "--depth=1", "file://"+o.bare, "+refs/heads/*:refs/erainfra-tips/*")
+	runGit(t, o.env, mirror, "bundle", "create", "--quiet", path, "--glob=refs/erainfra-tips/*")
 	bundle, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -54,14 +55,15 @@ func (o *origin) everyTipBundle(t *testing.T) []byte {
 
 // Importing a seed takes time in proportion to its history, and a depth-1
 // checkout uses none of it. So the seed such a job saves holds the tip of the
-// default branch and nothing else, whether it starts cold or replaces an old
-// seed with whole history or with the tip of every branch.
+// default branch and nothing else, whichever branch it checked out, and whether
+// it starts cold or replaces an old seed.
 func TestADepthLimitedJobSavesASeedWithoutHistory(t *testing.T) {
 	gitPath := requireGit(t)
 	fake := newFakeGitHub(t, gitPath)
 	repo := fake.newRepository(t, "acme/app")
 	sha := rewrittenHistory(repo)
-	runGit(t, repo.env, repo.work, "push", "--quiet", "origin", "HEAD~3:refs/heads/older")
+	older := runGit(t, repo.env, repo.work, "rev-parse", "HEAD~3")
+	runGit(t, repo.env, repo.work, "push", "--quiet", "origin", older+":refs/heads/older", older+":refs/heads/HEAD/topic")
 	whole := repo.seedBundle()
 	everyTip := repo.everyTipBundle(t)
 
@@ -72,11 +74,11 @@ func TestADepthLimitedJobSavesASeedWithoutHistory(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := startGuest(t, fake, seeds)
-			path, err := g.checkout(t, "acme/app", sha, goodToken)
+			path, err := g.checkout(t, "acme/app", older, goodToken)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertCheckedOut(t, g.env, path, sha, repo)
+			assertCheckedOut(t, g.env, path, older, repo)
 			g.finish(t)
 
 			seed, _, saves := seeds.snapshot()
