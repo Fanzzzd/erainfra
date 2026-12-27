@@ -14,8 +14,8 @@ import (
 	"github.com/Fanzzzd/erainfra/internal/cachetoken"
 )
 
-// The git seed is one git bundle per repository and ref scope: the branches and
-// tags of the job's own repository as a guest last fetched them from GitHub. A
+// The git seed is one git bundle per repository and ref scope: the branches of
+// the job's own repository as a guest last fetched them from GitHub. A
 // Firecracker guest restores it into a local mirror so that a job's checkout
 // fetches only the objects GitHub has gained since (docs/runbooks/
 // operate-the-job-cache.md, "Git checkout mirror").

@@ -19,9 +19,10 @@
 //     request the mirror cannot answer in full) is forwarded to GitHub
 //     unchanged.
 //
-// The mirror starts from a seed: a git bundle of the repository's branches and
-// tags that the cache service keeps per repository and ref scope, under the
-// same rules as the job cache (ADR 0007). When the job's seed is missing or
+// The mirror starts from a seed: a git bundle that the cache service keeps per
+// repository and ref scope, under the same rules as the job cache (ADR 0007).
+// It holds the tip of every branch when the job that saved it made a
+// depth-limited checkout, and branches and tags with whole history otherwise. When the job's seed is missing or
 // stale, the guest refreshes the mirror from GitHub with the credential the
 // job's own checkout presented, bundles it and saves it for later jobs.
 //
@@ -143,6 +144,7 @@ type Service struct {
 	askedAt        time.Time // when the seed store last failed to answer
 	prepared       bool      // the seed store answered for this job's repository
 	ready          bool      // the mirror holds the repository's branches
+	tipsOnly       bool      // it holds them without their history
 	refreshStarted bool
 	closing        bool
 	// authorized remembers, briefly, credentials GitHub just let read a

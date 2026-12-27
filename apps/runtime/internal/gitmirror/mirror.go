@@ -21,6 +21,12 @@ import (
 // delta over the branches the mirror already has.
 var headsAndTags = []string{"+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"}
 
+// tipsPrefix is where a mirror keeps the branch tips of a tips seed: every
+// branch at depth 1, which is all a depth-limited checkout can use. The refs
+// have their own namespace so that a seed says by itself which kind it is, and
+// so that nothing takes one of these for a branch with its history.
+const tipsPrefix = "refs/erainfra-tips/"
+
 // mirror is a bare repository in the guest, filled from the job's seed and
 // then from GitHub. Every git process it runs reads no system or user
 // configuration, so the proxy setting the guest writes for the job's git
@@ -110,8 +116,30 @@ func (m *mirror) create(ctx context.Context) error {
 // ref's history is complete. So a seed some earlier job of the same repository
 // wrote cannot plant an object under another object's name, and a truncated or
 // hostile bundle fails here, leaving the job to fetch from GitHub alone.
-func (m *mirror) restore(ctx context.Context, bundle string) error {
-	return m.run(ctx, nil, append([]string{"fetch", "--quiet", "--no-write-fetch-head", bundle}, headsAndTags...)...)
+//
+// It reports whether the seed holds branch tips only. A bundle does not record
+// where history was cut, but in a tips seed that is every commit it names, so
+// the mirror is told before the import checks that nothing is missing.
+func (m *mirror) restore(ctx context.Context, bundle string) (tipsOnly bool, err error) {
+	command := m.gitCommand(ctx, nil, "bundle", "list-heads", bundle)
+	output, err := command.Output()
+	if err != nil {
+		return false, fmt.Errorf("git bundle list-heads: %w", err)
+	}
+	var boundary strings.Builder
+	for line := range strings.Lines(string(output)) {
+		oid, ref, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if strings.HasPrefix(ref, tipsPrefix) {
+			boundary.WriteString(oid + "\n")
+		}
+	}
+	if tipsOnly = boundary.Len() > 0; tipsOnly {
+		if err := os.WriteFile(filepath.Join(m.dir, "shallow"), []byte(boundary.String()), 0o600); err != nil {
+			return false, err
+		}
+	}
+	args := append([]string{"fetch", "--quiet", "--no-write-fetch-head", bundle}, headsAndTags...)
+	return tipsOnly, m.run(ctx, nil, append(args, "+"+tipsPrefix+"*:"+tipsPrefix+"*")...)
 }
 
 // upstreamConfig is the configuration every fetch from GitHub runs with: the
@@ -164,11 +192,14 @@ func (m *mirror) shallow() bool {
 	return err == nil && info.Size() > 0
 }
 
-// refresh brings the mirror's branches and tags up to date with upstream,
-// with whole history: a seed is only useful complete, and importing one checks
-// that it is.
-func (m *mirror) refresh(ctx context.Context, upstream, authorization string) error {
+// refresh brings the mirror up to date with upstream: the tip of every branch
+// for a tips seed, or branches and tags with whole history.
+func (m *mirror) refresh(ctx context.Context, upstream, authorization string, tipsOnly bool) error {
 	args := []string{"fetch", "--quiet", "--prune", "--no-write-fetch-head"}
+	if tipsOnly {
+		return m.run(ctx, upstreamConfig(authorization),
+			append(args, "--no-tags", "--depth=1", upstream, "+refs/heads/*:"+tipsPrefix+"*")...)
+	}
 	if m.shallow() {
 		args = append(args, "--unshallow")
 	}
@@ -176,8 +207,11 @@ func (m *mirror) refresh(ctx context.Context, upstream, authorization string) er
 	return m.run(ctx, upstreamConfig(authorization), args...)
 }
 
-// bundle writes the mirror's branches and tags to a bundle file.
-func (m *mirror) bundle(ctx context.Context, path string) error {
+// bundle writes what refresh fetched to a bundle file.
+func (m *mirror) bundle(ctx context.Context, path string, tipsOnly bool) error {
+	if tipsOnly {
+		return m.run(ctx, nil, "bundle", "create", path, "--glob="+tipsPrefix+"*")
+	}
 	return m.run(ctx, nil, "bundle", "create", path, "--branches", "--tags")
 }
 

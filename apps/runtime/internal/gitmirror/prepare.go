@@ -80,7 +80,7 @@ func (s *Service) load(ctx context.Context) {
 
 	started := s.config.Now()
 	s.writeMu.Lock()
-	err = s.restore(ctx, seed)
+	tipsOnly, err := s.restore(ctx, seed)
 	s.writeMu.Unlock()
 	if err != nil {
 		s.logf("git mirror: the seed for %s did not import; its checkout goes to GitHub directly: %v", info.Repository, err)
@@ -88,6 +88,7 @@ func (s *Service) load(ctx context.Context) {
 	}
 	s.mu.Lock()
 	s.ready = true
+	s.tipsOnly = tipsOnly
 	s.mu.Unlock()
 	s.logf("git mirror: restored %s's seed from %s in %s", info.Repository,
 		info.Created.UTC().Format(time.RFC3339), s.config.Now().Sub(started).Round(time.Millisecond))
@@ -122,29 +123,30 @@ func (s *Service) prewarm(ctx context.Context) {
 
 // restore writes the seed to a file and imports it into a fresh mirror. A
 // failure removes the mirror so that a later refresh starts clean.
-func (s *Service) restore(ctx context.Context, seed io.ReadCloser) error {
+func (s *Service) restore(ctx context.Context, seed io.ReadCloser) (tipsOnly bool, err error) {
 	defer seed.Close() //nolint:errcheck // read-only body; a close error loses nothing
 	file, err := os.CreateTemp(s.tmpDir, "seed-*.bundle")
 	if err != nil {
-		return err
+		return false, err
 	}
 	path := file.Name()
 	defer os.Remove(path) //nolint:errcheck // a temporary file in a directory that dies with the guest
 	if _, err := io.Copy(file, seed); err != nil {
 		_ = file.Close()
-		return fmt.Errorf("download the seed: %w", err)
+		return false, fmt.Errorf("download the seed: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := s.freshMirror(ctx); err != nil {
-		return err
+		return false, err
 	}
-	if err := s.mirror.restore(ctx, path); err != nil {
+	tipsOnly, err = s.mirror.restore(ctx, path)
+	if err != nil {
 		_ = os.RemoveAll(s.mirror.dir)
-		return err
+		return false, err
 	}
-	return nil
+	return tipsOnly, nil
 }
 
 func (s *Service) freshMirror(ctx context.Context) error {
@@ -159,7 +161,11 @@ func (s *Service) freshMirror(ctx context.Context) error {
 // found is missing or old. It uses the credential that fetch presented: the
 // job's own token, scoped by GitHub to this repository and this job. No other
 // credential exists in the guest for it to use.
-func (s *Service) maybeRefresh(repository, authorization string) {
+//
+// tipsOnly is the kind of seed to save: the kind that fetch could use. Importing
+// a seed takes time in proportion to the history in it, and a depth-limited
+// checkout uses none of that history.
+func (s *Service) maybeRefresh(repository, authorization string, tipsOnly bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
@@ -172,11 +178,11 @@ func (s *Service) maybeRefresh(repository, authorization string) {
 	s.background.Add(1)
 	go func() {
 		defer s.background.Done()
-		s.refresh(repository, authorization)
+		s.refresh(repository, authorization, tipsOnly)
 	}()
 }
 
-func (s *Service) refresh(repository, authorization string) {
+func (s *Service) refresh(repository, authorization string, tipsOnly bool) {
 	ctx, cancel := context.WithTimeout(s.bgCtx, s.config.RefreshTimeout)
 	defer cancel()
 	started := s.config.Now()
@@ -200,12 +206,12 @@ func (s *Service) refresh(repository, authorization string) {
 				return err
 			}
 		}
-		if err := s.mirror.refresh(ctx, s.upstream(repository), authorization); err != nil {
+		if err := s.mirror.refresh(ctx, s.upstream(repository), authorization, tipsOnly); err != nil {
 			return err
 		}
 		// git bundle create refuses to overwrite nothing; it writes path.
 		_ = os.Remove(path)
-		return s.mirror.bundle(ctx, path)
+		return s.mirror.bundle(ctx, path, tipsOnly)
 	}()
 	s.writeMu.Unlock()
 	if err != nil {
@@ -214,6 +220,7 @@ func (s *Service) refresh(repository, authorization string) {
 	}
 	s.mu.Lock()
 	s.ready = true
+	s.tipsOnly = tipsOnly
 	s.mu.Unlock()
 
 	stat, err := os.Stat(path)

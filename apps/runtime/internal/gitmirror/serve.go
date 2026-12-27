@@ -73,9 +73,10 @@ func (s *Service) serveGitHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	authorization := r.Header.Get("Authorization")
-	served := false
+	served, fetches, tipsOnly := false, false, false
 	if body, err := decodeBody(r.Header.Get("Content-Encoding"), raw); err == nil {
 		if request, err := parseRequest(body); err == nil && request.command == "fetch" && len(request.wants) > 0 {
+			fetches, tipsOnly = true, request.depth > 0 && request.depth < infiniteDepth
 			if request.unsupported == "" {
 				served = s.serveFromMirror(w, r, repository, authorization, request, body)
 			} else {
@@ -86,7 +87,11 @@ func (s *Service) serveGitHub(w http.ResponseWriter, r *http.Request) {
 	if !served {
 		s.forward(w, r, bytes.NewReader(raw), int64(len(raw)))
 	}
-	s.maybeRefresh(repository, authorization)
+	// Only a fetch says which kind of seed this job can use. The ref listing git
+	// sends first when it is given a branch name does not.
+	if fetches {
+		s.maybeRefresh(repository, authorization, tipsOnly)
+	}
 }
 
 // forward sends a request to GitHub with the given body.
@@ -118,6 +123,11 @@ func (s *Service) serveFromMirror(
 		return false
 	}
 	if !s.prepare(r.Context(), repository) {
+		return false
+	}
+	if wholeHistory := request.depth == 0 || request.depth >= infiniteDepth; wholeHistory && s.holdsTipsOnly() {
+		// The mirror would fetch the whole history first and then send it on.
+		s.logf("git mirror: the seed of %s holds no history, fetching whole history from GitHub directly", repository)
 		return false
 	}
 	ctx := r.Context()
@@ -238,6 +248,13 @@ func (s *Service) serveFromMirror(
 		s.logf("git mirror: serving %s stopped part way: %v", repository, err)
 	}
 	return true
+}
+
+// holdsTipsOnly reports whether the mirror holds branch tips without history.
+func (s *Service) holdsTipsOnly() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tipsOnly
 }
 
 // logForwarded notes, once per kind of argument, that fetches carrying it go
