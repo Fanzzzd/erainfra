@@ -1,5 +1,9 @@
 # @erainfra/controller
 
+## 0.2.0-rc.31
+
+No changes in this release.
+
 ## 0.2.0-rc.30
 
 ### Patch Changes
