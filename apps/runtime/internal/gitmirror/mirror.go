@@ -21,11 +21,15 @@ import (
 // delta over the branches the mirror already has.
 var headsAndTags = []string{"+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"}
 
-// tipsPrefix is where a mirror keeps the branch tips of a tips seed: every
-// branch at depth 1, which is all a depth-limited checkout can use. The refs
-// have their own namespace so that a seed says by itself which kind it is, and
-// so that nothing takes one of these for a branch with its history.
-const tipsPrefix = "refs/erainfra-tips/"
+// defaultTip is the only ref of a tips seed: the tip of the default branch,
+// whatever its name, without its history. That is all a depth-limited checkout
+// can use. The ref is outside refs/heads so that a seed says by itself which
+// kind it is, and so that nothing takes it for a branch with its history.
+//
+// The guest of 2026-12-27 saved one ref per branch under refs/erainfra-tips/
+// instead. Such a seed imports nothing here, so its jobs fetch from GitHub what
+// they need until the seed is a day old and is replaced.
+const defaultTip = "refs/erainfra-tip"
 
 // mirror is a bare repository in the guest, filled from the job's seed and
 // then from GitHub. Every git process it runs reads no system or user
@@ -117,9 +121,9 @@ func (m *mirror) create(ctx context.Context) error {
 // wrote cannot plant an object under another object's name, and a truncated or
 // hostile bundle fails here, leaving the job to fetch from GitHub alone.
 //
-// It reports whether the seed holds branch tips only. A bundle does not record
-// where history was cut, but in a tips seed that is every commit it names, so
-// the mirror is told before the import checks that nothing is missing.
+// It reports whether the seed is a tips seed. A bundle does not record where
+// history was cut, but in a tips seed that is the one commit it names, so the
+// mirror is told before the import checks that nothing is missing.
 func (m *mirror) restore(ctx context.Context, bundle string) (tipsOnly bool, err error) {
 	command := m.gitCommand(ctx, nil, "bundle", "list-heads", bundle)
 	output, err := command.Output()
@@ -129,7 +133,7 @@ func (m *mirror) restore(ctx context.Context, bundle string) (tipsOnly bool, err
 	var boundary strings.Builder
 	for line := range strings.Lines(string(output)) {
 		oid, ref, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if strings.HasPrefix(ref, tipsPrefix) {
+		if ref == defaultTip {
 			boundary.WriteString(oid + "\n")
 		}
 	}
@@ -138,8 +142,11 @@ func (m *mirror) restore(ctx context.Context, bundle string) (tipsOnly bool, err
 			return false, err
 		}
 	}
-	args := append([]string{"fetch", "--quiet", "--no-write-fetch-head", bundle}, headsAndTags...)
-	return tipsOnly, m.run(ctx, nil, append(args, "+"+tipsPrefix+"*:"+tipsPrefix+"*")...)
+	refs := headsAndTags
+	if tipsOnly {
+		refs = []string{"+" + defaultTip + ":" + defaultTip}
+	}
+	return tipsOnly, m.run(ctx, nil, append([]string{"fetch", "--quiet", "--no-write-fetch-head", bundle}, refs...)...)
 }
 
 // upstreamConfig is the configuration every fetch from GitHub runs with: the
@@ -192,13 +199,19 @@ func (m *mirror) shallow() bool {
 	return err == nil && info.Size() > 0
 }
 
-// refresh brings the mirror up to date with upstream: the tip of every branch
-// for a tips seed, or branches and tags with whole history.
+// refresh brings the mirror up to date with upstream: the tip of the default
+// branch for a tips seed, or branches and tags with whole history.
+//
+// One tip is enough for a depth-limited checkout: GitHub sends the difference
+// between it and the commit the job wants, which is small for a pull request.
+// The import runs while the checkout waits, and its cost grows with the seed.
+// The tips of all 264 branches of one repository made a seed of 152 MiB that
+// took 3.0 s to import, against 59 MiB and 1.0 s for its default branch.
 func (m *mirror) refresh(ctx context.Context, upstream, authorization string, tipsOnly bool) error {
 	args := []string{"fetch", "--quiet", "--prune", "--no-write-fetch-head"}
 	if tipsOnly {
 		return m.run(ctx, upstreamConfig(authorization),
-			append(args, "--no-tags", "--depth=1", upstream, "+refs/heads/*:"+tipsPrefix+"*")...)
+			append(args, "--no-tags", "--depth=1", upstream, "+HEAD:"+defaultTip)...)
 	}
 	if m.shallow() {
 		args = append(args, "--unshallow")
@@ -210,7 +223,7 @@ func (m *mirror) refresh(ctx context.Context, upstream, authorization string, ti
 // bundle writes what refresh fetched to a bundle file.
 func (m *mirror) bundle(ctx context.Context, path string, tipsOnly bool) error {
 	if tipsOnly {
-		return m.run(ctx, nil, "bundle", "create", path, "--glob="+tipsPrefix+"*")
+		return m.run(ctx, nil, "bundle", "create", path, defaultTip)
 	}
 	return m.run(ctx, nil, "bundle", "create", path, "--branches", "--tags")
 }
