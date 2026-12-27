@@ -118,12 +118,16 @@ export default defineSchema({
     // The runtime's start budget from the latest heartbeat (startBudgetModel.ts). Absent on a Worker
     // without a Firecracker runtime or with an Agent older than v0.2.0-rc.18.
     startBudget: v.optional(storedStartBudgetValidator),
+    // Since when the Worker takes Attempts without starting them (startStall.ts). While it is set
+    // the Worker is not ready for any Profile. Absent on a Worker that starts its Attempts.
+    startStalledSince: v.optional(v.number()),
     token: v.string(),
   })
     .index("by_name", ["name"])
     .index("by_token", ["token"])
     .index("by_lastSeen", ["lastSeen"])
-    .index("by_usedSlots", ["usedSlots"]),
+    .index("by_usedSlots", ["usedSlots"])
+    .index("by_startStalledSince", ["startStalledSince"]),
 
   // A Profile is the stable `runs-on` contract workflows target. Controllers
   // publish the exact executor, immutable image, and resource envelope; Workers
@@ -662,6 +666,7 @@ export default defineSchema({
   scaleSetJobs: defineTable(scaleSetJobFields)
     .index("by_runnerRequestId", ["runnerRequestId"])
     .index("by_state_acquiredAt", ["state", "acquiredAt"])
+    .index("by_state_stranded_profile_acquiredAt", ["state", "stranded", "profile", "acquiredAt"])
     .index("by_workflowRunId", ["workflowRunId"]),
 
   // One row per `/runs-on` answer (routerDecisions.ts), for billing reconciliation per day and
