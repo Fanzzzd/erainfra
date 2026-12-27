@@ -1,5 +1,11 @@
 # @erainfra/runtime
 
+## 0.2.0-rc.31
+
+### Minor Changes
+
+- [#434](https://github.com/Fanzzzd/erainfra/pull/434) [`48a16fd`](https://github.com/Fanzzzd/erainfra/commit/48a16fd249f0343f674d48928ae4f4804fb6ebae) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A checkout through the git mirror no longer imports the repository's history. After a depth-limited checkout, the default of `actions/checkout`, the guest saves a seed with the tip of every branch only, so later jobs restore it in a fraction of the time. A `fetch-depth: 0` job still saves and uses whole history. It takes effect with the next Image Release, and a seed with history is replaced once it is a day old.
+
 ## 0.2.0-rc.30
 
 ### Minor Changes
