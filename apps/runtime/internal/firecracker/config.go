@@ -100,11 +100,14 @@ func DefaultConfig() Config {
 		// per-Attempt snapshot that nothing reads after the VM ends, so
 		// durability across a crash buys nothing, and each small write it saves
 		// also saves a 64 KiB copy-on-write or zeroing write in the host's thin
-		// pool. rootflags carries ext4 options only: a VFS flag such as noatime
+		// pool. noauto_da_alloc is ours: without it ext4 writes a file to disk as
+		// soon as it is renamed over or truncated, which lazy writeback cannot
+		// hold back. In a checkout, cache restore and pnpm install on ubuntu0 it
+		// cut the guest's writes from 96 to 32 MiB. rootflags carries ext4 options only: a VFS flag such as noatime
 		// makes ext4 refuse the mount and the guest kernel panics.
 		// images/ubuntu-24.04-js/boot-test.sh reads this line, so keep the value
 		// one string literal on one line.
-		KernelArgs:          "console=ttyS0 reboot=k panic=1 pci=off ipv6.disable=1 rw rootflags=nobarrier,data=writeback,journal_async_commit,commit=30",
+		KernelArgs:          "console=ttyS0 reboot=k panic=1 pci=off ipv6.disable=1 rw rootflags=nobarrier,data=writeback,journal_async_commit,commit=30,noauto_da_alloc",
 		ContainerdAddress:   "/run/runner-center-containerd/containerd.sock",
 		ContainerdNamespace: "runner-center",
 		Snapshotter:         "devmapper",
