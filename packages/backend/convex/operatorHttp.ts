@@ -255,6 +255,7 @@ export function workerJson(machine: Machine, now: number) {
       policy: machine.slotPolicy ?? "auto",
       recommended: machine.recommendedSlots ?? null,
     },
+    overcommit: machine.overcommit ?? 1,
     readiness: machine.readiness.map((entry) => ({
       profile: entry.profile,
       state: entry.state,

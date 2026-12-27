@@ -113,6 +113,9 @@ export default defineSchema({
     // The compact summary of the latest benchmark. The full report lives in benchmarkEvidence.
     benchmark: v.optional(benchmarkSummaryValidator),
     maxSlots: v.number(),
+    // How far Firecracker guests may reserve past 90% of this Worker's CPUs and memory
+    // (workerPolicy.ts). Absent means 1: no overcommit. Only an admin sets it.
+    overcommit: v.optional(v.number()),
     usedSlots: v.number(),
     lastSeen: v.number(),
     // The runtime's start budget from the latest heartbeat (startBudgetModel.ts). Absent on a Worker

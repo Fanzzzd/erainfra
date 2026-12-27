@@ -1,5 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
-import { arch, cpus, tmpdir, totalmem } from "node:os";
+import { arch, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 
 import { ConvexClient } from "convex/browser";
@@ -181,19 +181,21 @@ let coreReconcileTimer: ReturnType<typeof setTimeout> | undefined;
 const metricsFlushes = new Set<Promise<void>>();
 
 /**
- * The Worker's CPUs, handed out in disjoint ranges so no two concurrent
+ * The Worker's CPUs, handed out in disjoint ranges so no two concurrent Docker
  * Attempts share a core and every job's `nproc` is its own size (#80).
  */
 const cores = new CoreAllocator();
 
 /**
  * The vCPUs an executor takes out of *this* Worker's cores, or undefined when
- * it takes none of them. Docker containers and Firecracker microVMs both run
- * here; a Tart or Hyper-V Attempt runs a guest whose own provisioner owns the
- * host's capacity guard, and neither has a cpuset to be given.
+ * it takes none of them. Only a Docker container is pinned to its range. The
+ * host schedules a Firecracker guest's vCPUs over every CPU, so a range held
+ * for one kept nothing free; it refused guests the control plane had already
+ * admitted against the Worker's capacity and overcommit factor. A Tart or
+ * Hyper-V guest's own provisioner owns the host's capacity guard.
  */
 function coreBoundVcpus(executor: AttemptExecution["executor"], vcpus: number) {
-  return executor === "docker" || executor === "firecracker" ? vcpus : undefined;
+  return executor === "docker" ? vcpus : undefined;
 }
 
 function scheduleBenchmark(delayMs: number) {
@@ -396,10 +398,10 @@ async function runExperiment(item: Extract<WorkItem, { kind: "experiment" }>) {
     if (claimed === null) return;
     claimedByThisAgent = true;
     console.log(`Starting Experiment ${claimed.name} with ${claimed.profile}`);
-    // An Experiment takes the same capacity an Attempt does, by design, so it
-    // reserves cores on the same allocator. It gets no cpuset: its executor is
-    // Firecracker, whose guest has real vCPUs and an honest `nproc`.
-    exitCode = await withCores(cores, { key, vcpus: claimed.vcpus }, async () => {
+    // An Experiment runs in Firecracker, whose guest has real vCPUs and an honest
+    // `nproc`, so like a Firecracker Attempt it holds no range of cores.
+    const vcpus = coreBoundVcpus("firecracker", claimed.vcpus);
+    exitCode = await withCores(cores, { key, vcpus }, async () => {
       const child = spawnExperiment({ experimentId: item.id, ...claimed });
       running.set(key, child);
       try {
@@ -741,7 +743,7 @@ async function refreshProfiles() {
       const poolCapacityError = warmPoolCapacityError(
         profiles,
         maxSlots,
-        cpus().length,
+        cores.totalCores,
         Math.floor(totalmem() / 1024 / 1024),
       );
       const firecrackerPreflightCache = new Map<string, Promise<PreflightCallResult>>();
@@ -799,7 +801,7 @@ if (discoveredProfiles.some((profile) => profile.executor === "docker")) {
 const hostCapacity = await client.mutation(reportHostFacts, {
   token: config.machineToken,
   arch: arch(),
-  cpus: cpus().length,
+  cpus: cores.totalCores,
   memoryMiB: Math.floor(totalmem() / 1024 / 1024),
 });
 maxSlots = hostCapacity.maxSlots;

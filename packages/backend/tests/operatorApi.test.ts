@@ -295,6 +295,7 @@ describe("operator API reads", () => {
         online: true,
         lastHeartbeatAt: new Date(T0).toISOString(),
         slots: { max: 3, used: 1, policy: "auto", recommended: null },
+        overcommit: 1,
         readiness: [
           expect.objectContaining({
             profile: "erainfra-4vcpu-ubuntu-2404",

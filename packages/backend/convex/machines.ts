@@ -18,7 +18,7 @@ import { retireOffPinOnWorker } from "./pinnedAttempts";
 import { readinessStateValidator } from "./readinessStates";
 import schema from "./schema";
 import { startStallDetail } from "./startStall";
-import { largestServedProfileMemoryMiB } from "./workerPolicy";
+import { largestServedProfileMemoryMiB, isOvercommitFactor, MAX_OVERCOMMIT } from "./workerPolicy";
 
 const REGISTRATION_TOKEN_TTL_MS = 15 * 60 * 1_000;
 
@@ -255,6 +255,31 @@ export const setLabels = internalMutation({
       retiredRunners: retired.retired,
       requeuedAttempts: retired.requeued,
     };
+  },
+});
+
+/**
+ * Sets how far Firecracker guests may reserve past 90% of a Worker's CPUs and memory; 1 turns
+ * overcommit off. Lowering it stops new placements until running guests end; it stops no guest.
+ */
+export const setOvercommit = internalMutation({
+  args: { name: v.string(), factor: v.number() },
+  returns: v.object({ name: v.string(), overcommit: v.number() }),
+  handler: async (ctx, { name, factor }) => {
+    if (!isOvercommitFactor(factor)) {
+      throw new Error(
+        `The overcommit factor must be between 1 and ${MAX_OVERCOMMIT}, with at most two decimals`,
+      );
+    }
+    const machine = await ctx.db
+      .query("machines")
+      .withIndex("by_name", (q) => q.eq("name", name))
+      .unique();
+    if (machine === null) throw new Error("No Worker has that name");
+    await ctx.db.patch(machine._id, { overcommit: factor === 1 ? undefined : factor });
+    // A larger factor can make a queued Attempt placeable at once.
+    await ctx.scheduler.runAfter(0, internal.attemptScheduler.tryAssign, {});
+    return { name: machine.name, overcommit: factor };
   },
 });
 

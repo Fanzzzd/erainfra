@@ -611,7 +611,7 @@ async function prepareDocker(
     checks.push({ name, passed: false, detail });
     return { state: "failed", error: detail, ...dockerFacts(checks) };
   };
-  // Every Attempt is pinned to its own disjoint range of this Worker's CPUs, so
+  // Every Docker Attempt is pinned to its own disjoint range of this Worker's CPUs, so
   // a Profile wider than the Worker can never be given one and every Attempt
   // placed here would be refused at run time forever. Readiness is where a
   // static mismatch belongs, and it is proved first because it is the one check
@@ -1013,6 +1013,8 @@ export function warmPoolCapacityError(
     (total, profile) => total + (profile.warmPool ?? 0) * profile.memoryMiB,
     0,
   );
+  // Parked guests stay inside the plain 90%. A Worker's overcommit factor covers Attempts only: a
+  // parked guest holds its memory while no job runs in it.
   // Placement applies the envelope per Attempt, so the whole-host exception is earned by the
   // largest single guest, never by the pool's total.
   const usableCPUs = usableHostCapacity(
