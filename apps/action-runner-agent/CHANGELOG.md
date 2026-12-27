@@ -1,5 +1,13 @@
 # @erainfra/agent
 
+## 0.2.0-rc.30
+
+### Patch Changes
+
+- [#426](https://github.com/Fanzzzd/erainfra/pull/426) [`fe24995`](https://github.com/Fanzzzd/erainfra/commit/fe2499574641fc6d85ad7225cda85f93d903e625) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A Worker keeps taking jobs for a ready Profile while it checks that Profile again, and prepares a new Image Release at once when it is pinned during a check. On a Docker Worker, a readiness probe no longer holds cores an Attempt needs, and an Attempt ends when the docker client exits before it reads the job's configuration.
+
+- [#425](https://github.com/Fanzzzd/erainfra/pull/425) [`0cf673f`](https://github.com/Fanzzzd/erainfra/commit/0cf673fe17bc7ea53724dc22c0278112fa050c7f) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A Worker whose containerd stops answering no longer keeps taking jobs. The runtime waited without a limit for containerd to make a guest's root snapshot; it now gives up after 2 minutes and fails its `containerd-snapshotter` check until containerd answers. The Action Runner Agent checks readiness again as soon as a Firecracker Attempt fails, not at the next check up to 6 hours later. Independently, the control plane stops choosing a Worker on which Firecracker Attempts have been waiting or failing for more than 7 minutes with none started, so `/runs-on` answers the fallback, and stranded job recovery treats that Worker as gone. On 2026-12-26 a hung `dmsetup` stopped every start on ubuntu0 while the Worker still reported ready.
+
 ## 0.2.0-rc.29
 
 ### Patch Changes

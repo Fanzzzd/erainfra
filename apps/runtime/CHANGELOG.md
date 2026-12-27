@@ -1,5 +1,23 @@
 # @erainfra/runtime
 
+## 0.2.0-rc.30
+
+### Minor Changes
+
+- [#423](https://github.com/Fanzzzd/erainfra/pull/423) [`a308198`](https://github.com/Fanzzzd/erainfra/commit/a308198997b797d5f313d0855f57b142479499b7) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A newly provisioned Firecracker Worker boots guest kernel 6.1.188 instead of 6.1.141. It provides `/dev/fuse` and `/dev/net/tun`, so jobs can mount an AppImage or sshfs and open a VPN tunnel. An existing Worker keeps its old kernel until you drain it and run its host provisioner in full; `--update` does not change the guest kernel.
+
+### Patch Changes
+
+- [#428](https://github.com/Fanzzzd/erainfra/pull/428) [`10ca81d`](https://github.com/Fanzzzd/erainfra/commit/10ca81decdd775b2ad2f5f052e3384aa7707a8e4) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - Stopping a `turbo` or `go` process in the middle of a cache request no longer switches the job's build cache off for up to 30 seconds. The proxy in the guest took the dropped request for a cache service that is down. A client that waited more than a second still counts as a sign of a service that hangs.
+
+- [#427](https://github.com/Fanzzzd/erainfra/pull/427) [`1c6d6c8`](https://github.com/Fanzzzd/erainfra/commit/1c6d6c848353b1a82d3ee0ee208bb5a92da1f55b) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - An Experiment whose command a signal ended, such as the guest's out-of-memory killer, reports 128 plus the signal number (137 for SIGKILL). It used to end with exit code 1 and `Experiment returned an invalid exit code marker`. The fix is in the guest, so it needs an Image Release built from this version.
+
+- [#426](https://github.com/Fanzzzd/erainfra/pull/426) [`fe24995`](https://github.com/Fanzzzd/erainfra/commit/fe2499574641fc6d85ad7225cda85f93d903e625) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A guest that ends during another guest's preflight no longer fails that Attempt as leaked network state. A guest that is slow to stop no longer keeps its containerd lease, which held its disk space until the next recovery.
+
+- [#427](https://github.com/Fanzzzd/erainfra/pull/427) [`1c6d6c8`](https://github.com/Fanzzzd/erainfra/commit/1c6d6c848353b1a82d3ee0ee208bb5a92da1f55b) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - Test reports keep two tests apart when their names or suites share their first 512 bytes. They were counted as one test, so a real failure beside a pass showed as flaky. The ids of tests whose name and suite are both at most 512 bytes do not change. A longer one gets a new id once: its earlier rows stay under the old id until the 30-day retention removes them, and its flaky count starts again. The guest writes the report, so this needs an Image Release built from this version.
+
+- [#425](https://github.com/Fanzzzd/erainfra/pull/425) [`0cf673f`](https://github.com/Fanzzzd/erainfra/commit/0cf673fe17bc7ea53724dc22c0278112fa050c7f) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A Worker whose containerd stops answering no longer keeps taking jobs. The runtime waited without a limit for containerd to make a guest's root snapshot; it now gives up after 2 minutes and fails its `containerd-snapshotter` check until containerd answers. The Action Runner Agent checks readiness again as soon as a Firecracker Attempt fails, not at the next check up to 6 hours later. Independently, the control plane stops choosing a Worker on which Firecracker Attempts have been waiting or failing for more than 7 minutes with none started, so `/runs-on` answers the fallback, and stranded job recovery treats that Worker as gone. On 2026-12-26 a hung `dmsetup` stopped every start on ubuntu0 while the Worker still reported ready.
+
 ## 0.2.0-rc.29
 
 ### Patch Changes
