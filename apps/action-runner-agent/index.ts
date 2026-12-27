@@ -801,7 +801,6 @@ if (discoveredProfiles.some((profile) => profile.executor === "docker")) {
 const hostCapacity = await client.mutation(reportHostFacts, {
   token: config.machineToken,
   arch: arch(),
-  // The CPUs this process may run on, the same count the core allocator hands out.
   cpus: cores.totalCores,
   memoryMiB: Math.floor(totalmem() / 1024 / 1024),
 });

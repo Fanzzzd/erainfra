@@ -1115,22 +1115,34 @@ describe("readiness-gated Attempt scheduling", () => {
   });
 
   it.each([
-    ["the whole-host guest first", [8, 4]],
-    ["the smaller guest first", [4, 8]],
-  ])("never overcommits beside a guest that takes the whole host: %s", async (_name, sizes) => {
-    const t = convexTest(schema, modules);
-    const machineId = await addWorker(t, "alpha", 4);
-    await t.run((ctx) => ctx.db.patch(machineId, { cpus: 8, memoryMiB: 1024 * 1024 }));
-    await t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 2 });
-    const placements = await t.run(async (ctx) => {
-      const snapshot = await loadSchedulerSnapshot(ctx, Date.now());
-      return placeInOrder(
-        snapshot,
-        sizes.map((vcpus) => ({ work: { ...CONTRACT, vcpus, createdAt: Date.now() } })),
-      ).map((placement) => placement.machine !== undefined);
-    });
-    expect(placements).toEqual([true, false]);
-  });
+    ["CPUs, the whole-host guest first", [8, 4], [1024, 1024]],
+    ["CPUs, the smaller guest first", [4, 8], [1024, 1024]],
+    ["memory, the whole-host guest first", [1, 1], [8192, 4096]],
+    ["memory, the smaller guest first", [1, 1], [4096, 8192]],
+  ])(
+    "never overcommits beside a guest that takes the whole host: %s",
+    async (_name, vcpus, memoryMiB) => {
+      const t = convexTest(schema, modules);
+      const machineId = await addWorker(t, "alpha", 4);
+      await t.run((ctx) => ctx.db.patch(machineId, { cpus: 8, memoryMiB: 8192 }));
+      await t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 2 });
+      const placements = await t.run(async (ctx) => {
+        const snapshot = await loadSchedulerSnapshot(ctx, Date.now());
+        return placeInOrder(
+          snapshot,
+          vcpus.map((size, guest) => ({
+            work: {
+              ...CONTRACT,
+              vcpus: size,
+              memoryMiB: memoryMiB[guest],
+              createdAt: Date.now(),
+            },
+          })),
+        ).map((placement) => placement.machine !== undefined);
+      });
+      expect(placements).toEqual([true, false]);
+    },
+  );
 
   it("places nothing new, and stops nothing, when the factor drops below what guests hold", async () => {
     const t = convexTest(schema, modules);

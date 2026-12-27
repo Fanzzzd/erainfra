@@ -62,7 +62,7 @@ for value in "$RC_VCPUS" "$RC_MEMORY_MIB"; do
 done
 
 # The per-Attempt core range the Agent reserved, disjoint from every other
-# Attempt on this Worker. --cpus alone sets the CFS bandwidth quota and leaves
+# Docker Attempt on this Worker. --cpus alone sets the CFS bandwidth quota and leaves
 # the affinity mask covering the whole host, so nproc(1),
 # os.availableParallelism(), runtime.NumCPU() and Runtime.availableProcessors()
 # all report the host's core count and each build tool over-subscribes by the

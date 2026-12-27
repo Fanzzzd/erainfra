@@ -611,7 +611,7 @@ async function prepareDocker(
     checks.push({ name, passed: false, detail });
     return { state: "failed", error: detail, ...dockerFacts(checks) };
   };
-  // Every Attempt is pinned to its own disjoint range of this Worker's CPUs, so
+  // Every Docker Attempt is pinned to its own disjoint range of this Worker's CPUs, so
   // a Profile wider than the Worker can never be given one and every Attempt
   // placed here would be refused at run time forever. Readiness is where a
   // static mismatch belongs, and it is proved first because it is the one check

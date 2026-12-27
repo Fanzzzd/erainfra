@@ -31,9 +31,9 @@ For a Firecracker Profile, each Attempt gets:
   service per host.
 
 For a Docker Profile, each Attempt additionally gets **its own range of the Worker's CPUs**. The
-Agent reserves `vcpus` cores per Attempt, disjoint from every other Docker Attempt and
-Experiment running on that Worker, and passes them to `--cpuset-cpus` beside the `--cpus` quota. Without the cpuset the
-quota is invisible: `nproc`, `os.availableParallelism()`, `runtime.NumCPU()` and
+Agent reserves `vcpus` cores per Attempt, disjoint from every other Docker Attempt and Docker
+Experiment running on that Worker, and passes them to `--cpuset-cpus` beside the `--cpus` quota.
+Without the cpuset the quota is invisible: `nproc`, `os.availableParallelism()`, `runtime.NumCPU()` and
 `Runtime.availableProcessors()` all read the affinity mask through `sched_getaffinity(2)` and never
 the quota, so an 8-vCPU job on a 64-core Worker told every autosizing build tool it owned 64 cores
 and each one over-subscribed by 8x. Reservations are released on every teardown path, and a Worker
