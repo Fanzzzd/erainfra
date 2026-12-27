@@ -21,7 +21,7 @@ const NOT_USABLE = {
   outcome: "failed",
   reason: "Executor did not become usable within 45 minutes",
 };
-const REPLACED = { outcome: "cancelled", reason: "Idle Runner replaced after 6 hours" };
+const REPLACED = { outcome: "cancelled", reason: "Idle Runner replaced after 2 hours" };
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -36,6 +36,8 @@ async function retirementOf(options: {
   heldFor: number;
   /** How long ago the Worker uploaded a resource sample; undefined means never. */
   sampledAgo?: number;
+  /** What the guest sent over the network; a booted runner's traffic by default. */
+  sentBytes?: number;
   attempt?: Partial<Doc<"attempts">>;
   minRunners?: number;
 }) {
@@ -71,7 +73,7 @@ async function retirementOf(options: {
           cpuMaxMilli: [20],
           memBytes: [4096],
           netRxBytes: [0],
-          netTxBytes: [0],
+          netTxBytes: [options.sentBytes ?? 60_000],
           diskReadBytes: [0],
           diskWriteBytes: [0],
         },
@@ -91,18 +93,19 @@ async function retirementOf(options: {
   return attempt?.retirement;
 }
 
-it("keeps an idle Runner whose guest still reports resource samples", async () => {
-  expect(await retirementOf({ heldFor: 5 * HOUR, sampledAgo: 30_000 })).toBeUndefined();
+it("keeps an idle Runner whose booted guest still reports resource samples", async () => {
+  expect(await retirementOf({ heldFor: 2 * HOUR - MINUTE, sampledAgo: 30_000 })).toBeUndefined();
 });
 
-it("replaces an idle Runner after 6 hours, not as a failure", async () => {
-  expect(await retirementOf({ heldFor: 6 * HOUR + MINUTE, sampledAgo: 30_000 })).toMatchObject(
+it("replaces an idle Runner after 2 hours, not as a failure", async () => {
+  expect(await retirementOf({ heldFor: 2 * HOUR + MINUTE, sampledAgo: 30_000 })).toMatchObject(
     REPLACED,
   );
 });
 
 it.each([
   ["never reported a sample", {}],
+  ["is sampled but its guest never sent anything", { sampledAgo: 30_000, sentBytes: 0 }],
   ["stopped reporting samples", { sampledAgo: 10 * MINUTE }],
   [
     "runs an image its Profile no longer uses",

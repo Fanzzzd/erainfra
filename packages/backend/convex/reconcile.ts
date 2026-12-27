@@ -28,12 +28,15 @@ import { WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
 // job that is already starting.
 const ASSIGNMENT_STUCK_MS = 45 * 60_000;
 // Nothing reports a Runner as online before its first job, so an idle Runner kept by `minRunners`
-// looks like an executor that never became usable. Its Worker uploads resource samples only once
-// the guest has booted, every 30 seconds, so a recent upload tells the two apart. An idle Runner is
-// still replaced after IDLE_RUNNER_MAX_AGE_MS, which bounds how long a guest whose runner never came
-// online can hold a slot.
+// looks like an executor that never became usable. Its Worker uploads resource samples every 30
+// seconds, measured on the host, so they alone do not prove that the guest booted. Bytes the guest
+// sent do: a healthy idle Runner sent about 60 KiB in its first 10 minutes (ubuntu0, 2026-12-27),
+// and a guest stuck in its boot sends nothing.
 const METRICS_FRESH_MS = 5 * 60_000;
-const IDLE_RUNNER_MAX_AGE_MS = 6 * 60 * 60_000;
+const IDLE_RUNNER_MIN_SENT_BYTES = 16 * 1024;
+// The runtime ends every guest 6 hours after its boot, idle time included, so this limit leaves a
+// job that reaches an idle Runner at least 4 hours.
+const IDLE_RUNNER_MAX_AGE_MS = 2 * 60 * 60_000;
 const RUNNING_ABANDONED_MS = 10 * 60_000;
 const QUEUE_EXPIRED_MS = 24 * 60 * 60_000;
 const REGISTRATION_TOKEN_RETENTION_MS = 60 * 60_000;
@@ -173,7 +176,7 @@ export const run = internalMutation({
         heldFor > ASSIGNMENT_STUCK_MS;
       const idleRunner = overdue && (await isIdleRunner(ctx, attempt, now));
       if (idleRunner && heldFor > IDLE_RUNNER_MAX_AGE_MS && offlineFor <= WORKER_OFFLINE_AFTER_MS) {
-        await retireAttempt(ctx, attempt, "cancelled", "Idle Runner replaced after 6 hours");
+        await retireAttempt(ctx, attempt, "cancelled", "Idle Runner replaced after 2 hours");
         abandoned += 1;
         countActiveSlot(attempt.machineId);
         continue;
@@ -419,6 +422,7 @@ async function isIdleRunner(ctx: MutationCtx, attempt: Doc<"attempts">, now: num
     (profile?.minRunners ?? 0) > 0 &&
     profile?.imageRelease === attempt.imageRelease &&
     metrics !== null &&
+    (metrics.netTxBytes ?? 0) >= IDLE_RUNNER_MIN_SENT_BYTES &&
     now - metrics.updatedAt <= METRICS_FRESH_MS
   );
 }
