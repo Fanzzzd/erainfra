@@ -1,5 +1,11 @@
 # @erainfra/controller
 
+## 0.2.0-rc.30
+
+### Patch Changes
+
+- [#427](https://github.com/Fanzzzd/erainfra/pull/427) [`1c6d6c8`](https://github.com/Fanzzzd/erainfra/commit/1c6d6c848353b1a82d3ee0ee208bb5a92da1f55b) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - The controller finds a job's Runner in a workflow run with more than 100 jobs, so those jobs get their cache facts before JobStarted arrives too. A GitHub lookup shared by two jobs of one run no longer fails the second job when the first one's time limit ends; the second looks again within its own.
+
 ## 0.2.0-rc.29
 
 No changes in this release.
