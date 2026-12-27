@@ -345,6 +345,26 @@ EraInfra does not silently create or wipe a dedicated thin-pool device: selectin
 is an explicit operator storage decision, and the provisioner destroys only the devices you name.
 The official Fireactions installation guide remains a compatible reference for the same components.
 
+### Overcommit a Worker
+
+Guests may reserve 90% of a Worker's CPUs and memory. Most jobs use far less than their Profile, so
+a Worker can be full on paper while half its CPUs are idle. An admin can raise the limit per Worker:
+
+```bash
+cd packages/backend
+npx convex run --prod machines:setOvercommit '{"name":"worker-01","factor":1.4}'
+```
+
+The factor is between 1 and 2 and applies to CPUs and memory together. 1 turns it off, which is the
+default. It covers Firecracker guests only: a Docker Attempt owns its CPUs. The Worker's slot limit
+and each Profile's `maxRunners` still apply, so raise those as well.
+
+Choose the factor from measurements, not from the average alone. Add up `cpuP95Vcpus` and
+`memoryPeakBytes` of the guests that ran together in the busiest minutes, scale them by the factor,
+and leave room for the host's own processes. A guest keeps the memory it has touched until it ends.
+If the host runs out of memory, the kernel stops the largest process, which is normally a guest, and
+that job fails.
+
 ### Guest writeback
 
 A guest's root drive is a snapshot the runtime deletes when the Attempt ends, so the guest keeps

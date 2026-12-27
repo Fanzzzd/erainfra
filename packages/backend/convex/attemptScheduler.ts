@@ -13,7 +13,7 @@ import { carriesHostLabels } from "./hostLabels";
 import { hasSnapshotHeadroomForGuests, readinessAdmissionError } from "./isolation";
 import { READINESS_STATES } from "./readinessStates";
 import { isStartStalled } from "./startStall";
-import { usableHostCapacity, WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
+import { overcommitOf, usableHostCapacity, WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
 
 export const READINESS_STALE_AFTER_MS = 12 * 60 * 60_000;
 
@@ -413,14 +413,15 @@ export function placeInOrder<I extends { work: WorkContract }>(
           memoryMiB: 0,
           count: 0,
         };
+        const overcommit = overcommitOf(machine, work.executor);
         const usableVCPUs =
           machine.cpus === undefined
             ? Number.POSITIVE_INFINITY
-            : usableHostCapacity(machine.cpus, work.vcpus);
+            : usableHostCapacity(machine.cpus, work.vcpus, overcommit);
         const usableMemoryMiB =
           machine.memoryMiB === undefined
             ? Number.POSITIVE_INFINITY
-            : usableHostCapacity(machine.memoryMiB, work.memoryMiB);
+            : usableHostCapacity(machine.memoryMiB, work.memoryMiB, overcommit);
         const warmKey = `${machine._id}:${work.profile}`;
         const usesWarm = (idleWarmByMachineProfile.get(warmKey) ?? 0) > 0;
         const additionalVCPUs = usesWarm ? 0 : work.vcpus;

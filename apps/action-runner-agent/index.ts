@@ -188,12 +188,14 @@ const cores = new CoreAllocator();
 
 /**
  * The vCPUs an executor takes out of *this* Worker's cores, or undefined when
- * it takes none of them. Docker containers and Firecracker microVMs both run
- * here; a Tart or Hyper-V Attempt runs a guest whose own provisioner owns the
- * host's capacity guard, and neither has a cpuset to be given.
+ * it takes none of them. Only a Docker container is pinned to its range. The
+ * host schedules a Firecracker guest's vCPUs over every CPU, so a range held
+ * for one kept nothing free; it refused guests the control plane had already
+ * admitted against the Worker's capacity and overcommit factor. A Tart or
+ * Hyper-V guest's own provisioner owns the host's capacity guard.
  */
 function coreBoundVcpus(executor: AttemptExecution["executor"], vcpus: number) {
-  return executor === "docker" || executor === "firecracker" ? vcpus : undefined;
+  return executor === "docker" ? vcpus : undefined;
 }
 
 function scheduleBenchmark(delayMs: number) {
@@ -396,10 +398,10 @@ async function runExperiment(item: Extract<WorkItem, { kind: "experiment" }>) {
     if (claimed === null) return;
     claimedByThisAgent = true;
     console.log(`Starting Experiment ${claimed.name} with ${claimed.profile}`);
-    // An Experiment takes the same capacity an Attempt does, by design, so it
-    // reserves cores on the same allocator. It gets no cpuset: its executor is
-    // Firecracker, whose guest has real vCPUs and an honest `nproc`.
-    exitCode = await withCores(cores, { key, vcpus: claimed.vcpus }, async () => {
+    // An Experiment runs in Firecracker, whose guest has real vCPUs and an honest
+    // `nproc`, so like a Firecracker Attempt it holds no range of cores.
+    const vcpus = coreBoundVcpus("firecracker", claimed.vcpus);
+    exitCode = await withCores(cores, { key, vcpus }, async () => {
       const child = spawnExperiment({ experimentId: item.id, ...claimed });
       running.set(key, child);
       try {

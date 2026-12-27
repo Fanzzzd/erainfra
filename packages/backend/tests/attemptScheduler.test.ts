@@ -1088,6 +1088,31 @@ describe("readiness-gated Attempt scheduling", () => {
     ).toBeUndefined();
   });
 
+  it("places guests past the envelope up to the factor an admin set", async () => {
+    const t = convexTest(schema, modules);
+    const machineId = await addWorker(t, "alpha", 8);
+    // The envelope holds one guest; a factor of 2 holds two, never three.
+    await t.run((ctx) =>
+      ctx.db.patch(machineId, { cpus: CONTRACT.vcpus * 1.5, memoryMiB: CONTRACT.memoryMiB * 1.5 }),
+    );
+    for (const name of ["runner-a", "runner-b", "runner-c"]) await createAttempt(t, name);
+    const placed = async () =>
+      (await t.run((ctx) => ctx.db.query("attempts").collect())).filter(
+        (attempt) => attempt.machineId !== undefined,
+      ).length;
+    expect(await placed()).toBe(1);
+
+    await t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 2 });
+    await t.mutation(internal.attemptScheduler.tryAssign, {});
+    expect(await placed()).toBe(2);
+
+    await expect(
+      t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 2.5 }),
+    ).rejects.toThrow("between 1 and 2");
+    await t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 1 });
+    expect((await t.run((ctx) => ctx.db.get(machineId)))?.overcommit).toBeUndefined();
+  });
+
   it("does not overcommit the host resource envelope even when slots remain", async () => {
     const t = convexTest(schema, modules);
     const machineId = await addWorker(t, "small", 4);

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { usableHostCapacity } from "../convex/workerPolicy";
+import { overcommitOf, usableHostCapacity } from "../convex/workerPolicy";
 
 type HostEnvelopeCase = { name: string; hostTotal: number; guestSize: number; usable: number };
 
@@ -16,5 +16,20 @@ const shared = JSON.parse(
 describe("usableHostCapacity", () => {
   it.each(shared.cases)("$name", ({ hostTotal, guestSize, usable }) => {
     expect(usableHostCapacity(hostTotal, guestSize)).toBe(usable);
+  });
+  it("scales the 90% by the Worker's overcommit factor, rounded down", () => {
+    expect(usableHostCapacity(64, 4, 1.4)).toBe(80);
+  });
+
+  it("does not let a factor give one guest more than the host", () => {
+    expect(usableHostCapacity(8, 12, 1.5)).toBe(8);
+  });
+});
+
+describe("overcommitOf", () => {
+  it("applies the Worker's factor to Firecracker work only", () => {
+    expect(overcommitOf({ overcommit: 1.4 }, "firecracker")).toBe(1.4);
+    expect(overcommitOf({ overcommit: 1.4 }, "docker")).toBe(1);
+    expect(overcommitOf({}, "firecracker")).toBe(1);
   });
 });
