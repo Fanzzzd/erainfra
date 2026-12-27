@@ -73,10 +73,10 @@ func (s *Service) serveGitHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	authorization := r.Header.Get("Authorization")
-	served, tipsOnly := false, false
+	served, fetches, tipsOnly := false, false, false
 	if body, err := decodeBody(r.Header.Get("Content-Encoding"), raw); err == nil {
 		if request, err := parseRequest(body); err == nil && request.command == "fetch" && len(request.wants) > 0 {
-			tipsOnly = request.depth > 0 && request.depth < infiniteDepth
+			fetches, tipsOnly = true, request.depth > 0 && request.depth < infiniteDepth
 			if request.unsupported == "" {
 				served = s.serveFromMirror(w, r, repository, authorization, request, body)
 			} else {
@@ -87,7 +87,11 @@ func (s *Service) serveGitHub(w http.ResponseWriter, r *http.Request) {
 	if !served {
 		s.forward(w, r, bytes.NewReader(raw), int64(len(raw)))
 	}
-	s.maybeRefresh(repository, authorization, tipsOnly)
+	// Only a fetch says which kind of seed this job can use. The ref listing git
+	// sends first when it is given a branch name does not.
+	if fetches {
+		s.maybeRefresh(repository, authorization, tipsOnly)
+	}
 }
 
 // forward sends a request to GitHub with the given body.
