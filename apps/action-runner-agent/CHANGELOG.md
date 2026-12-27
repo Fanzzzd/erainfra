@@ -1,5 +1,11 @@
 # @erainfra/agent
 
+## 0.2.0-rc.31
+
+### Minor Changes
+
+- [#430](https://github.com/Fanzzzd/erainfra/pull/430) [`a1fe8da`](https://github.com/Fanzzzd/erainfra/commit/a1fe8dac8dbf4ad7145e7470532555b9d228b76f) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - An admin can let a Worker's Firecracker guests reserve more than 90% of its CPUs and memory with `machines:setOvercommit`. The default does not change. On ubuntu0, guests that reserved 53 or more vCPUs used 24 on average, and jobs then went to the slower hosted fallback. The Action Runner Agent no longer holds a CPU range for a Firecracker guest: the guest was never pinned to it, and an Attempt could fail with `CoreExhaustedError` after the control plane had placed it.
+
 ## 0.2.0-rc.30
 
 ### Patch Changes
