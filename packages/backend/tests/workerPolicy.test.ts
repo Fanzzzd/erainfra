@@ -17,8 +17,11 @@ describe("usableHostCapacity", () => {
   it.each(shared.cases)("$name", ({ hostTotal, guestSize, usable }) => {
     expect(usableHostCapacity(hostTotal, guestSize)).toBe(usable);
   });
+
   it("scales the 90% by the Worker's overcommit factor, rounded down", () => {
     expect(usableHostCapacity(64, 4, 1.4)).toBe(80);
+    // 126 exactly, but 125.99999999999999 in binary floating point.
+    expect(usableHostCapacity(100, 63, 1.4)).toBe(126);
   });
 
   it("does not let a factor give one guest more than the host", () => {

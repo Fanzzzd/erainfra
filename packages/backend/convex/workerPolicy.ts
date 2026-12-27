@@ -6,6 +6,9 @@ import { carriesHostLabels } from "./hostLabels";
 // cutoff for availability, scheduling, and reconciliation decisions.
 export const WORKER_OFFLINE_AFTER_MS = 2 * 60_000;
 
+/** 100 * 0.9 * 1.4 is 125.99999999999999 in binary; without the slack it would round down to 125. */
+const ROUNDING_SLACK = 1e-6;
+
 /**
  * How much of a Worker's measured CPUs or memory guests may reserve: 90%, rounded down, so the
  * host keeps room for its own processes. A guest that needs the whole host is measured against the
@@ -18,7 +21,9 @@ export const WORKER_OFFLINE_AFTER_MS = 2 * 60_000;
  * the largest guest that would run, so the order in which guests arrive does not matter.
  */
 export function usableHostCapacity(hostTotal: number, guestSize: number, overcommit = 1) {
-  return guestSize >= hostTotal ? hostTotal : Math.floor(hostTotal * 0.9 * overcommit);
+  return guestSize >= hostTotal
+    ? hostTotal
+    : Math.floor(hostTotal * 0.9 * overcommit + ROUNDING_SLACK);
 }
 
 /** The largest factor an admin may set. A factor of 2 already promises each CPU twice. */
