@@ -1100,12 +1100,18 @@ open for up to 90 seconds between them, so a job that runs several git commands 
 connections. That is a side effect, not a fix.
 
 The seed holds what the job that saved it could use. After a depth-limited checkout, the default of
-`actions/checkout`, it holds the tip of every branch and no history. After a `fetch-depth: 0`
-checkout it holds every branch and tag with whole history. The import runs `git index-pack` over the
-seed, so it takes time in proportion to that history: on ubuntu0 with four CPUs, a 141 MB seed took
-4.1 s to import, where the one commit a depth-1 checkout of the same repository needs is 11 MB. With a
-316 MB seed, the fetch step of eight concurrent checkouts took 5 to 14 s. A job that asks for whole history
-where the seed has none fetches it from GitHub directly.
+`actions/checkout`, it holds the tip of the default branch and no history; GitHub sends the difference
+between that commit and the one the job wants. After a `fetch-depth: 0` checkout it holds every branch
+and tag with whole history. A job that asks for whole history where the seed has none fetches it from
+GitHub directly.
+
+The checkout waits while `git index-pack` imports the seed, so a large seed makes every checkout slow.
+Measured on ubuntu0 with four CPUs, for one repository with 264 branches:
+
+| The seed holds                | Size    | Import |
+| ----------------------------- | ------- | ------ |
+| The tip of every branch       | 152 MiB | 3.0 s  |
+| The tip of the default branch | 59 MiB  | 1.0 s  |
 
 ### How it works
 

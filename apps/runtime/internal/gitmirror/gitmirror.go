@@ -21,10 +21,11 @@
 //
 // The mirror starts from a seed: a git bundle that the cache service keeps per
 // repository and ref scope, under the same rules as the job cache (ADR 0007).
-// It holds the tip of every branch when the job that saved it made a
-// depth-limited checkout, and branches and tags with whole history otherwise. When the job's seed is missing or
-// stale, the guest refreshes the mirror from GitHub with the credential the
-// job's own checkout presented, bundles it and saves it for later jobs.
+// It holds the tip of the default branch when the job that saved it made a
+// depth-limited checkout, and branches and tags with whole history otherwise.
+// When the job's seed is missing or stale, the guest refreshes the mirror from
+// GitHub with the credential the job's own checkout presented, bundles it and
+// saves it for later jobs.
 //
 // Every failure falls back to GitHub. A cache service that does not answer, a
 // seed that does not import, an object GitHub will not give the mirror, an

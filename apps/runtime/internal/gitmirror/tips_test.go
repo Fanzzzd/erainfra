@@ -36,9 +36,26 @@ func seedRefs(t *testing.T, o *origin, seed []byte) string {
 	return runGit(t, o.env, o.bare, "bundle", "list-heads", path)
 }
 
+// everyTipBundle is a seed as it was saved before it held one branch only.
+func (o *origin) everyTipBundle(t *testing.T) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tips.bundle")
+	runGit(t, o.env, dir, "init", "--quiet", "--bare", "mirror")
+	mirror := filepath.Join(dir, "mirror")
+	runGit(t, o.env, mirror, "fetch", "--quiet", "--no-tags", "--depth=1", "file://"+o.bare, "+refs/heads/*:"+tipsPrefix+"*")
+	runGit(t, o.env, mirror, "bundle", "create", "--quiet", path, "--glob="+tipsPrefix+"*")
+	bundle, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bundle
+}
+
 // Importing a seed takes time in proportion to its history, and a depth-1
-// checkout uses none of it. So the seed such a job saves holds branch tips
-// only, whether it starts cold or replaces an old seed with whole history.
+// checkout uses none of it. So the seed such a job saves holds the tip of the
+// default branch and nothing else, whether it starts cold or replaces an old
+// seed with whole history or with the tip of every branch.
 func TestADepthLimitedJobSavesASeedWithoutHistory(t *testing.T) {
 	gitPath := requireGit(t)
 	fake := newFakeGitHub(t, gitPath)
@@ -46,10 +63,12 @@ func TestADepthLimitedJobSavesASeedWithoutHistory(t *testing.T) {
 	sha := rewrittenHistory(repo)
 	runGit(t, repo.env, repo.work, "push", "--quiet", "origin", "HEAD~3:refs/heads/older")
 	whole := repo.seedBundle()
+	everyTip := repo.everyTipBundle(t)
 
 	for name, seeds := range map[string]*memorySeeds{
-		"cold":     {repository: "acme/app", writable: true},
-		"old seed": {repository: "acme/app", writable: true, seed: whole, created: time.Now().Add(-48 * time.Hour)},
+		"cold":      {repository: "acme/app", writable: true},
+		"old seed":  {repository: "acme/app", writable: true, seed: whole, created: time.Now().Add(-48 * time.Hour)},
+		"every tip": {repository: "acme/app", writable: true, seed: everyTip, created: time.Now().Add(-48 * time.Hour)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := startGuest(t, fake, seeds)
@@ -64,14 +83,12 @@ func TestADepthLimitedJobSavesASeedWithoutHistory(t *testing.T) {
 			if saves != 1 {
 				t.Fatalf("saved %d seeds, want one", saves)
 			}
-			// Two branch tips of the eight commits.
-			if len(seed) > len(whole)/3 {
+			// One of the eight commits.
+			if len(seed) > len(whole)/6 {
 				t.Fatalf("the seed is %d bytes against %d with whole history", len(seed), len(whole))
 			}
-			refs := seedRefs(t, repo, seed)
-			if !strings.Contains(refs, tipsPrefix+"main") || !strings.Contains(refs, tipsPrefix+"older") ||
-				strings.Contains(refs, "refs/heads/") {
-				t.Fatalf("the seed names %q, want the tips of both branches", refs)
+			if refs := seedRefs(t, repo, seed); refs != sha+" "+defaultTip {
+				t.Fatalf("the seed names %q, want only the default branch's tip", refs)
 			}
 		})
 	}
@@ -155,8 +172,8 @@ func TestAFetchByBranchNameSavesASeedWithoutHistory(t *testing.T) {
 	g.finish(t)
 
 	seed, _, saves := seeds.snapshot()
-	if refs := seedRefs(t, repo, seed); saves != 1 || !strings.Contains(refs, tipsPrefix+"main") {
-		t.Fatalf("saved %d seeds, the last naming %q; want one with branch tips", saves, refs)
+	if refs := seedRefs(t, repo, seed); saves != 1 || !strings.Contains(refs, defaultTip) {
+		t.Fatalf("saved %d seeds, the last naming %q; want one with a branch tip", saves, refs)
 	}
 }
 
