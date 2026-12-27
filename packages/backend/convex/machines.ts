@@ -18,7 +18,7 @@ import { retireOffPinOnWorker } from "./pinnedAttempts";
 import { readinessStateValidator } from "./readinessStates";
 import schema from "./schema";
 import { startStallDetail } from "./startStall";
-import { largestServedProfileMemoryMiB, MAX_OVERCOMMIT } from "./workerPolicy";
+import { largestServedProfileMemoryMiB, isOvercommitFactor, MAX_OVERCOMMIT } from "./workerPolicy";
 
 const REGISTRATION_TOKEN_TTL_MS = 15 * 60 * 1_000;
 
@@ -266,8 +266,10 @@ export const setOvercommit = internalMutation({
   args: { name: v.string(), factor: v.number() },
   returns: v.object({ name: v.string(), overcommit: v.number() }),
   handler: async (ctx, { name, factor }) => {
-    if (!(factor >= 1 && factor <= MAX_OVERCOMMIT)) {
-      throw new Error(`The overcommit factor must be between 1 and ${MAX_OVERCOMMIT}`);
+    if (!isOvercommitFactor(factor)) {
+      throw new Error(
+        `The overcommit factor must be between 1 and ${MAX_OVERCOMMIT}, with at most two decimals`,
+      );
     }
     const machine = await ctx.db
       .query("machines")

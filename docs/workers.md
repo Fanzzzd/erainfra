@@ -355,7 +355,7 @@ cd packages/backend
 npx convex run --prod machines:setOvercommit '{"name":"worker-01","factor":1.4}'
 ```
 
-The factor is between 1 and 2 and applies to CPUs and memory together. 1 turns it off, which is the
+The factor is between 1 and 2, with at most two decimals, and applies to CPUs and memory together. 1 turns it off, which is the
 default. It covers Firecracker guests only: a Docker Attempt is placed as if the factor were 1. On a
 Worker that serves both, overcommitted guests compete for the CPUs of its Docker Attempts. A guest
 that takes the whole host still runs alone, and warm pools must fit the plain 90%. The Worker's slot

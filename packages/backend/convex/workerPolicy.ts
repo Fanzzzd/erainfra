@@ -6,9 +6,6 @@ import { carriesHostLabels } from "./hostLabels";
 // cutoff for availability, scheduling, and reconciliation decisions.
 export const WORKER_OFFLINE_AFTER_MS = 2 * 60_000;
 
-/** 100 * 0.9 * 1.4 is 125.99999999999999 in binary; without the slack it would round down to 125. */
-const ROUNDING_SLACK = 1e-6;
-
 /**
  * How much of a Worker's measured CPUs or memory guests may reserve: 90%, rounded down, so the
  * host keeps room for its own processes. A guest that needs the whole host is measured against the
@@ -18,16 +15,23 @@ const ROUNDING_SLACK = 1e-6;
  *
  * `overcommit` is the Worker's factor (overcommitOf). It scales the 90% and never the whole-host
  * exception: a guest that takes the whole host shares it with nobody. Placement therefore passes
- * the largest guest that would run, so the order in which guests arrive does not matter.
+ * the largest guest that would run, so the order in which guests arrive does not matter. The factor
+ * has at most two decimals, so the limit is computed in whole hundredths: in binary,
+ * 100 * 0.9 * 1.4 falls just short of 126.
  */
 export function usableHostCapacity(hostTotal: number, guestSize: number, overcommit = 1) {
   return guestSize >= hostTotal
     ? hostTotal
-    : Math.floor(hostTotal * 0.9 * overcommit + ROUNDING_SLACK);
+    : Math.floor((hostTotal * 9 * Math.round(overcommit * 100)) / 1000);
 }
 
 /** The largest factor an admin may set. A factor of 2 already promises each CPU twice. */
 export const MAX_OVERCOMMIT = 2;
+
+/** Whether an admin may set this factor: 1 to MAX_OVERCOMMIT, with at most two decimals. */
+export function isOvercommitFactor(factor: number) {
+  return factor >= 1 && factor <= MAX_OVERCOMMIT && Math.round(factor * 100) / 100 === factor;
+}
 
 /**
  * How far one Attempt or Experiment may reserve past the Worker's 90%. Only a Firecracker guest
