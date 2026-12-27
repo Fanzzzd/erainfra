@@ -100,9 +100,9 @@ func DefaultConfig() Config {
 		// per-Attempt snapshot that nothing reads after the VM ends, so
 		// durability across a crash buys nothing, and each small write it saves
 		// also saves a 64 KiB copy-on-write or zeroing write in the host's thin
-		// pool. noauto_da_alloc is ours: without it ext4 writes a file to disk as
-		// soon as it is renamed over or truncated, which lazy writeback cannot
-		// hold back. In a checkout, cache restore and pnpm install on ubuntu0 it
+		// pool. noauto_da_alloc is ours: without it ext4 flushes a file that
+		// replaces another by rename, or is rewritten after a truncate, which
+		// lazy writeback cannot hold back. In a checkout, cache restore and pnpm install on ubuntu0 it
 		// cut the guest's writes from 96 to 32 MiB. rootflags carries ext4 options only: a VFS flag such as noatime
 		// makes ext4 refuse the mount and the guest kernel panics.
 		// images/ubuntu-24.04-js/boot-test.sh reads this line, so keep the value
