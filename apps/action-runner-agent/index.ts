@@ -1,5 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
-import { arch, cpus, tmpdir, totalmem } from "node:os";
+import { arch, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 
 import { ConvexClient } from "convex/browser";
@@ -181,7 +181,7 @@ let coreReconcileTimer: ReturnType<typeof setTimeout> | undefined;
 const metricsFlushes = new Set<Promise<void>>();
 
 /**
- * The Worker's CPUs, handed out in disjoint ranges so no two concurrent
+ * The Worker's CPUs, handed out in disjoint ranges so no two concurrent Docker
  * Attempts share a core and every job's `nproc` is its own size (#80).
  */
 const cores = new CoreAllocator();
@@ -743,7 +743,7 @@ async function refreshProfiles() {
       const poolCapacityError = warmPoolCapacityError(
         profiles,
         maxSlots,
-        cpus().length,
+        cores.totalCores,
         Math.floor(totalmem() / 1024 / 1024),
       );
       const firecrackerPreflightCache = new Map<string, Promise<PreflightCallResult>>();
@@ -801,7 +801,8 @@ if (discoveredProfiles.some((profile) => profile.executor === "docker")) {
 const hostCapacity = await client.mutation(reportHostFacts, {
   token: config.machineToken,
   arch: arch(),
-  cpus: cpus().length,
+  // The CPUs this process may run on, the same count the core allocator hands out.
+  cpus: cores.totalCores,
   memoryMiB: Math.floor(totalmem() / 1024 / 1024),
 });
 maxSlots = hostCapacity.maxSlots;

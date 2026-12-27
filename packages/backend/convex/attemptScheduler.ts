@@ -76,7 +76,42 @@ type WorkContract = {
   createdAt: number;
 };
 
-type Reservation = { vcpus: number; memoryMiB: number; count: number };
+/**
+ * What a Worker's guests hold. The largest guest is kept beside the totals because one that takes
+ * the whole host leaves nothing to overcommit, whichever order the guests arrived in.
+ */
+type Reservation = {
+  vcpus: number;
+  memoryMiB: number;
+  count: number;
+  largestVcpus: number;
+  largestMemoryMiB: number;
+};
+
+const NOTHING_RESERVED: Readonly<Reservation> = {
+  vcpus: 0,
+  memoryMiB: 0,
+  count: 0,
+  largestVcpus: 0,
+  largestMemoryMiB: 0,
+};
+
+/** Adds `count` guests of one size to a Worker's reservation. */
+function reserveGuests(
+  reservedByMachine: Map<string, Reservation>,
+  machineId: string,
+  guest: { vcpus: number; memoryMiB: number },
+  count = 1,
+) {
+  const reserved = reservedByMachine.get(machineId) ?? NOTHING_RESERVED;
+  reservedByMachine.set(machineId, {
+    vcpus: reserved.vcpus + count * guest.vcpus,
+    memoryMiB: reserved.memoryMiB + count * guest.memoryMiB,
+    count: reserved.count + count,
+    largestVcpus: Math.max(reserved.largestVcpus, guest.vcpus),
+    largestMemoryMiB: Math.max(reserved.largestMemoryMiB, guest.memoryMiB),
+  });
+}
 
 /**
  * Everything placement reads, loaded once. `tryAssign` places real work from it; the capacity
@@ -305,15 +340,7 @@ export async function loadSchedulerSnapshot(
     ) {
       continue;
     }
-    const reserved = reservedByMachine.get(work.machineId) ?? {
-      vcpus: 0,
-      memoryMiB: 0,
-      count: 0,
-    };
-    reserved.vcpus += work.vcpus;
-    reserved.memoryMiB += work.memoryMiB;
-    reserved.count += 1;
-    reservedByMachine.set(work.machineId, reserved);
+    reserveGuests(reservedByMachine, work.machineId, work);
     const key = `${work.machineId}:${work.profile}`;
     activeByMachineProfile.set(key, (activeByMachineProfile.get(key) ?? 0) + 1);
   }
@@ -334,15 +361,7 @@ export async function loadSchedulerSnapshot(
     const idle = Math.max(0, target - (activeByMachineProfile.get(key) ?? 0));
     if (idle === 0) continue;
     idleWarmByMachineProfile.set(key, idle);
-    const reserved = reservedByMachine.get(readiness.machineId) ?? {
-      vcpus: 0,
-      memoryMiB: 0,
-      count: 0,
-    };
-    reserved.vcpus += idle * profile.vcpus;
-    reserved.memoryMiB += idle * profile.memoryMiB;
-    reserved.count += idle;
-    reservedByMachine.set(readiness.machineId, reserved);
+    reserveGuests(reservedByMachine, readiness.machineId, profile, idle);
   }
   return {
     now,
@@ -408,20 +427,24 @@ export function placeInOrder<I extends { work: WorkContract }>(
         ),
       )
       .map(({ readiness, machine }) => {
-        const reserved = reservedByMachine.get(machine._id) ?? {
-          vcpus: 0,
-          memoryMiB: 0,
-          count: 0,
-        };
+        const reserved = reservedByMachine.get(machine._id) ?? NOTHING_RESERVED;
         const overcommit = overcommitOf(machine, work.executor);
         const usableVCPUs =
           machine.cpus === undefined
             ? Number.POSITIVE_INFINITY
-            : usableHostCapacity(machine.cpus, work.vcpus, overcommit);
+            : usableHostCapacity(
+                machine.cpus,
+                Math.max(work.vcpus, reserved.largestVcpus),
+                overcommit,
+              );
         const usableMemoryMiB =
           machine.memoryMiB === undefined
             ? Number.POSITIVE_INFINITY
-            : usableHostCapacity(machine.memoryMiB, work.memoryMiB, overcommit);
+            : usableHostCapacity(
+                machine.memoryMiB,
+                Math.max(work.memoryMiB, reserved.largestMemoryMiB),
+                overcommit,
+              );
         const warmKey = `${machine._id}:${work.profile}`;
         const usesWarm = (idleWarmByMachineProfile.get(warmKey) ?? 0) > 0;
         const additionalVCPUs = usesWarm ? 0 : work.vcpus;
@@ -467,20 +490,12 @@ export function placeInOrder<I extends { work: WorkContract }>(
       `eligible=${candidates.length}`;
 
     usedSlotsByMachine.set(machine._id, (usedSlotsByMachine.get(machine._id) ?? 0) + 1);
-    const reserved = reservedByMachine.get(machine._id) ?? {
-      vcpus: 0,
-      memoryMiB: 0,
-      count: 0,
-    };
     const warmKey = `${machine._id}:${work.profile}`;
     if (usesWarm) {
       idleWarmByMachineProfile.set(warmKey, (idleWarmByMachineProfile.get(warmKey) ?? 1) - 1);
     } else {
-      reserved.vcpus += work.vcpus;
-      reserved.memoryMiB += work.memoryMiB;
-      reserved.count += 1;
+      reserveGuests(reservedByMachine, machine._id, work);
     }
-    reservedByMachine.set(machine._id, reserved);
     return { item, machine, selectionReason };
   });
 }

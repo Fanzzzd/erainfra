@@ -14,7 +14,8 @@ export const WORKER_OFFLINE_AFTER_MS = 2 * 60_000;
  * the Action Runner Agent's warm-pool check runs the same cases (apps/action-runner-agent/readiness.ts).
  *
  * `overcommit` is the Worker's factor (overcommitOf). It scales the 90% and never the whole-host
- * exception: one guest cannot be larger than the host.
+ * exception: a guest that takes the whole host shares it with nobody. Placement therefore passes
+ * the largest guest that would run, so the order in which guests arrive does not matter.
  */
 export function usableHostCapacity(hostTotal: number, guestSize: number, overcommit = 1) {
   return guestSize >= hostTotal ? hostTotal : Math.floor(hostTotal * 0.9 * overcommit);
