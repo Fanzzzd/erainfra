@@ -2,7 +2,7 @@ import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
-import { internalMutation } from "./_generated/server";
+import { internalMutation, type MutationCtx } from "./_generated/server";
 import { backfillAttemptCountBucketsBatch, queryExpiredAttemptCountBuckets } from "./attemptCounts";
 import {
   finishRetirement,
@@ -27,6 +27,13 @@ import { WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
 // minutes, and tearing that down mid-flight provisions a second runner for a
 // job that is already starting.
 const ASSIGNMENT_STUCK_MS = 45 * 60_000;
+// Nothing reports a Runner as online before its first job, so an idle Runner kept by `minRunners`
+// looks like an executor that never became usable. Its Worker uploads resource samples only once
+// the guest has booted, every 30 seconds, so a recent upload tells the two apart. An idle Runner is
+// still replaced after IDLE_RUNNER_MAX_AGE_MS, which bounds how long a guest whose runner never came
+// online can hold a slot.
+const METRICS_FRESH_MS = 5 * 60_000;
+const IDLE_RUNNER_MAX_AGE_MS = 6 * 60 * 60_000;
 const RUNNING_ABANDONED_MS = 10 * 60_000;
 const QUEUE_EXPIRED_MS = 24 * 60 * 60_000;
 const REGISTRATION_TOKEN_RETENTION_MS = 60 * 60_000;
@@ -160,9 +167,18 @@ export const run = internalMutation({
         countActiveSlot(attempt.machineId);
         continue;
       }
-      const stuckPreparing =
+      const heldFor = now - (attempt.claimedAt ?? attempt.createdAt);
+      const overdue =
         (attempt.state === "preparing" || attempt.state === "ready") &&
-        now - (attempt.claimedAt ?? attempt.createdAt) > ASSIGNMENT_STUCK_MS;
+        heldFor > ASSIGNMENT_STUCK_MS;
+      const idleRunner = overdue && (await isIdleRunner(ctx, attempt, now));
+      if (idleRunner && heldFor > IDLE_RUNNER_MAX_AGE_MS && offlineFor <= WORKER_OFFLINE_AFTER_MS) {
+        await retireAttempt(ctx, attempt, "cancelled", "Idle Runner replaced after 6 hours");
+        abandoned += 1;
+        countActiveSlot(attempt.machineId);
+        continue;
+      }
+      const stuckPreparing = overdue && !idleRunner;
       const abandonedRunning = attempt.state === "running" && offlineFor > RUNNING_ABANDONED_MS;
       if (
         ((attempt.state === "preparing" || attempt.state === "ready") &&
@@ -383,3 +399,26 @@ export const run = internalMutation({
     return { requeued, abandoned, expired, slotsRepaired };
   },
 });
+
+/**
+ * Whether an Attempt without a job is a booted guest of its Profile's current image. One on an
+ * older image keeps the 45-minute limit, so idle Runners pick up a new image within that time.
+ */
+async function isIdleRunner(ctx: MutationCtx, attempt: Doc<"attempts">, now: number) {
+  const [profile, metrics] = await Promise.all([
+    ctx.db
+      .query("profiles")
+      .withIndex("by_name", (query) => query.eq("name", attempt.profile))
+      .unique(),
+    ctx.db
+      .query("attemptMetricSummaries")
+      .withIndex("by_attempt", (query) => query.eq("attemptId", attempt._id))
+      .unique(),
+  ]);
+  return (
+    (profile?.minRunners ?? 0) > 0 &&
+    profile?.imageRelease === attempt.imageRelease &&
+    metrics !== null &&
+    now - metrics.updatedAt <= METRICS_FRESH_MS
+  );
+}

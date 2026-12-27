@@ -31,7 +31,7 @@ import { WORKER_OFFLINE_AFTER_MS } from "./workerPolicy";
  * Every retirement is called off when its reason goes away:
  *
  * - Scale-down (`cancelAttempt`), lost host label (`pinnedAttempts.ts`), and the reconciler's
- *   silent Worker or executor not usable within 45 minutes retire an idle (`preparing` or
+ *   silent Worker, executor not usable within 45 minutes or idle Runner after 6 hours retire an idle (`preparing` or
  *   `ready`) Attempt. A JobStarted calls it off (`keepForJob`): GitHub gave the Runner a job.
  *   An idle Runner whose Worker reports again stays retiring. It has no job, its controller has
  *   already created a replacement, and ending it costs nothing.
