@@ -1065,7 +1065,7 @@ over allowed egress.
 
 With `RC_GIT_MIRROR=on` on a Worker, a Firecracker job's checkout of its own repository fetches from
 GitHub only the objects the repository's seed lacks. The seed is a git bundle of the repository's
-branches and tags that an earlier job saved in this cache service. Workflows keep a stock
+branches that an earlier job saved in this cache service. Workflows keep a stock
 `actions/checkout@v4`; nothing in them changes. This is the equivalent of Blacksmith's
 `useblacksmith/checkout` and its colocated git proxy, built so that nothing survives on the Worker
 (ADR 0002) and the seed is scoped exactly like a cache entry (ADR 0007).
@@ -1098,6 +1098,14 @@ contacts GitHub, because the commit being checked out may be newer than any seed
 share one connection to github.com across all of git's requests that pass through the proxy, kept
 open for up to 90 seconds between them, so a job that runs several git commands opens fewer new
 connections. That is a side effect, not a fix.
+
+The seed holds what the job that saved it could use. After a depth-limited checkout, the default of
+`actions/checkout`, it holds the tip of every branch and no history. After a `fetch-depth: 0`
+checkout it holds every branch and tag with whole history. The import runs `git index-pack` over the
+seed, so it takes time in proportion to that history: on ubuntu0 with four CPUs, a 141 MB seed took
+4.1 s to import, where the one commit a depth-1 checkout of the same repository needs is 11 MB. With a
+316 MB seed, the fetch step of eight concurrent checkouts took 5 to 14 s. A job that asks for whole history
+where the seed has none fetches it from GitHub directly.
 
 ### How it works
 
@@ -1143,7 +1151,7 @@ connections. That is a side effect, not a fix.
    guest journal names each kind once: `git mirror: fetches of <repo> that send "<line>" go to
    GitHub directly`.
 5. After the job's first fetch of its repository, if the job may write the cache and its seed is
-   missing or older than a day, the guest fetches the repository's branches and tags into the mirror
+   missing or older than a day, the guest fetches a new seed into the mirror
    with the credential that fetch presented, bundles them and saves the bundle with
    `PUT /_erainfra-git-seed/v1`. After the runner exits, the guest waits up to two minutes for a save
    already under way before the VM resets. The job's result is already reported by then.
@@ -1235,12 +1243,12 @@ cache list --repo owner/name --prefix erainfra-git-seed/ --format table
 
 ### Costs and limits
 
-A seed is the size of the repository's branches and tags packed, and it counts against the
+A seed is the size of what it holds, packed (see [What it saves](#what-it-saves)), and it counts against the
 repository's quota (§4) like any entry. Each ref scope keeps one seed: a new one replaces the older
 ones in its scope. A job saves into its own ref's scope, so a pull request whose base branch has no
 seed, or only one older than a day, saves one under `refs/pull/<n>/merge` that only that pull
 request reads; a daily push to the default branch keeps that from happening. A job that finds no
-seed fetches the repository's full branches and tags in the background once, which competes with
+seed fetches one from GitHub in the background once, which competes with
 the job for the uplink; on a large repository the first job pays that cost so later ones do not.
 
 A seed larger than `ERAINFRA_CACHE_MAX_ENTRY_BYTES` is refused, and the job keeps checking out from
