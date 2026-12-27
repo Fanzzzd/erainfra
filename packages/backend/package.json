@@ -1,6 +1,6 @@
 {
   "name": "@erainfra/backend",
-  "version": "0.2.0-rc.29",
+  "version": "0.2.0-rc.30",
   "private": true,
   "type": "module",
   "exports": {

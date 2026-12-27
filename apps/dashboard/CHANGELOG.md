@@ -1,5 +1,12 @@
 # @erainfra/dashboard
 
+## 0.2.0-rc.30
+
+### Patch Changes
+
+- Updated dependencies [[`9573b6c`](https://github.com/Fanzzzd/erainfra/commit/9573b6cfb9c8af70182275b2eda3dcbbd963ad2c), [`a308198`](https://github.com/Fanzzzd/erainfra/commit/a308198997b797d5f313d0855f57b142479499b7), [`1c6d6c8`](https://github.com/Fanzzzd/erainfra/commit/1c6d6c848353b1a82d3ee0ee208bb5a92da1f55b), [`4434ff1`](https://github.com/Fanzzzd/erainfra/commit/4434ff1445b431b6d3b2cec65b936caf0482eb34), [`fe24995`](https://github.com/Fanzzzd/erainfra/commit/fe2499574641fc6d85ad7225cda85f93d903e625), [`0cf673f`](https://github.com/Fanzzzd/erainfra/commit/0cf673fe17bc7ea53724dc22c0278112fa050c7f), [`9470a4b`](https://github.com/Fanzzzd/erainfra/commit/9470a4b43b26c2f935cea6e8e1a9c5a123bee231)]:
+  - @erainfra/backend@0.2.0-rc.30
+
 ## 0.2.0-rc.29
 
 ### Patch Changes

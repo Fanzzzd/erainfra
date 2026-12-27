@@ -1,5 +1,25 @@
 # @erainfra/backend
 
+## 0.2.0-rc.30
+
+### Minor Changes
+
+- [#423](https://github.com/Fanzzzd/erainfra/pull/423) [`a308198`](https://github.com/Fanzzzd/erainfra/commit/a308198997b797d5f313d0855f57b142479499b7) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A newly provisioned Firecracker Worker boots guest kernel 6.1.188 instead of 6.1.141. It provides `/dev/fuse` and `/dev/net/tun`, so jobs can mount an AppImage or sshfs and open a VPN tunnel. An existing Worker keeps its old kernel until you drain it and run its host provisioner in full; `--update` does not change the guest kernel.
+
+### Patch Changes
+
+- [#429](https://github.com/Fanzzzd/erainfra/pull/429) [`9573b6c`](https://github.com/Fanzzzd/erainfra/commit/9573b6cfb9c8af70182275b2eda3dcbbd963ad2c) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - On a Firecracker Worker, a udev confirmation that gets lost no longer blocks every later job start. `dmsetup` waited for it without a limit. A timer now ends such a wait once it saw no activity for a minute and logs it (`journalctl -t runner-center-udev-wait`). Rerun the full provisioner to install it on an existing Worker.
+
+- [#427](https://github.com/Fanzzzd/erainfra/pull/427) [`1c6d6c8`](https://github.com/Fanzzzd/erainfra/commit/1c6d6c848353b1a82d3ee0ee208bb5a92da1f55b) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A job that ends before GitHub's JobStarted message arrives (7 to 38 seconds after it starts) keeps its repository, run link, name and duration. The control plane used to ignore the message once the executor had exited. An Attempt whose job GitHub reports as succeeded no longer shows an error or a failure cause, such as `Executor exited with code 1`; other results keep theirs.
+
+- [#420](https://github.com/Fanzzzd/erainfra/pull/420) [`4434ff1`](https://github.com/Fanzzzd/erainfra/commit/4434ff1445b431b6d3b2cec65b936caf0482eb34) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - `/runs-on` no longer sends jobs to the fallback because a Worker is over its start budget when that Worker holds a start for at most 30 seconds. The rule dates from a 120-second hold; ubuntu0 now holds for 20 seconds, and a hosted run costs minutes more than that. Of 1,500 answers from 2026-12-08 to 2026-12-25, 179 were `over-start-budget`. A Worker with the default 120-second hold is routed around as before.
+
+- [#426](https://github.com/Fanzzzd/erainfra/pull/426) [`fe24995`](https://github.com/Fanzzzd/erainfra/commit/fe2499574641fc6d85ad7225cda85f93d903e625) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - Stranded job recovery handles the longest-waiting jobs first, over all Profiles, and stops at 50 jobs a minute. It used to look at the 50 oldest waiting jobs only, so the backlog of a Profile with a ready Worker could hide the stranded jobs of another Profile.
+
+- [#425](https://github.com/Fanzzzd/erainfra/pull/425) [`0cf673f`](https://github.com/Fanzzzd/erainfra/commit/0cf673fe17bc7ea53724dc22c0278112fa050c7f) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A Worker whose containerd stops answering no longer keeps taking jobs. The runtime waited without a limit for containerd to make a guest's root snapshot; it now gives up after 2 minutes and fails its `containerd-snapshotter` check until containerd answers. The Action Runner Agent checks readiness again as soon as a Firecracker Attempt fails, not at the next check up to 6 hours later. Independently, the control plane stops choosing a Worker on which Firecracker Attempts have been waiting or failing for more than 7 minutes with none started, so `/runs-on` answers the fallback, and stranded job recovery treats that Worker as gone. On 2026-12-26 a hung `dmsetup` stopped every start on ubuntu0 while the Worker still reported ready.
+
+- [#421](https://github.com/Fanzzzd/erainfra/pull/421) [`9470a4b`](https://github.com/Fanzzzd/erainfra/commit/9470a4b43b26c2f935cea6e8e1a9c5a123bee231) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - The dashboard's Workers page works again for a Worker that reports a start budget. Since such a Worker's first heartbeat, `machines.list` failed its own return check on the `startBudget` field, so the page showed an error. The check now takes its fields from the schema.
+
 ## 0.2.0-rc.29
 
 No changes in this release.
