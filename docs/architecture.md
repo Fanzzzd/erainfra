@@ -47,7 +47,8 @@ operator's explicit effective capacity. The 90% envelope deliberately uses a ful
 when its total CPU or memory is no greater than one work item's request: an exactly sized small host
 can run one item instead of becoming unusable, while an undersized host still fails admission.
 The Action Runner Agent's warm-pool check applies the same rule; `testdata/host-envelope-cases.json`
-owns it.
+owns it. An admin can let Firecracker guests reserve more than the 90% on one Worker
+([Workers](workers.md#overcommit-a-worker)).
 
 ## Executors
 

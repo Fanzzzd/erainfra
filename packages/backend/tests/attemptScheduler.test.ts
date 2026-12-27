@@ -2,6 +2,7 @@ import { convexTest, type TestConvex } from "convex-test";
 import { describe, expect, it } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
+import { loadSchedulerSnapshot, placeInOrder } from "../convex/attemptScheduler";
 import { FIRECRACKER_REQUIRED_CHECKS } from "../convex/isolation";
 import { attemptDetailJson } from "../convex/operatorHttp";
 import schema from "../convex/schema";
@@ -1086,6 +1087,76 @@ describe("readiness-gated Attempt scheduling", () => {
     expect(
       (await t.run(async (ctx) => ctx.db.query("attempts").unique()))?.machineId,
     ).toBeUndefined();
+  });
+
+  it("places guests past the envelope up to the factor an admin set", async () => {
+    const t = convexTest(schema, modules);
+    const machineId = await addWorker(t, "alpha", 8);
+    // The envelope holds one guest; a factor of 2 holds two, never three.
+    await t.run((ctx) =>
+      ctx.db.patch(machineId, { cpus: CONTRACT.vcpus * 1.5, memoryMiB: CONTRACT.memoryMiB * 1.5 }),
+    );
+    for (const name of ["runner-a", "runner-b", "runner-c"]) await createAttempt(t, name);
+    const placed = async () =>
+      (await t.run((ctx) => ctx.db.query("attempts").collect())).filter(
+        (attempt) => attempt.machineId !== undefined,
+      ).length;
+    expect(await placed()).toBe(1);
+
+    await t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 2 });
+    await t.mutation(internal.attemptScheduler.tryAssign, {});
+    expect(await placed()).toBe(2);
+
+    await expect(
+      t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 2.5 }),
+    ).rejects.toThrow("between 1 and 2");
+    await t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 1 });
+    expect((await t.run((ctx) => ctx.db.get(machineId)))?.overcommit).toBeUndefined();
+  });
+
+  it.each([
+    ["CPUs, the whole-host guest first", [8, 4], [1024, 1024]],
+    ["CPUs, the smaller guest first", [4, 8], [1024, 1024]],
+    ["memory, the whole-host guest first", [1, 1], [8192, 4096]],
+    ["memory, the smaller guest first", [1, 1], [4096, 8192]],
+  ])(
+    "never overcommits beside a guest that takes the whole host: %s",
+    async (_name, vcpus, memoryMiB) => {
+      const t = convexTest(schema, modules);
+      const machineId = await addWorker(t, "alpha", 4);
+      await t.run((ctx) => ctx.db.patch(machineId, { cpus: 8, memoryMiB: 8192 }));
+      await t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 2 });
+      const placements = await t.run(async (ctx) => {
+        const snapshot = await loadSchedulerSnapshot(ctx, Date.now());
+        return placeInOrder(
+          snapshot,
+          vcpus.map((size, guest) => ({
+            work: {
+              ...CONTRACT,
+              vcpus: size,
+              memoryMiB: memoryMiB[guest],
+              createdAt: Date.now(),
+            },
+          })),
+        ).map((placement) => placement.machine !== undefined);
+      });
+      expect(placements).toEqual([true, false]);
+    },
+  );
+
+  it("places nothing new, and stops nothing, when the factor drops below what guests hold", async () => {
+    const t = convexTest(schema, modules);
+    const machineId = await addWorker(t, "alpha", 4);
+    await t.run((ctx) =>
+      ctx.db.patch(machineId, { cpus: CONTRACT.vcpus * 1.5, memoryMiB: CONTRACT.memoryMiB * 1.5 }),
+    );
+    await t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 2 });
+    for (const name of ["runner-a", "runner-b"]) await createAttempt(t, name);
+    await t.mutation(internal.machines.setOvercommit, { name: "alpha", factor: 1 });
+    await createAttempt(t, "runner-c");
+
+    const attempts = await t.run((ctx) => ctx.db.query("attempts").collect());
+    expect(attempts.map((attempt) => attempt.machineId)).toEqual([machineId, machineId, undefined]);
   });
 
   it("does not overcommit the host resource envelope even when slots remain", async () => {

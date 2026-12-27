@@ -338,7 +338,7 @@ export class CoreExhaustedError extends Error {
 
 export type CoreRequest = {
   key: string;
-  /** Undefined for work that does not run on this Worker's own cores. */
+  /** Undefined for work that holds no range: a guest the host or another host schedules. */
   vcpus?: number;
   containerName?: string;
 };

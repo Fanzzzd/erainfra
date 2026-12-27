@@ -12,9 +12,37 @@ export const WORKER_OFFLINE_AFTER_MS = 2 * 60_000;
  * whole host, so a Worker sized exactly for one guest can still run it. `hostTotal` and
  * `guestSize` share a unit, vCPUs or MiB. The rule is owned by `testdata/host-envelope-cases.json`;
  * the Action Runner Agent's warm-pool check runs the same cases (apps/action-runner-agent/readiness.ts).
+ *
+ * `overcommit` is the Worker's factor (overcommitOf). It scales the 90% and never the whole-host
+ * exception: a guest that takes the whole host shares it with nobody. Placement therefore passes
+ * the largest guest that would run, so the order in which guests arrive does not matter. The factor
+ * has at most two decimals, so the limit is computed in whole hundredths: in binary,
+ * 100 * 0.9 * 1.4 falls just short of 126.
  */
-export function usableHostCapacity(hostTotal: number, guestSize: number) {
-  return guestSize >= hostTotal ? hostTotal : Math.floor(hostTotal * 0.9);
+export function usableHostCapacity(hostTotal: number, guestSize: number, overcommit = 1) {
+  return guestSize >= hostTotal
+    ? hostTotal
+    : Math.floor((hostTotal * 9 * Math.round(overcommit * 100)) / 1000);
+}
+
+/** The largest factor an admin may set. A factor of 2 already promises each CPU twice. */
+export const MAX_OVERCOMMIT = 2;
+
+/** Whether an admin may set this factor: 1 to MAX_OVERCOMMIT, with at most two decimals. */
+export function isOvercommitFactor(factor: number) {
+  return factor >= 1 && factor <= MAX_OVERCOMMIT && Math.round(factor * 100) / 100 === factor;
+}
+
+/**
+ * How far one Attempt or Experiment may reserve past the Worker's 90%. Only a Firecracker guest
+ * may: the host schedules its vCPUs and gives it memory as it touches it. A Docker Attempt owns
+ * its range of CPUs, so it is placed as if the Worker had no factor.
+ */
+export function overcommitOf(
+  worker: Pick<Doc<"machines">, "overcommit">,
+  executor: Doc<"profiles">["executor"],
+) {
+  return executor === "firecracker" ? (worker.overcommit ?? 1) : 1;
 }
 
 /**

@@ -345,6 +345,32 @@ EraInfra does not silently create or wipe a dedicated thin-pool device: selectin
 is an explicit operator storage decision, and the provisioner destroys only the devices you name.
 The official Fireactions installation guide remains a compatible reference for the same components.
 
+### Overcommit a Worker
+
+Guests may reserve 90% of a Worker's CPUs and memory. Most jobs use far less than their Profile, so
+a Worker can be full on paper while half its CPUs are idle. An admin can raise the limit per Worker:
+
+```bash
+cd packages/backend
+npx convex run --prod machines:setOvercommit '{"name":"worker-01","factor":1.4}'
+```
+
+The factor is between 1 and 2, with at most two decimals, and applies to CPUs and memory together. 1 turns it off, which is the
+default. It covers Firecracker guests only: a Docker Attempt is placed as if the factor were 1. On a
+Worker that serves both, overcommitted guests compete for the CPUs of its Docker Attempts. A guest
+that takes the whole host still runs alone, and warm pools must fit the plain 90%. The Worker's slot
+limit and each Profile's `maxRunners` still apply, so raise those as well.
+
+Choose the factor from measurements, not from the average alone. Add up `cpuP95Vcpus` and
+`memoryPeakBytes` of the guests that ran together in the busiest minutes, scale them by the factor,
+and leave room for the host's own processes. A guest keeps the memory it has touched until it ends.
+If the host runs out of memory, the kernel stops a process to free some. That is likely a guest, whose
+job then fails, but it can be a host service.
+
+Lowering the factor stops no running guest. New Attempts wait until enough guests have ended. Set the
+factor to 1 before you roll the control plane back to a release without this command: the older
+functions ignore the stored factor, and no command there can clear it.
+
 ### Guest writeback
 
 A guest's root drive is a snapshot the runtime deletes when the Attempt ends, so the guest keeps

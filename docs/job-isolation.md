@@ -31,9 +31,9 @@ For a Firecracker Profile, each Attempt gets:
   service per host.
 
 For a Docker Profile, each Attempt additionally gets **its own range of the Worker's CPUs**. The
-Agent reserves `vcpus` cores per Attempt, disjoint from every other Attempt and Experiment running
-on that Worker, and passes them to `--cpuset-cpus` beside the `--cpus` quota. Without the cpuset the
-quota is invisible: `nproc`, `os.availableParallelism()`, `runtime.NumCPU()` and
+Agent reserves `vcpus` cores per Attempt, disjoint from every other Docker Attempt running on
+that Worker, and passes them to `--cpuset-cpus` beside the `--cpus` quota.
+Without the cpuset the quota is invisible: `nproc`, `os.availableParallelism()`, `runtime.NumCPU()` and
 `Runtime.availableProcessors()` all read the affinity mask through `sched_getaffinity(2)` and never
 the quota, so an 8-vCPU job on a 64-core Worker told every autosizing build tool it owned 64 cores
 and each one over-subscribed by 8x. Reservations are released on every teardown path, and a Worker
@@ -41,6 +41,10 @@ whose Agent was killed outright reconciles them against the running containers b
 readiness again. A Worker with no free range refuses the Attempt rather than running it
 over-subscribed, and a Profile asking for more vCPUs than the Worker has CPUs fails its
 `cpu-capacity` readiness check instead of being scheduled onto.
+
+The range is not exclusive against Firecracker guests. The host schedules a guest's vCPUs over every
+CPU, so on a Worker that serves both executors a guest can compete for time on a Docker Attempt's
+cores. Pin the Profiles to different Workers when a Docker job needs its cores to itself.
 
 None of that is taken on trust. Before a Worker advertises a Docker Profile as ready it runs one
 throwaway container with that Profile's exact limit flags, on a range borrowed from the same
