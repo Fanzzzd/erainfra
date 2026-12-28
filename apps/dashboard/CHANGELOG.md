@@ -1,5 +1,12 @@
 # @erainfra/dashboard
 
+## 0.2.0-rc.32
+
+### Patch Changes
+
+- Updated dependencies [[`947114c`](https://github.com/Fanzzzd/erainfra/commit/947114c8df6487d693601c70be0ed20dd877ab92)]:
+  - @erainfra/backend@0.2.0-rc.32
+
 ## 0.2.0-rc.31
 
 ### Patch Changes

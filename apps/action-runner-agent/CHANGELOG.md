@@ -1,5 +1,9 @@
 # @erainfra/agent
 
+## 0.2.0-rc.32
+
+No changes in this release.
+
 ## 0.2.0-rc.31
 
 ### Minor Changes
