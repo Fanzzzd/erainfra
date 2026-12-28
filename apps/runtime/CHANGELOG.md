@@ -1,5 +1,15 @@
 # @erainfra/runtime
 
+## 0.2.0-rc.32
+
+### Minor Changes
+
+- [#436](https://github.com/Fanzzzd/erainfra/pull/436) [`afa8742`](https://github.com/Fanzzzd/erainfra/commit/afa8742201a59f4c3c0b084c09724c202e5a126c) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - A git seed saved after a depth-limited checkout holds only the tip of the default branch, not the tip of every branch. A repository with many branches gets a smaller seed, so its checkouts wait less for the import. This runs in the guest, so it needs a new Image Release.
+
+### Patch Changes
+
+- [#438](https://github.com/Fanzzzd/erainfra/pull/438) [`9fcd0c3`](https://github.com/Fanzzzd/erainfra/commit/9fcd0c39df502cfaf62796a482f2ab27f9209202) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - Guests mount their root filesystem with `noauto_da_alloc`. ext4 otherwise flushes a file that replaces another by rename, or is rewritten after a truncate. On ubuntu0 a guest wrote 32 MiB instead of 96 to its disk from the start of a job through a checkout, cache restore and `pnpm install`; the install took the same time.
+
 ## 0.2.0-rc.31
 
 ### Minor Changes
