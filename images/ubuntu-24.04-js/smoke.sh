@@ -35,8 +35,8 @@ test ! -s "$raw_probe_dir/out/env"
 rm -rf "$raw_probe_dir"
 test -r /opt/action-cache/actions_checkout/3d3c42e5aac5ba805825da76410c181273ba90b1.tar.gz
 test -r /opt/action-cache/pnpm_action-setup/73e46992e05b19abd31f2f3c20e0e7370d762115.tar.gz
-test -r /opt/action-cache/actions_setup-node/949feb2413d6458794dcd2491c4babbbce0c15c1.tar.gz
-test -r /opt/action-cache/actions_setup-go/b7ad1dad31e06c5925ef5d2fc7ad053ef454303e.tar.gz
+test -r /opt/action-cache/actions_setup-node/8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce.tar.gz
+test -r /opt/action-cache/actions_setup-go/d8cbb8045d7f43706b9177cceb36c1f91a6644d5.tar.gz
 test -c /dev/null
 command -v git >/dev/null
 command -v docker >/dev/null
@@ -99,7 +99,7 @@ out_matches -Fx '11.21.0' pnpm --version
 # A tool answering is not the pinned tool shipping. go and gh are pinned in the
 # Dockerfile, so assert the pin rather than that something by that name exists.
 out_matches -E '^go version go1\.27\.5 ' go version
-out_matches -E '^gh version 2\.103\.3( |$)' gh --version
+out_matches -E '^gh version 2\.108\.0( |$)' gh --version
 # actions/setup-go only skips its download if the marker beside the version
 # directory is there, which is the whole reason Go lives in the tool cache.
 ls /opt/hostedtoolcache/go/1.27.5/*.complete >/dev/null
