@@ -142,8 +142,8 @@ function endOf(attempt: Doc<"attempts">, now: number) {
  *
  * Any Worker may hold all of a Profile's idle Runners, so each Worker is judged on its own: only
  * more claimed Attempts than `minRunners` on that Worker prove that one of them is not idle, and
- * only more overdue ones prove that one is stuck. An idle Runner also ends as failed, when its 45
- * minutes run out (reconcile.ts), so a long wait that failed proves nothing either. A boot that
+ * only more overdue ones prove that one is stuck. An idle Runner also ends as failed when its 45
+ * minutes run out (reconcile.ts) without recent resource samples, so a long wait that failed proves nothing either. A boot that
  * fails ends within the runtime's 300-second timeout and still counts.
  */
 async function withoutIdleRunners(
