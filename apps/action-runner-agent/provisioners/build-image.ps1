@@ -58,8 +58,8 @@ param(
     [int] $ProvisionTimeoutMin = 60,
     # Keep in step with the Linux provisioner's runner pin. Both values come
     # from the actions/runner release; update them together.
-    [string] $RunnerVersion = '2.338.2',
-    [string] $RunnerSha256 = 'a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc',
+    [string] $RunnerVersion = '2.339.1',
+    [string] $RunnerSha256 = 'f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d',
     # The tooling every checkout needs, pinned exactly the way the runner above
     # is: a version, a SHA-256 of the vendor's own artifact, and no resolution
     # of "whatever is newest" at build time. Bump a version and its digest in

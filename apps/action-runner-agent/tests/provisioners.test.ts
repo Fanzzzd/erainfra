@@ -25,8 +25,8 @@ const agentSource = readFileSync(new URL("../provision.ts", import.meta.url), "u
 const readinessSource = readFileSync(new URL("../readiness.ts", import.meta.url), "utf8");
 
 // The runner archive pin, shared by the checksum and drift tests below.
-const PINNED_RUNNER_VERSION = "2.338.2";
-const PINNED_RUNNER_SHA256 = "a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc";
+const PINNED_RUNNER_VERSION = "2.339.1";
+const PINNED_RUNNER_SHA256 = "f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d";
 
 // The tooling pins, in the same shape: a version, a digest of the vendor's own
 // artifact, and nothing resolved at build time.
