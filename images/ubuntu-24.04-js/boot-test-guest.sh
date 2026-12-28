@@ -34,7 +34,7 @@ done
 # including systemd's remount of / from fstab.
 root_options=$(findmnt --noheadings --output OPTIONS --target /)
 echo "boot-test: root mount options: $root_options"
-for option in nobarrier data=writeback journal_async_commit commit=30; do
+for option in nobarrier data=writeback journal_async_commit commit=30 noauto_da_alloc; do
   case ",$root_options," in
     *",$option,"*) ;;
     *) fail "the root filesystem is not mounted with $option" ;;

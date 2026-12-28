@@ -62,7 +62,8 @@ func configureGuestTuning() {
 // remountRoot updates VFS mount flags on / to skip access-time updates and
 // defer timestamp writes. Passing an empty data string preserves the ext4
 // superblock options passed through rootflags= (nobarrier, data=writeback,
-// journal_async_commit, commit=30), which cannot carry VFS flags themselves.
+// journal_async_commit, commit=30, noauto_da_alloc), which cannot carry VFS
+// flags themselves.
 // If the kernel rejects MS_LAZYTIME with EINVAL, it retries with noatime and
 // nodiratime alone.
 func remountRoot(mount mountFunc) error {
