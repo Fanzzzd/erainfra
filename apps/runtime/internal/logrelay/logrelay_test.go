@@ -134,10 +134,10 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case stepDone, jobDone:
 		g.record("done " + owner)
 		if owner == g.notOK {
-			fmt.Fprint(w, `{"ok":false}`)
+			_, _ = io.WriteString(w, `{"ok":false}`)
 			return
 		}
-		fmt.Fprint(w, `{"ok":true}`)
+		_, _ = io.WriteString(w, `{"ok":true}`)
 	default:
 		g.record("other " + r.URL.Path)
 	}
@@ -206,7 +206,7 @@ func (r *runner) do(method, target, body string, header http.Header) (int, strin
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	answer, err := io.ReadAll(response.Body)
 	if err != nil {
 		r.t.Fatal(err)
@@ -499,7 +499,7 @@ func TestABrokenWriteCanBeSentAgain(t *testing.T) {
 	}
 	request.Header, request.ContentLength = blockBlob(), int64(len("whole"))
 	if response, err := runner.client.Do(request); err == nil {
-		response.Body.Close()
+		_ = response.Body.Close()
 		t.Fatal("the broken write was answered")
 	}
 	if code, _ := runner.do(http.MethodPut, target, "whole", blockBlob()); code != http.StatusCreated {

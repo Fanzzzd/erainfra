@@ -59,10 +59,6 @@ type RedirectConfig struct {
 	Logf func(format string, args ...any)
 }
 
-// withdrawFlush bounds how long a redirect outlives its container watcher to
-// send the step logs the log relay holds. No container is guarded meanwhile.
-const withdrawFlush = 5 * time.Second
-
 // Redirect is a live redirect of the cache host to the in-guest interceptor.
 type Redirect struct {
 	interceptor *Interceptor
@@ -273,12 +269,6 @@ func StartRedirect(ctx context.Context, cfg RedirectConfig) (_ *Redirect, err er
 	go func() {
 		if err := watcher.Wait(); err != nil {
 			logf("job cache redirect withdrawn: %v", err)
-			// The interceptor still works. Once it is gone the runner completes
-			// its logs at GitHub directly, so those the relay answered for go
-			// first.
-			flushCtx, cancel := context.WithTimeout(context.Background(), withdrawFlush)
-			defer cancel()
-			interceptor.FlushLogs(flushCtx)
 		}
 		stop()
 	}()

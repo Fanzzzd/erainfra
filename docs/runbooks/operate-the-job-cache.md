@@ -1323,7 +1323,7 @@ environment and restart the runtime:
 RC_LOG_RELAY=on
 ```
 
-`ERAINFRA_LOG_RELAY` is read too. The value is `on` or `off`, `1` or `0`, `true` or `false`.
+`ERAINFRA_LOG_RELAY` is read too. The value is `on` or `off`, `1` or `0`, `true` or `false`, `yes` or `no`.
 
 The runtime refuses to start with `RC_LOG_RELAY=on` and no `RC_CACHE_SERVICE_URL`. To roll back,
 unset both names and restart the runtime. Guests claimed afterwards forward every log request unchanged.
@@ -1358,6 +1358,8 @@ still sends the job's own log and its other requests one after another, which is
   longer can appear after the job completes, or not at all.
 - If uploads are left when the runner stops, the guest waits up to 15 more seconds for them before it
   resets. It writes the number it gave up on to the journal.
-- If Docker stops during a job, the redirect is withdrawn (§8). The relay first gets up to 5 seconds
-  to send what it holds. Logs after that go to GitHub directly.
+- If Docker stops during a job, for example because the job restarts it, the redirect is withdrawn at
+  once (§8) and later requests go to GitHub directly. The relay still stores the logs it holds then,
+  at most a few. But GitHub can be told that such a log, or the job, is complete before the log is
+  stored.
 - If the interceptor itself stops during a job, a log it holds or has given a URL for can be lost.
