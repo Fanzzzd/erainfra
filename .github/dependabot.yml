@@ -79,6 +79,10 @@ updates:
         update-types: [version-update:semver-major]
       - dependency-name: typescript
         update-types: [version-update:semver-major]
+      # 0.0.101 hashes passwords with hash-wasm, which compiles WebAssembly at run time. Cloudflare's
+      # runtime refuses that, so on the Cloudflare platform (ADR 0019) a native password cannot sign in.
+      - dependency-name: "@convex-dev/auth"
+        versions: ["0.0.101"]
 
   # The agent is also a pnpm workspace importer, so pnpm-lock.yaml records its
   # specifiers too. This entry updates package.json and package-lock.json only,
