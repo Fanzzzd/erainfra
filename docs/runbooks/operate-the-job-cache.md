@@ -1335,8 +1335,9 @@ unset both names and restart the runtime. Guests claimed afterwards forward ever
   memory, and the requests of at most 256 logs that are not complete. Past either limit it forwards.
 - The runner does not learn that a relayed upload failed. The relay tries a request up to four times
   when it gets no answer or a 408, 429 or 5xx, and once when GitHub refuses it. Then it
-  writes `log relay:` and the reason to the guest journal. The job's result does not change; the
-  runner also treats logs as best effort.
+  writes `log relay:` and the reason to the guest journal. The journal is gone once the guest
+  resets, so a lost log leaves no trace on the Worker. The job's result does not change; the runner
+  also treats logs as best effort.
 - The job log's completion waits at most 90 seconds for the uploads before it. A step log that takes
   longer can appear after the job completes, or not at all.
 - If the runner stops without sending the job's log, the guest waits up to 15 seconds for the

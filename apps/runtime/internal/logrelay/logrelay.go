@@ -374,12 +374,16 @@ func (l *Relay) release(size int) {
 
 // take makes the relay responsible for a log's content, once. same reports
 // whether the log's content has this checksum: the runner repeats a write whose
-// answer it did not get.
+// answer it did not get. A log that a newer signing request replaced is not
+// taken, because its completion would not wait for it.
 func (l *Relay) take(log *upload, sum [sha256.Size]byte) (first, same bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if log.written != nil {
 		return false, log.sum == sum
+	}
+	if l.logs[log.id] != log {
+		return false, false
 	}
 	log.written, log.sum = make(chan struct{}), sum
 	l.owe()

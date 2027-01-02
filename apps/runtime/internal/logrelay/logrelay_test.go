@@ -388,6 +388,25 @@ func TestASlowSigningLeavesTheWriteItsAttempts(t *testing.T) {
 	}
 }
 
+// A log is replaced when the runner asks for its URL again. A write that was
+// under way then is refused, because nothing would wait for it.
+func TestAReplacedLogIsNotTaken(t *testing.T) {
+	relay, err := New(Config{
+		Results: &url.URL{Scheme: "https", Host: "results"}, ResultsTransport: http.DefaultTransport, BlobTransport: http.DefaultTransport,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, current := &upload{id: "old"}, &upload{id: "current"}
+	relay.logs["current"] = current
+	if first, same := relay.take(old, [32]byte{}); first || same {
+		t.Error("took a log that was replaced")
+	}
+	if first, _ := relay.take(current, [32]byte{}); !first || relay.owed != 1 {
+		t.Errorf("the current log was not taken, owes %d", relay.owed)
+	}
+}
+
 // Logs signed at the same time share the limit.
 func TestTheLimitHoldsForConcurrentSigning(t *testing.T) {
 	github := newFakeGitHub(t)
