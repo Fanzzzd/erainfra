@@ -101,7 +101,8 @@ func startCacheRedirect(ctx context.Context, md guest.Metadata) (caPath string, 
 
 // logFlushTimeout bounds how long a guest outlives its runner to send step
 // logs. The runner's last log request already waits for them, so time is
-// spent here only when the runner stopped without making that request.
+// spent here only when the runner stopped without making that request, or when
+// a log was still not sent after the longest that request waits.
 const logFlushTimeout = 15 * time.Second
 
 // flushLogs sends what the log relay still holds. The guest resets without

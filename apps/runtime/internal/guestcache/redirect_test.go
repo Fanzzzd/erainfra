@@ -2,8 +2,13 @@ package guestcache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +18,7 @@ import (
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/cacheca"
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/hostspin"
+	"github.com/Fanzzzd/erainfra/apps/runtime/internal/logrelay"
 )
 
 const guestHosts = "127.0.0.1\tlocalhost\n127.0.1.1\trc-a\n"
@@ -250,6 +256,70 @@ func TestRedirectComesDownWhenTheWatcherStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.watcher.stopc <- errors.New("docker event stream ended")
+	eventually(t, func() bool { return h.hosts() == guestHosts && !h.listening() && !h.addressHeld() })
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The runner completes its logs at GitHub directly once the redirect is gone,
+// so the redirect stays until the logs the relay answered for are stored.
+func TestALostWatcherLeavesTimeForTheLogsTheRelayHolds(t *testing.T) {
+	h := newHarness(t)
+	redirect, err := StartRedirect(t.Context(), h.config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const answer = `{"logs_url":"https://blob.example/log?sig=github","blob_storage_type":"BLOB_STORAGE_TYPE_AZURE"}`
+	writing, stored := make(chan struct{}), make(chan struct{})
+	transport := roundTrip(func(r *http.Request) (*http.Response, error) {
+		recorder := httptest.NewRecorder()
+		if r.Method == http.MethodPut {
+			close(writing)
+			<-stored
+			recorder.WriteHeader(http.StatusCreated)
+		} else {
+			_, _ = recorder.WriteString(answer)
+		}
+		return recorder.Result(), nil
+	})
+	relay, err := logrelay.New(logrelay.Config{
+		Results: &url.URL{Scheme: "https", Host: "results.example"}, ResultsTransport: transport, BlobTransport: transport, Logf: t.Logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirect.interceptor.logs = relay
+	github := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, answer) })
+	serve := func(method, target, body string) string {
+		request := httptest.NewRequestWithContext(t.Context(), method, target, strings.NewReader(body))
+		request.Header.Set("X-Ms-Blob-Type", "BlockBlob")
+		recorder := httptest.NewRecorder()
+		if !relay.Serve(recorder, request, github) || recorder.Code >= 300 {
+			t.Fatalf("the relay did not take %s %s: %d", method, target, recorder.Code)
+		}
+		return recorder.Body.String()
+	}
+	var signed struct {
+		URL string `json:"logs_url"`
+	}
+	for _, step := range []string{"s1", "s2"} { // the relay answers from the second on
+		body := serve(http.MethodPost, cacheHostURL("/twirp/results.services.receiver.Receiver/GetStepLogsSignedBlobURL"),
+			`{"workflow_run_backend_id":"r","workflow_job_run_backend_id":"j","step_backend_id":"`+step+`"}`)
+		if err := json.Unmarshal([]byte(body), &signed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	serve(http.MethodPut, signed.URL, "log")
+	<-writing
+
+	h.watcher.stopc <- errors.New("docker event stream ended")
+	time.Sleep(100 * time.Millisecond)
+	if h.hosts() == guestHosts {
+		t.Error("the redirect was withdrawn while a log was being stored")
+	}
+	close(stored)
 	eventually(t, func() bool { return h.hosts() == guestHosts && !h.listening() && !h.addressHeld() })
 }
 

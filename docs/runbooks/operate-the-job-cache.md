@@ -1356,7 +1356,8 @@ still sends the job's own log and its other requests one after another, which is
   also treats logs as best effort.
 - The job log's completion waits at most 90 seconds for the uploads before it. A step log that takes
   longer can appear after the job completes, or not at all.
-- If the runner stops without sending the job's log, the guest waits up to 15 seconds for the
-  uploads before it resets. It writes the number it gave up on to the journal.
-- If the interceptor stops during a job, a log it holds or has given a URL for can be lost. Later
-  logs go to GitHub directly.
+- If uploads are left when the runner stops, the guest waits up to 15 more seconds for them before it
+  resets. It writes the number it gave up on to the journal.
+- If Docker stops during a job, the redirect is withdrawn (§8). The relay first gets up to 5 seconds
+  to send what it holds. Logs after that go to GitHub directly.
+- If the interceptor itself stops during a job, a log it holds or has given a URL for can be lost.

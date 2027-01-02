@@ -400,7 +400,7 @@ func TestARepeatedWriteNeedsNoMemory(t *testing.T) {
 	github.mu.Unlock()
 	target := runner.sign("s2")
 	runner.do(http.MethodPut, target, "log", blockBlob())
-	if !relay.reserve(maxPendingBytes - len("log")) {
+	if _, forward := relay.admit(&upload{}, true, maxPendingBytes-len("log")); forward {
 		t.Fatal("the relay holds more than the log")
 	}
 	if code, _ := runner.do(http.MethodPut, target, "log", blockBlob()); code != http.StatusCreated {
@@ -428,7 +428,7 @@ func TestAForwardedLogIsNeverTaken(t *testing.T) {
 	runner.upload("s1", "log")
 	relay.Wait(t.Context())
 	target := runner.sign("s2")
-	if !relay.reserve(maxPendingBytes) {
+	if _, forward := relay.admit(&upload{}, true, maxPendingBytes); forward {
 		t.Fatal("the relay still holds a log")
 	}
 	if code, _ := runner.do(http.MethodPut, target, "log", blockBlob()); code != http.StatusInternalServerError {

@@ -313,8 +313,6 @@ func (l *Relay) learn(answer *recorder) {
 func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 	l.mu.Lock()
 	log := l.logs[id]
-	held := log != nil && log.written != nil
-	forwarded := log != nil && log.forwarded
 	l.mu.Unlock()
 	if log == nil {
 		http.NotFound(w, r)
@@ -322,7 +320,9 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	whole := r.Method == http.MethodPut && r.URL.Query().Get("comp") == "" &&
 		r.Header.Get("X-Ms-Blob-Type") == "BlockBlob" && r.ContentLength >= 0 && r.ContentLength <= maxLogBytes
-	if whole && held {
+	size := int(r.ContentLength)
+	held, forward := l.admit(log, whole, size)
+	if held {
 		// A repeated write needs no memory: only its checksum matters.
 		sum := sha256.New()
 		if _, err := io.CopyN(sum, r.Body, r.ContentLength); err != nil {
@@ -333,11 +333,7 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 		answerWrite(w, r, id, same)
 		return
 	}
-	size := int(r.ContentLength)
-	if !whole || forwarded || !l.reserve(size) {
-		l.mu.Lock()
-		log.forwarded = true
-		l.mu.Unlock()
+	if forward {
 		l.forwardBlob(w, r, log)
 		return
 	}
@@ -381,15 +377,22 @@ func answerWrite(w http.ResponseWriter, r *http.Request, id string, same bool) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// reserve sets memory aside for a log, unless the relay holds too much already.
-func (l *Relay) reserve(size int) bool {
+// admit decides what becomes of a write. held: the relay has the log's content
+// already. forward: the write goes to blob storage while the runner waits, and
+// so does every later one. Neither: size bytes are set aside to take the log.
+// One lock covers the decision, because a repeated write can overlap the first.
+func (l *Relay) admit(log *upload, whole bool, size int) (held, forward bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.pending+size > maxPendingBytes {
-		return false
+	if whole && log.written != nil {
+		return true, false
+	}
+	if !whole || log.forwarded || l.pending+size > maxPendingBytes {
+		log.forwarded = true
+		return false, true
 	}
 	l.pending += size
-	return true
+	return false, false
 }
 
 func (l *Relay) release(size int) {
