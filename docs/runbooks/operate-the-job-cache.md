@@ -593,7 +593,7 @@ is that interception, for the Firecracker fleet (ADR 0008, ADR 0009).
 A guest that is handed a cache pins GitHub's one cache host in its `/etc/hosts` to an interceptor on
 `100.64.0.1:443`, terminates that host's TLS locally against a CA it minted for this boot, and
 forwards the cache path to this service carrying a runner-auth bearer; everything else goes straight
-to GitHub (ADR 0012 says why the redirect is a name pin and not a packet rule). It works whichever
+to GitHub, except step logs when the log relay is on (§12). ADR 0012 says why the redirect is a name pin and not a packet rule. It works whichever
 way the §7 measurement came back, because it never relies on an environment variable surviving into
 an action step, and it is a guest mechanism, so it needs nothing in `provision-docker.sh`. A guest
 handed no cache runs exactly as one always did, direct to GitHub, so every part of this is inert
@@ -1356,11 +1356,11 @@ still sends the job's own log and its other requests one after another, which is
   also treats logs as best effort.
 - The job log's completion waits at most 90 seconds for the uploads before it. A step log that takes
   longer can appear after the job completes, or not at all.
-- If uploads are left when the runner stops, the guest waits up to 15 more seconds for them before it
-  resets. It writes the number it gave up on to the journal.
+- If uploads are left when the runner stops, the guest waits up to 15 seconds for them before it
+  resets. That wait starts after the git mirror has stopped. It writes the number it gave up on to the journal.
 - If Docker stops during a job, for example because the job restarts it, the redirect is withdrawn at
   once (§8) and later requests go to GitHub directly. The relay goes on storing the logs it holds
   then: usually a few, but up to the 256 logs and 32 MiB above when storage is slow. GitHub can be told that
-  such a log, or the job, is complete before the log is stored. A log still left 15 seconds after the
-  runner stops is lost.
+  such a log, or the job, is complete before the log is stored. A log still left when the
+  wait above ends is lost.
 - If the interceptor itself stops during a job, a log it holds or has given a URL for can be lost.

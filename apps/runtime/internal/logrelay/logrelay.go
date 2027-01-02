@@ -38,6 +38,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,6 +51,7 @@ const (
 
 	azureStorage = "BLOB_STORAGE_TYPE_AZURE"
 	blobExists   = "BlobAlreadyExists" // Azure's error code
+	appendBlock  = "appendblock"       // Azure's operation that adds to a blob
 
 	// maxLogBytes is the largest log the relay holds in memory, and
 	// maxPendingBytes the most it holds at a time. A log past either is
@@ -116,6 +118,8 @@ type upload struct {
 	signOnce sync.Once
 	signed   *url.URL
 	signErr  error
+	// signDone is true once signed or signErr is set.
+	signDone atomic.Bool
 
 	// sum is the content's checksum, set with written.
 	sum [sha256.Size]byte
@@ -521,6 +525,7 @@ func (l *Relay) sign(log *upload) (*url.URL, error) {
 			log.signed = signed
 			return false, nil
 		})
+		log.signDone.Store(true)
 	})
 	return log.signed, log.signErr
 }
@@ -585,9 +590,19 @@ func (l *Relay) put(ctx context.Context, signed *url.URL, header http.Header, qu
 // forwardBlob sends a blob request the relay does not take to the log's real
 // URL while the runner waits.
 func (l *Relay) forwardBlob(w http.ResponseWriter, r *http.Request, log *upload) {
+	waited := !log.signDone.Load()
 	signed, err := l.sign(log)
 	if err != nil {
 		http.Error(w, "no signed URL", http.StatusBadGateway)
+		return
+	}
+	if waited && r.URL.Query().Get("comp") == appendBlock {
+		// The signing used up part of this request's timeout. An append that
+		// times out after blob storage took it is repeated, and stored twice. So
+		// the runner's client is told to send this one again, which then has all
+		// of its time. It can happen once per log: GitHub signs the later pieces.
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Error(w, "the signed URL is ready now", http.StatusServiceUnavailable)
 		return
 	}
 	request, err := http.NewRequestWithContext(r.Context(), r.Method, blobURL(signed, r.URL.Query()), r.Body)

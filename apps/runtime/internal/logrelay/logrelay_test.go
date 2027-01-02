@@ -663,6 +663,33 @@ func TestALogInPiecesGoesThroughInOrder(t *testing.T) {
 	}
 }
 
+// The first log of a job can be one in pieces. GitHub signs its first piece
+// before the relay knows any answer, so a later piece gets a local URL. The
+// signing must not take its time from the append.
+func TestAnAppendDoesNotWaitForItsSigning(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, _, _ := start(t, github)
+	if code, _ := runner.do(http.MethodPut, runner.sign("s1")+"&comp=appendblock", "a", http.Header{}); code != http.StatusCreated {
+		t.Fatalf("the first piece answered %d", code)
+	}
+	target := runner.sign("s1")
+	if code, _ := runner.do(http.MethodPut, target+"&comp=appendblock", "b", http.Header{}); code != http.StatusServiceUnavailable {
+		t.Fatalf("an append that waited for its signing answered %d, want 503", code)
+	}
+	if got := github.blobs["s1"]; got != "a" {
+		t.Fatalf("blob storage has %q after the refused append", got)
+	}
+	if code, _ := runner.do(http.MethodPut, target+"&comp=appendblock", "b", http.Header{}); code != http.StatusCreated {
+		t.Fatalf("the repeated append answered %d", code)
+	}
+	if got := runner.sign("s1"); !strings.HasPrefix(got, github.server.URL) {
+		t.Errorf("the next piece got %q, not GitHub's URL", got)
+	}
+	if got := github.blobs["s1"]; got != "ab" {
+		t.Errorf("blob storage has %q", got)
+	}
+}
+
 func TestALogTooLargeToHoldIsWrittenWhileTheRunnerWaits(t *testing.T) {
 	github := newFakeGitHub(t)
 	runner, _, _ := start(t, github)
