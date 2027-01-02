@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -433,6 +434,33 @@ describe("provision-mac.sh VM lifecycle", () => {
     assert.match(result.stderr, /exceeded RC_JOB_TIMEOUT_S/);
     assert.match(harness.argv(), /\tdelete\trc-test-runner/);
     assert.doesNotMatch(harness.argv(), /^runner-natural-exit$/m);
+  });
+
+  // The escalation above depends on this answer. Under pipefail, a pipeline that stops reading at
+  // the first live member fails when the writer has more lines to send: now and then with a job's
+  // few processes, and in practice every time with the 200,000 lines below.
+  it("calls a process group alive while any member is not a zombie", () => {
+    const source = /^still_alive\(\) \{\n[\s\S]*?^\}$/m.exec(readFileSync(PROVISION_MAC, "utf8"));
+    assert.ok(source, "provision-mac.sh no longer defines still_alive");
+    const aliveWith = (states: string) =>
+      spawnSync(
+        "bash",
+        [
+          "-c",
+          `set -euo pipefail
+kill() { return 0; }
+ps() { ${states}; }
+${source[0]}
+if still_alive -42; then echo alive; else echo dead; fi`,
+        ],
+        { encoding: "utf8" },
+      ).stdout.trim();
+
+    assert.equal(aliveWith(`awk 'BEGIN { for (i = 0; i < 200000; i++) print "42 S+" }'`), "alive");
+    assert.equal(aliveWith(`printf '42 Z\\n42 Ss\\n'`), "alive");
+    assert.equal(aliveWith(`printf '42 Z\\n42 Z+\\n7 S\\n'`), "dead");
+    assert.equal(aliveWith("return 1"), "alive");
+    assert.equal(aliveWith("echo 42 Z; return 1"), "alive");
   });
 
   it("deletes the VM even when the tart client ignores SIGTERM", async () => {
