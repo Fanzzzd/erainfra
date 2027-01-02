@@ -336,12 +336,13 @@ describe("operator API reads", () => {
     // the oldest Attempt rather than at T0.
     vi.setSystemTime(T0 - 4 * 86_400_000);
     const { t, token } = await fleet();
-    await seedAttempt(t, T0 - 3 * 86_400_000, { repo: "acme/web" });
+    await seedAttempt(t, T0 - 3 * 86_400_000, { repo: "web", owner: "acme" });
     await seedAttempt(t, T0 - 1_000, { repo: "web", owner: "acme", state: "failed" });
-    await seedAttempt(t, T0 - 500, { repo: "acme/api" });
+    await seedAttempt(t, T0 - 500, { repo: "api", owner: "acme" });
     await seedAttempt(t, T0 - 100, {
       profile: "erainfra-canary-4vcpu-ubuntu-2404",
-      repo: "acme/web",
+      repo: "web",
+      owner: "acme",
     });
     vi.setSystemTime(T0);
 
@@ -383,19 +384,42 @@ describe("operator API reads", () => {
       await seedAttempt(t, T0 + index, { repo: "busy", owner: "acme" });
     }
     // Convex ends a page at 16 MiB read, found or not; a small read budget stands in for that.
-    const page = async (repo: string, since?: number) => {
+    const page = async (args: {
+      repo: string;
+      since?: number;
+      numItems?: number;
+      cursor?: string;
+    }) => {
+      const { repo, since, numItems = 10, cursor = null } = args;
       const result = await t.query(internal.operatorApi.attempts, {
         repo,
         since,
-        paginationOpts: { numItems: 10, cursor: null, maximumRowsRead: 5 },
+        paginationOpts: { numItems, cursor, maximumRowsRead: 5 },
       });
-      expect(result.isDone).toBe(true);
-      return result.page.map((attempt) => attempt.createdAt);
+      return { ...result, createdAt: result.page.map((attempt) => attempt.createdAt) };
     };
-    expect(await page("acme/web")).toEqual([T0 - 30_000, T0 - 50_000]);
-    expect(await page("web")).toEqual([T0 - 30_000, T0 - 40_000, T0 - 50_000]);
-    expect(await page("acme/web", T0 - 35_000)).toEqual([T0 - 30_000]);
-    expect(await page("acme/none")).toEqual([]);
+    const whole = async (args: { repo: string; since?: number }) => {
+      const result = await page(args);
+      expect(result.isDone).toBe(true);
+      return result.createdAt;
+    };
+    expect(await whole({ repo: "acme/web" })).toEqual([T0 - 30_000, T0 - 50_000]);
+    expect(await whole({ repo: "web" })).toEqual([T0 - 30_000, T0 - 40_000, T0 - 50_000]);
+    expect(await whole({ repo: "acme/web", since: T0 - 35_000 })).toEqual([T0 - 30_000]);
+    expect(await whole({ repo: "acme/none" })).toEqual([]);
+
+    // The cursor of the first page leads to the rest, also when Attempts came and went in between.
+    const first = await page({ repo: "acme/web", numItems: 1 });
+    expect(first.createdAt).toEqual([T0 - 30_000]);
+    expect(first.isDone).toBe(false);
+    await t.run(async (ctx) => {
+      const newest = first.page[0];
+      if (newest !== undefined) await ctx.db.delete(newest._id);
+    });
+    await seedAttempt(t, T0 + 1_000, { repo: "web", owner: "acme" });
+    const second = await page({ repo: "acme/web", cursor: first.continueCursor });
+    expect(second.createdAt).toEqual([T0 - 50_000]);
+    expect(second.isDone).toBe(true);
   });
 
   it("refuses malformed filters and a cursor from nowhere with 400", async () => {

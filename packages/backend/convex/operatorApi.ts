@@ -51,29 +51,19 @@ export const workers = internalQuery({
 });
 
 /**
- * The `attempts.repo` value whose by_repo range holds every Attempt of `repo`, or undefined when
- * no single range does. JobStarted stores the bare name with the owner apart, so `owner/name` is
- * read under its name. An Attempt stored under the whole `owner/name` sits in a second range, and
- * one page cannot be read from two.
- */
-async function repoIndexKey(ctx: QueryCtx, repo: string) {
-  const name = repo.split("/")[1];
-  if (name === undefined) return repo;
-  const storedWhole = await ctx.db
-    .query("attempts")
-    .withIndex("by_repo", (q) => q.eq("repo", repo))
-    .first();
-  return storedWhole === null ? name : undefined;
-}
-
-/**
  * One page of Attempts, newest first. Profile, state and `since` are answered
  * from an index, so a page reads only what it returns. `repo` alone, or with
- * `since`, reads only the Attempts of repositories with that name. Next to a
- * Profile or a state it is a filter over their range, and a page filtered by it
- * can come back shorter than asked for while `isDone` is still false. That is
- * Convex's pagination contract and the reason the API returns a cursor rather
- * than a page number.
+ * `since`, reads the Attempts of every repository with that name, whoever owns
+ * it, and then filters by owner. Next to a Profile or a state it is a filter
+ * over their range. A filtered page can come back shorter than asked for while
+ * `isDone` is still false. That is Convex's pagination contract and the reason
+ * the API returns a cursor rather than a page number.
+ *
+ * The index is chosen from the arguments alone: a cursor is only valid for the
+ * query that issued it, so a choice that read the data could break paging.
+ *
+ * Only markJobStarted sets `repo`, and every release has passed it GitHub's
+ * bare repository name with the owner apart. No Attempt holds `owner/name`.
  *
  * `since` bounds `_creationTime`, which the controller's createAttempt sets in
  * the same mutation that writes `createdAt`.
@@ -89,10 +79,8 @@ export const attempts = internalQuery({
   handler: async (ctx, args) => {
     const since = args.since ?? 0;
     const { profile, state } = args;
-    const repoKey =
-      args.repo === undefined || profile !== undefined || state !== undefined
-        ? undefined
-        : await repoIndexKey(ctx, args.repo);
+    // `owner/name` or `name`, as operatorHttp.ts accepts it.
+    const [repoName, repoOwner] = args.repo?.split("/").toReversed() ?? [];
     const ranged =
       profile !== undefined && state !== undefined
         ? ctx.db
@@ -108,29 +96,22 @@ export const attempts = internalQuery({
             ? ctx.db
                 .query("attempts")
                 .withIndex("by_state", (q) => q.eq("state", state).gte("_creationTime", since))
-            : repoKey !== undefined
+            : repoName !== undefined
               ? ctx.db
                   .query("attempts")
-                  .withIndex("by_repo", (q) => q.eq("repo", repoKey).gte("_creationTime", since))
+                  .withIndex("by_repo", (q) => q.eq("repo", repoName).gte("_creationTime", since))
               : ctx.db
                   .query("attempts")
                   .withIndex("by_creation_time", (q) => q.gte("_creationTime", since));
 
-    const repo = args.repo;
     const filtered =
-      repo === undefined
+      repoName === undefined
         ? ranged
-        : ranged.filter((q) => {
-            // JobStarted carries the repository's name and its owner separately,
-            // so `owner/name` matches either a stored full name or the pair.
-            const [owner, name] = repo.split("/");
-            return name === undefined
-              ? q.eq(q.field("repo"), repo)
-              : q.or(
-                  q.eq(q.field("repo"), repo),
-                  q.and(q.eq(q.field("repo"), name), q.eq(q.field("owner"), owner)),
-                );
-          });
+        : ranged.filter((q) =>
+            repoOwner === undefined
+              ? q.eq(q.field("repo"), repoName)
+              : q.and(q.eq(q.field("repo"), repoName), q.eq(q.field("owner"), repoOwner)),
+          );
 
     const result = await filtered.order("desc").paginate(args.paginationOpts);
     return {
