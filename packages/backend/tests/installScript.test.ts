@@ -109,9 +109,6 @@ fi
 exit 0
 `;
 
-/** Shell that sets `version` to the Action Runner Agent version on disk, or to nothing. */
-const INSTALLED_VERSION = `version=$(sed -n 's/.*"version":"\\([^"]*\\)".*/\\1/p' "$HOME/.runner-center/agent/package.json" 2>/dev/null)`;
-
 /**
  * Both service managers "start" the agent by publishing its versioned readiness file. A started
  * version with a file in RC_TEST_READINESS_DIR then becomes what GET /agents/readiness answers,
@@ -123,7 +120,7 @@ printf '%s\\n' "$*" >> "$RC_TEST_SERVICE_LOG"
 for arg in "$@"; do
   case "$arg" in
     kickstart|restart)
-      ${INSTALLED_VERSION}
+      version=$(node -p "require(process.env.HOME + '/.runner-center/agent/package.json').version")
       printf 'start %s\\n' "$version" >> "$RC_TEST_SERVICE_LOG"
       if [ "$RC_TEST_CONNECT" = "1" ]; then
         printf '%s\\n' "$version" > "$HOME/.runner-center/agent.ready"
@@ -384,6 +381,9 @@ function spawnOptions(sandbox: Sandbox, options: RunOptions = {}) {
   };
 }
 
+/** Local seconds, a day behind the old reports, so an installer that trusts local time accepts them. */
+const WORKER_CLOCK_START = CONTROL_PLANE_NOW / 1000 - 86_400;
+
 /**
  * Replaces `sleep` with one that returns at once and logs its call, with the installed version if
  * there is one, next to the service manager's calls. `date +%s` becomes a clock that only those
@@ -396,7 +396,7 @@ function recordSleeps(sandbox: Sandbox) {
   writeExecutable(
     path.join(bin, "sleep"),
     `#!/usr/bin/env bash
-${INSTALLED_VERSION}
+version=$(sed -n 's/.*"version":"\\([^"]*\\)".*/\\1/p' "$HOME/.runner-center/agent/package.json" 2>/dev/null)
 printf '%s\\n' "sleep $*\${version:+ on $version}" >> "$RC_TEST_SERVICE_LOG"
 `,
   );
@@ -405,7 +405,7 @@ printf '%s\\n' "sleep $*\${version:+ on $version}" >> "$RC_TEST_SERVICE_LOG"
     `#!/usr/bin/env bash
 [ "$*" = "+%s" ] || exec /bin/date "$@"
 touch "$RC_TEST_SERVICE_LOG"
-awk '$1 == "sleep" { slept += $2 } END { printf "%d\\n", 1800000000 + slept }' "$RC_TEST_SERVICE_LOG"
+awk '$1 == "sleep" { slept += $2 } END { printf "%d\\n", ${WORKER_CLOCK_START} + slept }' "$RC_TEST_SERVICE_LOG"
 `,
   );
 }
@@ -651,7 +651,7 @@ describe("rollback", { timeout: 120_000 }, () => {
   it("restores the previous agent when the new one never connects", () => {
     const sandbox = createSandbox(CURRENT);
     publishRelease(sandbox, CURRENT, "new agent");
-    seedExistingInstall(sandbox, "1.3.0", "older agent");
+    seedExistingInstall(sandbox, OLDER.version, "older agent");
     // A previous process or version must never satisfy this rollout's probe.
     writeFileSync(path.join(sandbox.rcHome, "agent.ready"), `${CURRENT.version}\n`);
     recordSleeps(sandbox);
@@ -663,11 +663,11 @@ describe("rollback", { timeout: 120_000 }, () => {
     expect(serviceEvents(sandbox)).toEqual([
       `start ${CURRENT.version}`,
       ...Array.from({ length: 20 }, () => `sleep 1 on ${CURRENT.version}`),
-      "start 1.3.0",
+      `start ${OLDER.version}`,
     ]);
     expect(agentMarker(sandbox)).toBe("// older agent");
     expect(!existsSync(path.join(sandbox.rcHome, "agent.previous"))).toBeTruthy();
-    expect(metaField(sandbox, "AGENT_VERSION")).toBe("1.3.0");
+    expect(metaField(sandbox, "AGENT_VERSION")).toBe(OLDER.version);
   });
 
   it("leaves the running agent in place when dependency installation fails", () => {
@@ -721,6 +721,10 @@ describe("update health check", { timeout: 120_000 }, () => {
     expect(metaField(sandbox, "AGENT_VERSION")).toBe(OLDER.version);
     expect(existsSync(path.join(sandbox.rcHome, "agent.previous"))).toBe(false);
     // Started twice: the new agent, then the restored one.
+    const restarts = readLog(path.join(sandbox.root, "service.log"))
+      .split("\n")
+      .filter((line) => /\b(kickstart|restart)\b/.test(line));
+    expect(restarts).toHaveLength(2);
     expect(serviceEvents(sandbox).filter((line) => line.startsWith("start "))).toEqual([
       `start ${CURRENT.version}`,
       `start ${OLDER.version}`,
@@ -787,7 +791,7 @@ describe("update health check", { timeout: 120_000 }, () => {
     expect(serviceEvents(sandbox)).toEqual([
       `start ${CURRENT.version}`,
       `sleep 2 on ${CURRENT.version}`,
-      "start 1.3.0",
+      `start ${OLDER.version}`,
     ]);
     expectRolledBack(sandbox);
   });
@@ -807,7 +811,7 @@ describe("update health check", { timeout: 120_000 }, () => {
     expect(serviceEvents(sandbox)).toEqual([
       `start ${CURRENT.version}`,
       `sleep 2 on ${CURRENT.version}`,
-      "start 1.3.0",
+      `start ${OLDER.version}`,
     ]);
     expectRolledBack(sandbox);
   });
