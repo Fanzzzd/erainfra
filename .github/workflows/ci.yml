@@ -1,14 +1,18 @@
 name: EraInfra CI
 
+# The run on main fills the dependency caches. A pull request can restore a cache saved on main but
+# not one saved by another pull request, so without it every pull request compiles from nothing.
 on:
   pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Pull requests are squash-merged, so the title becomes the commit subject on main. The title
@@ -18,6 +22,7 @@ jobs:
   # pull requests skip only the length check. The job reruns on a push or a reopen, not on a title
   # edit, because a title edit would restart every other job in this workflow too.
   title:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: The pull request title is a Conventional Commit subject of at most 72 characters
@@ -40,7 +45,9 @@ jobs:
           fi
           exit "$status"
 
-  check:
+  # js-checks, js-tests, go-tests, go-checks and scripts run side by side; `check`, the one status
+  # the branch ruleset requires, passes only when all five do.
+  js-checks:
     runs-on: ubuntu-latest
     steps:
       # Third-party and first-party actions alike are pinned by commit SHA: a
@@ -62,6 +69,7 @@ jobs:
       # removed set against the added set also survives git giving up on rename detection, which
       # turns a moved file into delete-plus-add and floods any line-based version of this.
       - name: No frozen runtime identifier is renamed
+        if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -181,10 +189,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: true
       - run: pnpm install --frozen-lockfile
       # Every change to a released package needs a changeset (.changeset/README.md): it becomes
       # the CHANGELOG entry and decides the next product version. A change with nothing to tell
@@ -192,6 +196,7 @@ jobs:
       # cannot write one and are exempt.
       - name: The pull request carries a changeset
         if: >-
+          github.event_name == 'pull_request' &&
           github.event.pull_request.user.login != 'dependabot[bot]' &&
           github.head_ref != 'automation/pin-bump' &&
           !startsWith(github.head_ref, 'release/')
@@ -201,64 +206,85 @@ jobs:
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm check:structure
-      - run: pnpm typecheck
+      # The four Go packages' typecheck and test scripts are `go vet ./...` and `go test ./...` in
+      # their own directory. go-checks and go-tests run both over the whole module, so the Turbo
+      # runs here and in js-tests leave those packages out.
+      - run: >-
+          pnpm exec turbo run typecheck
+          --filter='!@erainfra/runtime'
+          --filter='!@erainfra/controller'
+          --filter='!@erainfra/cache-service'
+          --filter='!@erainfra/erainfra-cli'
+      - run: pnpm build
+      # Runner machines install the agent with npm, not pnpm, so its lockfile
+      # has to stay in sync with its package.json. This replaces the pnpm
+      # node_modules in apps/action-runner-agent, so keep it last.
+      - name: Verify the agent lockfile matches its manifest
+        working-directory: apps/action-runner-agent
+        run: npm ci --omit=dev --no-audit --no-fund
+
+  js-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       # --continue: by default Turbo cancels every other package's tests at the first failure, so
       # one red suite shows up as "cancelled" siblings and hides whether they would have passed.
       # The step still fails when any suite fails.
-      - run: pnpm exec turbo run test --continue
-      - run: pnpm build
-      # The provisioner runs as root on Workers with live jobs. The suite drives --update end to end
-      # against a sandboxed host, the rollback of a runtime that fails readiness included.
-      - name: The Worker host provisioner updates and rolls back
-        run: bash deploy/provision-firecracker-host.test.sh
-      # gateway.sh is run by hand on gateway Nodes, so nothing else exercises it before an operator
-      # does: it must read an agent only root can enter and pin every DNS command to its tunnel.
-      - name: The gateway setup script runs as the runbooks run it
-        run: sh deploy/infra/gateway.test.sh
-      # relay.sh is also run only by hand, on a public Node. It must refuse a tarball that is not
-      # n0's pinned build, never write a config that opens the relay to everyone, and keep the
-      # Convex secret out of argv. The suite shellchecks it too; the runner image has shellcheck.
-      - name: The fleet relay setup script runs as the runbook runs it
-        run: sh deploy/infra/relay.test.sh
-      # `pnpm test` runs the PowerShell suite only when pwsh is on PATH, so on a contributor's
-      # machine it degrades to a skip. Here it must not: an installer that does not parse is the
-      # failure mode with no other signal, and the runner image ships PowerShell.
-      #
-      # `node`, not `pnpm run`: pnpm can prefix its own dependency-status summary to stdout, and
-      # that summary would land in the file being parsed. The script imports nothing outside this
-      # repository, so it needs no node_modules. The first line is checked because a truncated
-      # render still parses as nothing.
-      - name: The rendered Windows installer parses
-        working-directory: packages/backend
-        run: |
-          node --experimental-strip-types scripts/print-install-script.ts win \
-            https://example.convex.site > "$RUNNER_TEMP/install.ps1"
-          head -n 1 "$RUNNER_TEMP/install.ps1" | grep -qx '#Requires -Version 5.1'
-          # shellcheck disable=SC2016 # PowerShell, not bash, expands $null and $env:
-          pwsh -NoProfile -Command '$null = [ScriptBlock]::Create((Get-Content -Raw $env:RUNNER_TEMP/install.ps1))'
-      # The environment conformance workflow only runs on a pull request that
-      # touches the provisioners, the images or readiness.ts, so its differ is
-      # untested on every other PR. This runs its self-test here instead: it
-      # shellchecks the three scripts, proves the fingerprint is byte-identical
-      # across two runs on this machine, and proves the diff goes RED -- one
-      # case per failure mode, including deleting an entry from the real
-      # allowlist and requiring the difference it covered to surface. A
-      # conformance job nobody has watched fail is indistinguishable from a
-      # vacuous one, which is the same lesson rename.test.sh above learned the
-      # expensive way.
-      - name: The environment conformance differ can go red
-        run: sh .github/conformance/conformance.test.sh
-      # cache-env-probe.yml is dispatched by hand against a live Profile, so no
-      # pull request ever executes it and a probe that had quietly stopped
-      # measuring anything would look exactly like one nobody had dispatched
-      # yet. This drives its capture endpoint with a real HTTP client, checks
-      # each answer against the shape ADR 0007's capture measured, and proves
-      # the verdict can report the NEGATIVE outcome -- the one the probe exists
-      # to be able to report -- without failing the job for it.
-      - name: The cache environment probe can measure, and can report a negative
-        run: sh .github/probes/probe.test.sh
+      - run: >-
+          pnpm exec turbo run test --continue
+          --filter='!@erainfra/runtime'
+          --filter='!@erainfra/controller'
+          --filter='!@erainfra/cache-service'
+          --filter='!@erainfra/erainfra-cli'
+
+  go-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          # A key of its own: the first job to finish saves the cache, and the Go jobs compile
+          # different things.
+          cache-dependency-path: |
+            go.sum
+            go.mod
+      # Some tests drive the real turbo from node_modules, and skip without it.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - name: Test the root Go module
         run: go test ./...
+
+  go-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          # A key of its own: the first job to finish saves the cache, and the Go jobs compile
+          # different things.
+          cache-dependency-path: |
+            go.sum
+            .golangci.yml
       - name: Vet the root Go module
         run: go vet ./...
       # .golangci.yml picks the linters, so this run and a contributor's local
@@ -310,16 +336,87 @@ jobs:
           GOOS=linux "$RUNNER_TEMP/bin/govulncheck" ./...
           GOOS=darwin "$RUNNER_TEMP/bin/govulncheck" ./...
           GOOS=windows "$RUNNER_TEMP/bin/govulncheck" ./apps/infra-agent/... ./apps/erainfra-cli/...
-      # Runner machines install the agent with npm, not pnpm, so its lockfile
-      # has to stay in sync with its package.json. This replaces the pnpm
-      # node_modules in apps/action-runner-agent, so keep it last.
-      - name: Verify the agent lockfile matches its manifest
-        working-directory: apps/action-runner-agent
-        run: npm ci --omit=dev --no-audit --no-fund
+
+  # The shell and PowerShell suites. They need no installed dependencies.
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      # The provisioner runs as root on Workers with live jobs. The suite drives --update end to end
+      # against a sandboxed host, the rollback of a runtime that fails readiness included.
+      - name: The Worker host provisioner updates and rolls back
+        run: bash deploy/provision-firecracker-host.test.sh
+      # gateway.sh is run by hand on gateway Nodes, so nothing else exercises it before an operator
+      # does: it must read an agent only root can enter and pin every DNS command to its tunnel.
+      - name: The gateway setup script runs as the runbooks run it
+        run: sh deploy/infra/gateway.test.sh
+      # relay.sh is also run only by hand, on a public Node. It must refuse a tarball that is not
+      # n0's pinned build, never write a config that opens the relay to everyone, and keep the
+      # Convex secret out of argv. The suite shellchecks it too; the runner image has shellcheck.
+      - name: The fleet relay setup script runs as the runbook runs it
+        run: sh deploy/infra/relay.test.sh
+      # `pnpm test` runs the PowerShell suite only when pwsh is on PATH, so on a contributor's
+      # machine it degrades to a skip. Here it must not: an installer that does not parse is the
+      # failure mode with no other signal, and the runner image ships PowerShell.
+      #
+      # `node`, not `pnpm run`: pnpm can prefix its own dependency-status summary to stdout, and
+      # that summary would land in the file being parsed. The script imports nothing outside this
+      # repository, so it needs no node_modules. The first line is checked because a truncated
+      # render still parses as nothing.
+      - name: The rendered Windows installer parses
+        working-directory: packages/backend
+        run: |
+          node --experimental-strip-types scripts/print-install-script.ts win \
+            https://example.convex.site > "$RUNNER_TEMP/install.ps1"
+          head -n 1 "$RUNNER_TEMP/install.ps1" | grep -qx '#Requires -Version 5.1'
+          # shellcheck disable=SC2016 # PowerShell, not bash, expands $null and $env:
+          pwsh -NoProfile -Command '$null = [ScriptBlock]::Create((Get-Content -Raw $env:RUNNER_TEMP/install.ps1))'
+      # The environment conformance workflow only runs on a pull request that
+      # touches the provisioners, the images or readiness.ts, so its differ is
+      # untested on every other PR. This runs its self-test here instead: it
+      # shellchecks the three scripts, proves the fingerprint is byte-identical
+      # across two runs on this machine, and proves the diff goes RED -- one
+      # case per failure mode, including deleting an entry from the real
+      # allowlist and requiring the difference it covered to surface. A
+      # conformance job nobody has watched fail is indistinguishable from a
+      # vacuous one, which is the same lesson rename.test.sh above learned the
+      # expensive way.
+      - name: The environment conformance differ can go red
+        run: sh .github/conformance/conformance.test.sh
+      # cache-env-probe.yml is dispatched by hand against a live Profile, so no
+      # pull request ever executes it and a probe that had quietly stopped
+      # measuring anything would look exactly like one nobody had dispatched
+      # yet. This drives its capture endpoint with a real HTTP client, checks
+      # each answer against the shape ADR 0007's capture measured, and proves
+      # the verdict can report the NEGATIVE outcome -- the one the probe exists
+      # to be able to report -- without failing the job for it.
+      - name: The cache environment probe can measure, and can report a negative
+        run: sh .github/probes/probe.test.sh
+
+  # The branch ruleset requires this status by name. `always()` matters: without it a failed job
+  # above would skip this one, and GitHub counts a skipped required check as passed.
+  check:
+    if: always()
+    needs: [js-checks, js-tests, go-tests, go-checks, scripts]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job the ruleset relies on succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            test "$result" = success
+          done
 
   # The backend's whole test suite again, on the Cloudflare platform runtime instead of convex-test
   # (ADR 0019): the same tests must pass on both platforms. Its own job so it does not lengthen
-  # `check`.
+  # `js-tests`.
   platform:
     runs-on: ubuntu-latest
     steps:
@@ -450,7 +547,7 @@ jobs:
       # carries traffic, and an enrolled Node with no link that stays denied. The gateway test puts
       # the gateway proxy in front of a gateway Node and reaches an App Node over the mesh (HTTP, a
       # streamed upload, a WebSocket) while a third Node is refused. `go test ./...` in
-      # `check` skips these tests, because only this job has the binary.
+      # `go-tests` skips these tests, because only this job has the binary.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         if: matrix.target == 'linux-x86_64'
         with:
