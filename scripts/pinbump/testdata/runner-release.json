@@ -1,43 +1,43 @@
 {
-  "tag_name": "v2.339.0",
+  "tag_name": "v2.999.0",
   "draft": false,
   "prerelease": false,
-  "body": "## SHA-256 Checksums\r\nThe SHA-256 checksums for the packages included in this build are shown below:\r\n- actions-runner-win-x64-2.339.0.zip <!-- BEGIN SHA win-x64 -->4f8f253ab1b321dca9ea27c72f1beb7c9727e0dfad464a7b312b88eee1314a3a<!-- END SHA win-x64 -->\r\n- actions-runner-win-arm64-2.339.0.zip <!-- BEGIN SHA win-arm64 -->872faefffe23509f76c135f35c6506bc559436e738b17dbdd1de110143439ec4<!-- END SHA win-arm64 -->\r\n- actions-runner-osx-x64-2.339.0.tar.gz <!-- BEGIN SHA osx-x64 -->72e25f7cfa6e4068b45deb7685946d59c3ce90b26fadd0ebdbe78c4e379a2dc9<!-- END SHA osx-x64 -->\r\n- actions-runner-osx-arm64-2.339.0.tar.gz <!-- BEGIN SHA osx-arm64 -->cf26f363089d68c7b51e605f1b7137470006915967bb7909cd63c56e6846d860<!-- END SHA osx-arm64 -->\r\n- actions-runner-linux-x64-2.339.0.tar.gz <!-- BEGIN SHA linux-x64 -->434c47e3ba9a36e611bd068104639be9dbd89bdd29fc4e8e65ab9fe1a3507a01<!-- END SHA linux-x64 -->\r\n- actions-runner-linux-arm64-2.339.0.tar.gz <!-- BEGIN SHA linux-arm64 -->07d5be2ff55936520e64ac20129aadee61406732b42047a946d44c038eb7534a<!-- END SHA linux-arm64 -->\r\n- actions-runner-linux-arm-2.339.0.tar.gz <!-- BEGIN SHA linux-arm -->06844cc251948d40e47a791eaae22c9aaf8e51acbb38acc1175da228e9a83525<!-- END SHA linux-arm -->",
+  "body": "## SHA-256 Checksums\r\nThe SHA-256 checksums for the packages included in this build are shown below:\r\n- actions-runner-win-x64-2.999.0.zip <!-- BEGIN SHA win-x64 -->127ecf15a7629f3481068ff2e4c721c1943b3e57ba4d93bd12969955404fa913<!-- END SHA win-x64 -->\r\n- actions-runner-win-arm64-2.999.0.zip <!-- BEGIN SHA win-arm64 -->79247f3bb0f5760a057c2470ff4976ecb29719ffad05fe24da79a152845b5a21<!-- END SHA win-arm64 -->\r\n- actions-runner-osx-x64-2.999.0.tar.gz <!-- BEGIN SHA osx-x64 -->d3442f5567c4be638406860f7cce5f80b041d9678cf2c75b784c6d44ead66499<!-- END SHA osx-x64 -->\r\n- actions-runner-osx-arm64-2.999.0.tar.gz <!-- BEGIN SHA osx-arm64 -->dea4f6b54f7754c19532d99ee415a7ea20a2fed4a0401cd7cbe96b6c20978292<!-- END SHA osx-arm64 -->\r\n- actions-runner-linux-x64-2.999.0.tar.gz <!-- BEGIN SHA linux-x64 -->b59c7c13d0ad093f3b4c375e27efb7d1ebb9040a29594cf35e3fe65073d64788<!-- END SHA linux-x64 -->\r\n- actions-runner-linux-arm64-2.999.0.tar.gz <!-- BEGIN SHA linux-arm64 -->2f165a68bc820842ca2bc8085cf22cecb88cf2a33579678686ae4817d0eb8de3<!-- END SHA linux-arm64 -->\r\n- actions-runner-linux-arm-2.999.0.tar.gz <!-- BEGIN SHA linux-arm -->b6089636ad74cc68173db4a369246915c1096b3f4cc72a12288ce75853565888<!-- END SHA linux-arm -->",
   "assets": [
     {
-      "name": "actions-runner-win-x64-2.339.0.zip",
-      "digest": "sha256:4f8f253ab1b321dca9ea27c72f1beb7c9727e0dfad464a7b312b88eee1314a3a",
-      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-win-x64-2.339.0.zip"
+      "name": "actions-runner-win-x64-2.999.0.zip",
+      "digest": "sha256:127ecf15a7629f3481068ff2e4c721c1943b3e57ba4d93bd12969955404fa913",
+      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.999.0/actions-runner-win-x64-2.999.0.zip"
     },
     {
-      "name": "actions-runner-win-arm64-2.339.0.zip",
-      "digest": "sha256:872faefffe23509f76c135f35c6506bc559436e738b17dbdd1de110143439ec4",
-      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-win-arm64-2.339.0.zip"
+      "name": "actions-runner-win-arm64-2.999.0.zip",
+      "digest": "sha256:79247f3bb0f5760a057c2470ff4976ecb29719ffad05fe24da79a152845b5a21",
+      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.999.0/actions-runner-win-arm64-2.999.0.zip"
     },
     {
-      "name": "actions-runner-osx-x64-2.339.0.tar.gz",
-      "digest": "sha256:72e25f7cfa6e4068b45deb7685946d59c3ce90b26fadd0ebdbe78c4e379a2dc9",
-      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-osx-x64-2.339.0.tar.gz"
+      "name": "actions-runner-osx-x64-2.999.0.tar.gz",
+      "digest": "sha256:d3442f5567c4be638406860f7cce5f80b041d9678cf2c75b784c6d44ead66499",
+      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.999.0/actions-runner-osx-x64-2.999.0.tar.gz"
     },
     {
-      "name": "actions-runner-osx-arm64-2.339.0.tar.gz",
-      "digest": "sha256:cf26f363089d68c7b51e605f1b7137470006915967bb7909cd63c56e6846d860",
-      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-osx-arm64-2.339.0.tar.gz"
+      "name": "actions-runner-osx-arm64-2.999.0.tar.gz",
+      "digest": "sha256:dea4f6b54f7754c19532d99ee415a7ea20a2fed4a0401cd7cbe96b6c20978292",
+      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.999.0/actions-runner-osx-arm64-2.999.0.tar.gz"
     },
     {
-      "name": "actions-runner-linux-x64-2.339.0.tar.gz",
-      "digest": "sha256:434c47e3ba9a36e611bd068104639be9dbd89bdd29fc4e8e65ab9fe1a3507a01",
-      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-linux-x64-2.339.0.tar.gz"
+      "name": "actions-runner-linux-x64-2.999.0.tar.gz",
+      "digest": "sha256:b59c7c13d0ad093f3b4c375e27efb7d1ebb9040a29594cf35e3fe65073d64788",
+      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.999.0/actions-runner-linux-x64-2.999.0.tar.gz"
     },
     {
-      "name": "actions-runner-linux-arm64-2.339.0.tar.gz",
-      "digest": "sha256:07d5be2ff55936520e64ac20129aadee61406732b42047a946d44c038eb7534a",
-      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-linux-arm64-2.339.0.tar.gz"
+      "name": "actions-runner-linux-arm64-2.999.0.tar.gz",
+      "digest": "sha256:2f165a68bc820842ca2bc8085cf22cecb88cf2a33579678686ae4817d0eb8de3",
+      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.999.0/actions-runner-linux-arm64-2.999.0.tar.gz"
     },
     {
-      "name": "actions-runner-linux-arm-2.339.0.tar.gz",
-      "digest": "sha256:06844cc251948d40e47a791eaae22c9aaf8e51acbb38acc1175da228e9a83525",
-      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-linux-arm-2.339.0.tar.gz"
+      "name": "actions-runner-linux-arm-2.999.0.tar.gz",
+      "digest": "sha256:b6089636ad74cc68173db4a369246915c1096b3f4cc72a12288ce75853565888",
+      "browser_download_url": "https://github.com/actions/runner/releases/download/v2.999.0/actions-runner-linux-arm-2.999.0.tar.gz"
     }
   ]
 }
