@@ -109,18 +109,23 @@ fi
 exit 0
 `;
 
+/** Shell that sets `version` to the Action Runner Agent version on disk, or to nothing. */
+const INSTALLED_VERSION = `version=$(sed -n 's/.*"version":"\\([^"]*\\)".*/\\1/p' "$HOME/.runner-center/agent/package.json" 2>/dev/null)`;
+
 /**
  * Both service managers "start" the agent by publishing its versioned readiness file. A started
  * version with a file in RC_TEST_READINESS_DIR then becomes what GET /agents/readiness answers,
- * which is how a test plays the control plane seeing the new, or the restored, Agent report.
+ * which is how a test plays the control plane seeing the new, or the restored, Agent report. Each
+ * start also logs the installed version, for serviceEvents.
  */
 const SERVICE_STUB = `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$RC_TEST_SERVICE_LOG"
 for arg in "$@"; do
   case "$arg" in
     kickstart|restart)
+      ${INSTALLED_VERSION}
+      printf 'start %s\\n' "$version" >> "$RC_TEST_SERVICE_LOG"
       if [ "$RC_TEST_CONNECT" = "1" ]; then
-        version=$(node -p "require(process.env.HOME + '/.runner-center/agent/package.json').version")
         printf '%s\\n' "$version" > "$HOME/.runner-center/agent.ready"
         if [ -f "$RC_TEST_READINESS_DIR/$version.json" ]; then
           cp "$RC_TEST_READINESS_DIR/$version.json" "$RC_TEST_READINESS_DIR/current.json"
@@ -349,15 +354,16 @@ function seedExistingInstall(
   writeFileSync(path.join(sandbox.rcHome, "agent.log"), "");
 }
 
-function run(
-  sandbox: Sandbox,
-  args: readonly string[],
-  options: { connect?: boolean; npmFails?: boolean } = {},
-) {
-  return spawnSync("bash", [sandbox.scriptPath, ...args], spawnOptions(sandbox, options));
+type RunOptions = { connect?: boolean; npmFails?: boolean; env?: Record<string, string> };
+
+function run(sandbox: Sandbox, args: readonly string[], options: RunOptions = {}) {
+  const result = spawnSync("bash", [sandbox.scriptPath, ...args], spawnOptions(sandbox, options));
+  // A script killed at its timeout has no exit status, which would pass for a failed install.
+  if (result.error) throw result.error;
+  return result;
 }
 
-function spawnOptions(sandbox: Sandbox, options: { connect?: boolean; npmFails?: boolean } = {}) {
+function spawnOptions(sandbox: Sandbox, options: RunOptions = {}) {
   return {
     encoding: "utf8" as const,
     timeout: sandbox.timeout,
@@ -373,22 +379,26 @@ function spawnOptions(sandbox: Sandbox, options: { connect?: boolean; npmFails?:
       RC_TEST_SUDO_LOG: path.join(sandbox.root, "sudo.log"),
       RC_TEST_SUDO_ROOT: sandbox.sudoRoot,
       RC_TEST_READINESS_DIR: readinessDir(sandbox),
+      ...options.env,
     },
   };
 }
 
 /**
- * Replaces `sleep` with one that returns at once and logs its call next to the service manager's,
- * and `date +%s` with a clock that only those sleeps advance. Returns the waits and the service
- * (re)starts in order, so a test can check when and how long the script would have waited. A loop
- * that stops sleeping would never reach its deadline on that clock, so the script gets a timeout.
+ * Replaces `sleep` with one that returns at once and logs its call, with the installed version if
+ * there is one, next to the service manager's calls. `date +%s` becomes a clock that only those
+ * sleeps advance. A loop that stops sleeping would never reach its deadline on that clock, so the
+ * script gets a timeout.
  */
 function recordSleeps(sandbox: Sandbox) {
   sandbox.timeout = 60_000;
   const bin = path.join(sandbox.root, "bin");
   writeExecutable(
     path.join(bin, "sleep"),
-    `#!/usr/bin/env bash\nprintf 'sleep %s\\n' "$*" >> "$RC_TEST_SERVICE_LOG"\n`,
+    `#!/usr/bin/env bash
+${INSTALLED_VERSION}
+printf '%s\\n' "sleep $*\${version:+ on $version}" >> "$RC_TEST_SERVICE_LOG"
+`,
   );
   writeExecutable(
     path.join(bin, "date"),
@@ -398,11 +408,13 @@ touch "$RC_TEST_SERVICE_LOG"
 awk '$1 == "sleep" { slept += $2 } END { printf "%d\\n", 1800000000 + slept }' "$RC_TEST_SERVICE_LOG"
 `,
   );
-  return () =>
-    readLog(path.join(sandbox.root, "service.log"))
-      .split("\n")
-      .filter((line) => /^sleep |\b(kickstart|restart)\b/.test(line))
-      .map((line) => (line.startsWith("sleep ") ? line : "start"));
+}
+
+/** The recorded waits and service starts in order, each with the version installed at the time. */
+function serviceEvents(sandbox: Sandbox) {
+  return readLog(path.join(sandbox.root, "service.log"))
+    .split("\n")
+    .filter((line) => /^(sleep|start) /.test(line));
 }
 
 function readLog(filePath: string) {
@@ -642,16 +654,16 @@ describe("rollback", { timeout: 120_000 }, () => {
     seedExistingInstall(sandbox, "1.3.0", "older agent");
     // A previous process or version must never satisfy this rollout's probe.
     writeFileSync(path.join(sandbox.rcHome, "agent.ready"), `${CURRENT.version}\n`);
-    const startsAndWaits = recordSleeps(sandbox);
+    recordSleeps(sandbox);
 
     const result = run(sandbox, ["--update"], { connect: false });
-    expect(result.status).not.toBe(0);
+    expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/rolled back to the previous installation/);
     // The new version starts, gets its 20 seconds, and only then does the old one start again.
-    expect(startsAndWaits()).toEqual([
-      "start",
-      ...Array.from({ length: 20 }, () => "sleep 1"),
-      "start",
+    expect(serviceEvents(sandbox)).toEqual([
+      `start ${CURRENT.version}`,
+      ...Array.from({ length: 20 }, () => `sleep 1 on ${CURRENT.version}`),
+      "start 1.3.0",
     ]);
     expect(agentMarker(sandbox)).toBe("// older agent");
     expect(!existsSync(path.join(sandbox.rcHome, "agent.previous"))).toBeTruthy();
@@ -709,10 +721,10 @@ describe("update health check", { timeout: 120_000 }, () => {
     expect(metaField(sandbox, "AGENT_VERSION")).toBe(OLDER.version);
     expect(existsSync(path.join(sandbox.rcHome, "agent.previous"))).toBe(false);
     // Started twice: the new agent, then the restored one.
-    const starts = readLog(path.join(sandbox.root, "service.log"))
-      .split("\n")
-      .filter((line) => /\b(kickstart|restart)\b/.test(line));
-    expect(starts).toHaveLength(2);
+    expect(serviceEvents(sandbox).filter((line) => line.startsWith("start "))).toEqual([
+      `start ${CURRENT.version}`,
+      `start ${OLDER.version}`,
+    ]);
   }
 
   it("rolls back an update whose new Agent reports a ready Profile degraded", () => {
@@ -759,36 +771,44 @@ describe("update health check", { timeout: 120_000 }, () => {
 
   it("rolls back an update whose Profile is still preparing at the deadline", () => {
     const sandbox = updateFrom(BEFORE);
-    const startsAndWaits = recordSleeps(sandbox);
+    recordSleeps(sandbox);
     readinessAfterStart(sandbox, CURRENT.version, [
       fresh(SMALL, "ready"),
       { ...fresh(LARGE, "preparing"), detail: "Checking firecracker and prewarming the image" },
     ]);
 
     const result = run(sandbox, ["--update", "--ready-timeout", "2"]);
-    expect(result.status, `${result.stdout}\n${result.stderr}`).not.toBe(0);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
     expect(result.stderr).toMatch(
       new RegExp(
         `Profile ${LARGE} did not report ready within 2 seconds; it last reported preparing: Checking firecracker`,
       ),
     );
-    expect(startsAndWaits()).toEqual(["start", "sleep 2", "start"]);
+    expect(serviceEvents(sandbox)).toEqual([
+      `start ${CURRENT.version}`,
+      `sleep 2 on ${CURRENT.version}`,
+      "start 1.3.0",
+    ]);
     expectRolledBack(sandbox);
   });
 
   it("does not count a ready report from before the restart", () => {
     const sandbox = updateFrom(BEFORE);
-    const startsAndWaits = recordSleeps(sandbox);
+    recordSleeps(sandbox);
     // The control plane never hears from the new Agent: it still holds the old reports.
 
     const result = run(sandbox, ["--update", "--ready-timeout", "2"]);
-    expect(result.status, `${result.stdout}\n${result.stderr}`).not.toBe(0);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
     expect(result.stderr).toMatch(
       new RegExp(
         `Profile ${SMALL} did not report ready within 2 seconds; it has not reported since the Agent restarted`,
       ),
     );
-    expect(startsAndWaits()).toEqual(["start", "sleep 2", "start"]);
+    expect(serviceEvents(sandbox)).toEqual([
+      `start ${CURRENT.version}`,
+      `sleep 2 on ${CURRENT.version}`,
+      "start 1.3.0",
+    ]);
     expectRolledBack(sandbox);
   });
 
@@ -1361,9 +1381,8 @@ exec "$@"
   it("refuses a host that is not Linux, with the same message", () => {
     for (const system of ["Darwin", "MINGW64_NT-10.0"]) {
       const box = nodeSandbox();
-      const result = spawnSync("bash", [box.sandbox.scriptPath, ...nodeArgs(box.credential)], {
-        ...spawnOptions(box.sandbox),
-        env: { ...spawnOptions(box.sandbox).env, RC_TEST_UNAME: system },
+      const result = run(box.sandbox, nodeArgs(box.credential), {
+        env: { RC_TEST_UNAME: system },
       });
       expect(result.status, system).not.toBe(0);
       expect(result.stderr).toMatch(/needs Linux with systemd/);
