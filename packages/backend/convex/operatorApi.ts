@@ -62,8 +62,9 @@ export const workers = internalQuery({
  * The index is chosen from the arguments alone: a cursor is only valid for the
  * query that issued it, so a choice that read the data could break paging.
  *
- * Only markJobStarted sets `repo`, and every release has passed it GitHub's
- * bare repository name with the owner apart. No Attempt holds `owner/name`.
+ * Only markJobStarted sets `repo`, and the controller of every release has passed
+ * it GitHub's bare repository name with the owner apart. An Attempt stored under
+ * `owner/name` would not be found.
  *
  * `since` bounds `_creationTime`, which the controller's createAttempt sets in
  * the same mutation that writes `createdAt`.
