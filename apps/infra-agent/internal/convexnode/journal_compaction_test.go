@@ -23,13 +23,17 @@ func TestSettledHistoryDoesNotStopNewCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// One rewrite writes the full journal. An append per key would fsync ten thousand times.
+	// One rewrite writes all but the last record. An append per key would fsync ten thousand times.
 	j.records[bindingKey] = record{Key: bindingKey, ID: url + "|node-a", Outcome: outcomeSuccess}
-	for i := 0; len(j.records) < maxJournalKeys; i++ {
+	for i := 0; len(j.records) < maxJournalKeys-1; i++ {
 		key := fmt.Sprintf("node-a:dep%05d:deploy:node-a", i)
 		j.records[key] = record{Key: key, ID: fmt.Sprintf("cmd%05d", i), Outcome: outcomeSuccess}
 	}
 	if err = j.rewrite(); err != nil {
+		t.Fatal(err)
+	}
+	// The last key goes through append, which must accept keys up to the limit.
+	if err = j.append("node-a:last:deploy:node-a", "last", outcomeSuccess); err != nil {
 		t.Fatal(err)
 	}
 	_ = j.Close()
