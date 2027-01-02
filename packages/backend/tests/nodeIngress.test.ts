@@ -13,6 +13,7 @@ import {
   ingressServiceName,
 } from "../convex/infra/ingress";
 import schema from "../convex/schema";
+import { newKey, type NodeKey, signWithKey } from "./support/nodeKey";
 const modules = import.meta.glob("../convex/**/*.ts");
 const T0 = Date.parse("2026-11-06T00:00:00Z");
 beforeEach(() => {
@@ -23,22 +24,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-type Key = { pair: CryptoKeyPair; id: string };
-async function newKey(): Promise<Key> {
-  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
-  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-  return { pair, id: Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("") };
-}
-async function sign(key: Key, message: string) {
-  const signature = await crypto.subtle.sign(
-    "Ed25519",
-    key.pair.privateKey,
-    new TextEncoder().encode(message),
-  );
-  return btoa(String.fromCharCode(...new Uint8Array(signature)));
-}
-
-type Enrolled = { nodeId: Id<"nodes">; credential: string; key: Key };
+type Enrolled = { nodeId: Id<"nodes">; credential: string; key: NodeKey };
 
 async function fixture() {
   const t = convexTest(schema, modules);
@@ -52,14 +38,14 @@ async function fixture() {
       headers: { Authorization: `Bearer ${credential}`, "Content-Type": "application/json" },
       ...(data === undefined ? {} : { body: JSON.stringify(data) }),
     });
-  const prove = async (credential: string, key: Key) => {
+  const prove = async (credential: string, key: NodeKey) => {
     const address = { id: key.id, relay_urls: [], direct_addrs: ["127.0.0.1:4433"] };
     const res = await request("endpoint/challenge", credential, { address });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { challengeId: string; message: string };
     const published = await request("endpoint", credential, {
       challengeId: body.challengeId,
-      signature: await sign(key, body.message),
+      signature: await signWithKey(key, body.message),
     });
     expect(published.status).toBe(200);
   };

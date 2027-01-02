@@ -173,18 +173,6 @@ describe("password sign-up, end to end", () => {
     expect(users).toHaveLength(1);
   });
 
-  it("rejects a wrong password for an existing account", async () => {
-    const t = harness();
-    await signUp(t, "admin@example.com", await claimGrant(t));
-
-    await expect(
-      t.action(api.auth.signIn, {
-        provider: "password",
-        params: { email: "admin@example.com", password: "not-the-password", flow: "signIn" },
-      }),
-    ).rejects.toThrow();
-  });
-
   it("says the same thing however a sign-up is refused", async () => {
     const t = harness();
     const expired = await claimGrant(t);

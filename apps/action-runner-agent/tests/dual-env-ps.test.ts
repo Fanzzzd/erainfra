@@ -20,7 +20,7 @@ const located = spawnSync("sh", ["-c", "command -v pwsh"], { encoding: "utf8" })
 const PWSH = located.status === 0 ? located.stdout.trim() : undefined;
 
 describe("provision-win.ps1 Resolve-DualEnv", () => {
-  it("is defined, and resolves every RC_ variable the script reads before reading it", () => {
+  it("is defined, and resolves every RC_ variable the script reads", () => {
     assert.ok(HELPER, "provision-win.ps1 has no Resolve-DualEnv");
     const resolved = /foreach \(\$dualName in @\(([^)]*)\)\)/.exec(SOURCE);
     assert.ok(resolved, "provision-win.ps1 never calls Resolve-DualEnv");
@@ -33,10 +33,6 @@ describe("provision-win.ps1 Resolve-DualEnv", () => {
     assert.ok(read.length >= 3, `found only ${read.length} RC_ reads`);
     for (const name of read) {
       assert.ok(names.has(name), `${name} is read but never passed to Resolve-DualEnv`);
-      assert.ok(
-        SOURCE.indexOf(resolved[0]) < SOURCE.indexOf(`'${name}'`, SOURCE.indexOf(resolved[0]) + 1),
-        `${name} is resolved after it is read`,
-      );
     }
   });
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,23 @@ import (
 
 func TestMetadataClientUsesMMDSv2WithoutLeakingJIT(t *testing.T) {
 	const secret = "single-use-jit"
+	// Every field, so a client that copies them one by one cannot lose one.
+	want := Metadata{
+		Kind:              "ci",
+		RunnerName:        "runner-a",
+		JITConfig:         secret,
+		Command:           []string{"true"},
+		ResultToken:       "result-token",
+		CacheURL:          "http://10.0.0.1:8080/",
+		CacheServiceV2:    "true",
+		CacheServiceURL:   "http://10.0.0.1:8081",
+		CacheRunnerToken:  "erainfra-cache-runner-v1.payload.signature",
+		RegistryMirrorURL: "http://10.0.0.1:5000",
+		AptMirrorURL:      "http://10.0.0.1:3142",
+		GitMirror:         true,
+		ShutdownOnExit:    true,
+	}
+	malformed := false
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/latest/api/token":
@@ -26,57 +44,42 @@ func TestMetadataClientUsesMMDSv2WithoutLeakingJIT(t *testing.T) {
 				http.Error(response, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(response).Encode(Metadata{
-				RunnerName:     "runner-a",
-				JITConfig:      secret,
-				ShutdownOnExit: true,
-			})
+			if malformed {
+				_, _ = response.Write([]byte(`{"runner_name":"runner-a","runner_jit_config":"` + secret + `","git_mirror":"yes"}`))
+				return
+			}
+			_ = json.NewEncoder(response).Encode(want)
 		default:
 			http.NotFound(response, request)
 		}
 	}))
 	defer server.Close()
 
-	metadata, err := NewMetadataClient(server.URL, server.Client()).Fetch(t.Context())
+	client := NewMetadataClient(server.URL, server.Client())
+	metadata, err := client.Fetch(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if metadata.RunnerName != "runner-a" || metadata.JITConfig != secret {
-		t.Fatalf("metadata = %#v", metadata)
+	if !reflect.DeepEqual(metadata, want) {
+		t.Fatalf("metadata = %#v, want %#v", metadata, want)
 	}
-	if strings.Contains(errString(err), secret) {
-		t.Fatal("JIT leaked into an error")
-	}
-}
-
-func TestMetadataCarriesTheRunnerBearer(t *testing.T) {
-	const bearer = "erainfra-cache-runner-v1.payload.signature"
-	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		switch request.URL.Path {
-		case "/latest/api/token":
-			_, _ = response.Write([]byte("mmds-token"))
-		case "/latest/meta-data/runner-center":
-			_ = json.NewEncoder(response).Encode(Metadata{
-				RunnerName:       "runner-a",
-				JITConfig:        "jit",
-				CacheRunnerToken: bearer,
-				ShutdownOnExit:   true,
-			})
-		default:
-			http.NotFound(response, request)
+	// The host offers each of these on its own, so none may depend on another.
+	for name, alone := range map[string]Metadata{
+		"cache":           {CacheURL: "http://10.0.0.1:8080/", CacheRunnerToken: "bearer"},
+		"cache service":   {CacheServiceURL: "http://10.0.0.1:8081", CacheRunnerToken: "bearer"},
+		"registry mirror": {RegistryMirrorURL: "http://10.0.0.1:5000"},
+		"APT mirror":      {AptMirrorURL: "http://10.0.0.1:3142"},
+		"Git mirror":      {GitMirror: true},
+	} {
+		want = alone
+		want.RunnerName, want.JITConfig, want.ShutdownOnExit = "runner-a", secret, true
+		if metadata, err = client.Fetch(t.Context()); err != nil || !reflect.DeepEqual(metadata, want) {
+			t.Errorf("%s alone: metadata = %#v, %v, want %#v", name, metadata, err, want)
 		}
-	}))
-	defer server.Close()
-
-	metadata, err := NewMetadataClient(server.URL, server.Client()).Fetch(t.Context())
-	if err != nil {
-		t.Fatal(err)
 	}
-	if metadata.CacheRunnerToken != bearer {
-		t.Fatalf("cache_runner_token = %q, want %q", metadata.CacheRunnerToken, bearer)
-	}
-	if err := metadata.Validate(); err != nil {
-		t.Fatalf("a bearer-carrying metadata failed validation: %v", err)
+	malformed = true
+	if _, err := client.fetchOnce(t.Context()); err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("malformed metadata must fail without naming the JIT: %v", err)
 	}
 }
 
@@ -141,13 +144,6 @@ func TestMetadataCacheEndpointIsCheckedAtTheReadingEdge(t *testing.T) {
 			t.Fatalf("invalid cache endpoint accepted: %+v", metadata)
 		}
 	}
-}
-
-func errString(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
 }
 
 func TestMetadataClientCachesTokenAndRefreshesOn401(t *testing.T) {

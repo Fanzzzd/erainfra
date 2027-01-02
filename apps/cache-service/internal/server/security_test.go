@@ -21,14 +21,24 @@ import (
 
 // forgeToken mints a token from arbitrary claims, which the issuer refuses to
 // do. It exists so the tests can present the shapes an attacker would: a token
-// with no repository claim, one signed with the wrong key, one already expired.
+// that names no Runner, one signed with the wrong key, one already expired.
 func forgeToken(t *testing.T, key []byte, claims map[string]any) string {
 	t.Helper()
 	payload, err := json.Marshal(claims)
 	if err != nil {
 		t.Fatal(err)
 	}
-	signed := "erainfra-cache-v1." + base64.RawURLEncoding.EncodeToString(payload)
+	// The prefix comes from a real token, so its one owner stays cachetoken.
+	issuer, err := cachetoken.NewIssuer(signingKey, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, _, err := issuer.IssueRunner("runner-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix, _, _ := strings.Cut(issued, ".")
+	signed := prefix + "." + base64.RawURLEncoding.EncodeToString(payload)
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(signed))
 	return signed + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
@@ -90,27 +100,26 @@ func TestRule1AnotherRepositoryIsDeniedTheSameKey(t *testing.T) {
 }
 
 // "A request whose token carries no such claim is rejected rather than
-// defaulted." The capture is why nothing else can carry it: the client sends
-// key and version and nothing that names a repository (L008, L020), so any
-// repository identity read out of a request is identity the job chose.
-func TestRule1TokenWithoutARepositoryClaimIsRejected(t *testing.T) {
+// defaulted." The token names a Runner and the pushed facts name its
+// repository, so a token that names no usable Runner has no repository. Facts
+// sit under each bad name here, so only the token check can refuse it.
+func TestRule1TokenWithoutAUsableRunnerClaimIsRejected(t *testing.T) {
 	h := newHarness(t, nil)
-	expiry := h.now().Add(time.Hour).Unix()
+	expiry := h.now().Add(time.Hour)
 
 	for name, claims := range map[string]map[string]any{
-		"no repository field": {"ref": "refs/heads/main", "permission": "read-write", "exp": expiry},
-		"empty repository":    {"repository": "", "ref": "refs/heads/main", "permission": "read-write", "exp": expiry},
-		"not owner/name":      {"repository": "erainfra", "ref": "refs/heads/main", "permission": "read-write", "exp": expiry},
-		"path traversal":      {"repository": "../../etc", "ref": "refs/heads/main", "permission": "read-write", "exp": expiry},
+		"no runner field": {"exp": expiry.Unix()},
+		"empty runner":    {"runner": "", "exp": expiry.Unix()},
+		"path traversal":  {"runner": "../../etc", "exp": expiry.Unix()},
 	} {
 		t.Run(name, func(t *testing.T) {
-			token := forgeToken(t, signingKey, claims)
-			response := h.do(http.MethodGet,
-				v1Path("cache")+"?keys=key-A1&version="+versionA, token, nil, nil)
-			readAll(t, response)
-			if response.StatusCode != http.StatusUnauthorized {
-				t.Fatalf("status = %d, want 401 — a missing claim is rejected, never defaulted",
-					response.StatusCode)
+			runner, _ := claims["runner"].(string)
+			h.server.registerFacts(runner, cachetoken.JobFacts{
+				Repository: "Fanzzzd/erainfra", RepositoryID: 1313003910, Event: "push",
+				Ref: "refs/heads/main", DefaultBranch: "refs/heads/main",
+			}, expiry)
+			if status := h.restoreStatus(forgeToken(t, signingKey, claims), "key-A1", versionA); status != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401: a missing claim is rejected, never defaulted", status)
 			}
 		})
 	}
@@ -118,18 +127,32 @@ func TestRule1TokenWithoutARepositoryClaimIsRejected(t *testing.T) {
 
 func TestRule1ForgedAndExpiredTokensAreRejected(t *testing.T) {
 	h := newHarness(t, nil)
-	valid := map[string]any{
-		"repository": "Fanzzzd/erainfra", "ref": "refs/heads/main",
-		"permission": "read-write", "exp": h.now().Add(time.Hour).Unix(),
+	h.pushRunnerFacts("runner-a", h.now().Add(time.Hour))
+	valid := map[string]any{"runner": "runner-a", "exp": h.now().Add(time.Hour).Unix()}
+	expired := map[string]any{"runner": "runner-a", "exp": h.now().Add(-time.Hour).Unix()}
+
+	// The control: the same claims, signed and in date, reach the cache and miss.
+	if status := h.restoreStatus(forgeToken(t, signingKey, valid), "key-A1", versionA); status != http.StatusNoContent {
+		t.Fatalf("valid token = %d, want a 204 miss", status)
 	}
-	expired := map[string]any{
-		"repository": "Fanzzzd/erainfra", "ref": "refs/heads/main",
-		"permission": "read-write", "exp": h.now().Add(-time.Hour).Unix(),
+
+	// The token for one job, which the service took before it took a Runner's.
+	jobToken, _, err := h.issuer.Issue(cachetoken.JobFacts{
+		Repository:    "Fanzzzd/erainfra",
+		RepositoryID:  1,
+		Event:         "push",
+		Ref:           "refs/heads/main",
+		DefaultBranch: "refs/heads/main",
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	for name, token := range map[string]string{
+		"a job's own token":       jobToken,
 		"signed with another key": forgeToken(t, []byte("a-different-key-that-is-long-enough-0123456789"), valid),
 		"already expired":         forgeToken(t, signingKey, expired),
+		"no expiry":               forgeToken(t, signingKey, map[string]any{"runner": "runner-a"}),
 		"no token at all":         "",
 		"not a token":             "hello",
 	} {

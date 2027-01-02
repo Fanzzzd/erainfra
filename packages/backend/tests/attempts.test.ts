@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
 import { convexTest, type TestConvex } from "convex-test";
 import { describe, expect, it, vi } from "vitest";
@@ -15,6 +15,7 @@ import {
 } from "../convex/attemptCounts";
 import { ATTEMPT_LIST_LIMIT, queueWaitMs, workflowRunUrl } from "../convex/attempts";
 import schema from "../convex/schema";
+import { convexModules } from "./support/convexModules.ts";
 
 const modules = import.meta.glob("../convex/**/*.ts");
 const OPERATOR = { subject: "operator", issuer: "https://example.test" };
@@ -142,20 +143,6 @@ describe("attempts.list", () => {
     expect(waiting?.machineName).toBeUndefined();
   });
 });
-
-function convexModules(directory: URL, prefix = ""): Array<{ name: string; url: URL }> {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const name = `${prefix}${entry.name}`;
-    if (entry.isDirectory()) {
-      return entry.name === "_generated"
-        ? []
-        : convexModules(new URL(`${entry.name}/`, directory), `${name}/`);
-    }
-    return entry.isFile() && entry.name.endsWith(".ts")
-      ? [{ name, url: new URL(entry.name, directory) }]
-      : [];
-  });
-}
 
 describe("attempts.runsToday", () => {
   it("requires a dashboard session", async () => {
@@ -534,7 +521,7 @@ describe("attempts.runsToday", () => {
   });
 
   it("keeps attemptCounts.ts as the only backend module inserting into attempts", () => {
-    const directInserts = convexModules(new URL("../convex/", import.meta.url))
+    const directInserts = convexModules()
       .filter(({ name }) => name !== "attemptCounts.ts")
       .filter(({ url }) => /\.insert\(\s*["']attempts["']/.test(readFileSync(url, "utf8")))
       .map(({ name }) => name);

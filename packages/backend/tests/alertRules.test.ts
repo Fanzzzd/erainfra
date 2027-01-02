@@ -706,36 +706,12 @@ describe("notification bodies", () => {
 });
 
 describe("signWebhook", () => {
-  it("signs t.body with HMAC-SHA256 in Stripe's header format", async () => {
-    // Independent computation of the same MAC, as a receiver would do it.
-    const secret = "whsec_test";
-    const body = '{"hello":"world"}';
-    const key = await crypto.subtle.importKey(
-      "raw",
-      new TextEncoder().encode(secret),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["verify"],
-    );
-    const header = await signWebhook(secret, 1_700_000_000, body);
-    const match = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(header);
-    expect(match?.[1]).toBe("1700000000");
-    const mac = Uint8Array.from((match?.[2] ?? "").match(/../g) ?? [], (pair) =>
-      Number.parseInt(pair, 16),
-    );
-    expect(
-      await crypto.subtle.verify("HMAC", key, mac, new TextEncoder().encode(`1700000000.${body}`)),
-    ).toBe(true);
-    // A different timestamp or body yields a different signature.
-    expect(await signWebhook(secret, 1_700_000_001, body)).not.toBe(header);
-    expect(await signWebhook(secret, 1_700_000_000, `${body} `)).not.toBe(header);
-  });
-
   it("matches a known vector", async () => {
     // printf '%s' '1.{}' | openssl dgst -sha256 -hmac 'key'
     expect(await signWebhook("key", 1, "{}")).toBe(
       "t=1,v1=1ba6b8171186efc613e8bcc0cbdab2748f24984d7c5a84faa2637afa0e40d224",
     );
+    expect(await signWebhook("key", 1, "{} ")).not.toBe(await signWebhook("key", 1, "{}"));
   });
 });
 

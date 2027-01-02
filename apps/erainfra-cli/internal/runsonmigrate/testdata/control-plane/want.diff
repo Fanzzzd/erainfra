@@ -102,3 +102,23 @@
      steps: [{ run: "true" }]
  
    escaped:
+--- a/.github/workflows/crlf.yaml
++++ b/.github/workflows/crlf.yaml
+@@ -2,6 +2,6 @@
+ on: push
+ jobs:
+   build:
+-    runs-on: ubuntu-latest
++    runs-on: erainfra-4vcpu-ubuntu-2604
+     steps:
+       - run: echo crlf
+--- a/.github/workflows/no-final-newline.yml
++++ b/.github/workflows/no-final-newline.yml
+@@ -2,4 +2,4 @@
+ jobs:
+   last:
+     steps: [{ run: "true" }]
+-    runs-on: macos-latest
+\ No newline at end of file
++    runs-on: erainfra-6vcpu-macos-15
+\ No newline at end of file

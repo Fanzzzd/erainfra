@@ -3,7 +3,6 @@
 // test. Nothing here reaches a network.
 import { generateKeyPairSync } from "node:crypto";
 
-import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
@@ -11,10 +10,9 @@ import type { Id } from "../convex/_generated/dataModel";
 import { isRouteLabel } from "../convex/infra/ingress";
 import { FAILOVER_GRACE_MS, NODE_SILENCE_MS } from "../convex/infra/policy";
 import { implicitSpec, parseSpec } from "../convex/infra/spec";
-import schema from "../convex/schema";
+import { appFleet } from "./support/appFleet.ts";
 import { sign } from "./support/webhookSignature.ts";
 
-const modules = import.meta.glob("../convex/**/*.ts");
 const T0 = Date.parse("2026-11-06T00:00:00Z");
 
 const SHOP_SPEC = `
@@ -57,121 +55,13 @@ afterEach(() => {
     delete process.env[name];
 });
 
-type Outcome = "success" | "failure" | "unknown";
-type Cmd = { id: Id<"nodeCommands">; idempotencyKey: string; kind: string };
-
-async function setup(names = ["node-a", "node-b", "node-c"]) {
-  const t = convexTest(schema, modules);
-  const owner = await t.run((ctx) => ctx.db.insert("users", { email: "o@x.dev", role: "owner" }));
-  const human = t.withIdentity({ subject: `${owner}|session` });
-  const nodes: Record<string, { nodeId: Id<"nodes">; credential: string }> = {};
-  for (const name of names) nodes[name] = await human.mutation(api.infra.nodes.enroll, { name });
-  const admin = (await human.mutation(api.apiTokens.create, { name: "ci", scope: "admin" })).token;
-  const reader = (await human.mutation(api.apiTokens.create, { name: "ro", scope: "read" })).token;
-
-  const beat = async (...which: string[]) => {
-    for (const name of which.length ? which : names)
-      await t.mutation(internal.infra.nodeState.heartbeat, {
-        credential: nodes[name].credential,
-        version: "test",
-      });
-  };
-  // Let every scheduled tick and kick run. They sit on real zero-delay timers.
-  const settle = () => t.finishAllScheduledFunctions(() => {});
-  const nodeApi = (path: string, name: string, data?: unknown) =>
-    t.fetch(`/api/v1/nodes/${path}`, {
-      method: data === undefined ? "GET" : "POST",
-      headers: {
-        Authorization: `Bearer ${nodes[name].credential}`,
-        "Content-Type": "application/json",
-      },
-      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
-    });
+async function setup(names?: string[]) {
+  const fleet = await appFleet(SHOP_SPEC, names);
+  const reader = (await fleet.human.mutation(api.apiTokens.create, { name: "ro", scope: "read" }))
+    .token;
   const operator = (path: string, token: string, data?: unknown) =>
-    t.fetch(`/api/v1/${path}`, {
-      method: data === undefined ? "GET" : "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
-    });
-  const pending = async (name: string): Promise<Cmd[]> =>
-    (
-      await t.query(internal.infra.nodeState.pending, {
-        credential: nodes[name].credential,
-        cursor: null,
-      })
-    ).commands;
-
-  /**
-   * One poll of a simulated Infra Agent over the real Node HTTP API: claim each unsettled command,
-   * fetch its payload, let `decide` say how it went, report. Returns what it saw.
-   */
-  const agent = async (
-    name: string,
-    decide: (payload: any, cmd: Cmd) => { outcome: Outcome; spec?: string } = () => ({
-      outcome: "success",
-    }),
-  ) => {
-    const seen: Array<{ cmd: Cmd; payload: any }> = [];
-    for (const cmd of await pending(name)) {
-      const claim = await nodeApi("commands/claim", name, { commandId: cmd.id, owner: name });
-      expect(claim.status).toBe(200);
-      const { epoch } = (await claim.json()) as { epoch: number };
-      const body = { commandId: cmd.id, owner: name, epoch };
-      const payload = await nodeApi("commands/payload", name, body);
-      expect(payload.status).toBe(200);
-      const p = await payload.json();
-      seen.push({ cmd, payload: p });
-      const result = decide(p, cmd);
-      const reported = await nodeApi("commands/result", name, { ...body, ...result });
-      expect(reported.status).toBe(200);
-    }
-    await settle();
-    return seen;
-  };
-  const deployment = (id: string) =>
-    t.run(async (ctx) => (await ctx.db.get(id as Id<"appDeployments">))!);
-  const upload = async (bytes = "source-tarball") =>
-    t.run((ctx) => ctx.storage.store(new Blob([bytes])));
-  const startUpload = async (app: string, storageId: string, extra: object = {}) => {
-    const res = await operator("deployments", admin, {
-      app,
-      upload: storageId,
-      buildNode: "node-a",
-      node: "node-a",
-      ...extra,
-    });
-    expect(res.status).toBe(202);
-    const id = ((await res.json()) as { deployment: { id: string } }).deployment.id;
-    await settle();
-    return id;
-  };
-
-  /** Drive a full deploy of the shop App from an upload to `done`. */
-  const deployShop = async () => {
-    const id = await startUpload("shop", await upload());
-    await agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
-    await agent("node-a"); // build web
-    await agent("node-a"); // deploy web
-    await agent("node-b"); // deploy db
-    return id;
-  };
-  return {
-    t,
-    human,
-    nodes,
-    admin,
-    reader,
-    beat,
-    settle,
-    nodeApi,
-    operator,
-    pending,
-    agent,
-    deployment,
-    upload,
-    startUpload,
-    deployShop,
-  };
+    fleet.operatorApi(data === undefined ? "GET" : "POST", path, token, data);
+  return { ...fleet, reader, operator };
 }
 
 /** A spec whose every service is routed with `route: true`. */
@@ -238,7 +128,7 @@ describe("deploy pipeline", () => {
     const s = await setup();
     await s.beat();
     const id = await s.startUpload("shop-", await s.upload(), { port: 8080 });
-    await s.agent("node-a", () => ({ outcome: "success", spec: "" }));
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec: "" }));
     expect(await s.deployment(id)).toMatchObject({
       stage: "failed",
       error: expect.stringMatching(/^service "web": route: true gives the label "shop-"/),
@@ -259,7 +149,7 @@ describe("deploy pipeline", () => {
     const id = await s.startUpload("shop", storageId);
     expect((await s.deployment(id)).stage).toBe("reading-spec");
 
-    const spec = await s.agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
+    const spec = await s.infraAgent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
     expect(spec).toHaveLength(1);
     expect(spec[0].cmd.idempotencyKey).toBe(`${id}:spec:${s.nodes["node-a"].nodeId}`);
     // The build Node fetches the upload through a URL in its claimed payload, not a credential.
@@ -267,7 +157,7 @@ describe("deploy pipeline", () => {
     expect(spec[0].payload.source.url).toMatch(/^https?:\/\//);
     expect((await s.deployment(id)).stage).toBe("building");
 
-    const build = await s.agent("node-a");
+    const build = await s.infraAgent("node-a");
     expect(build.map((b) => b.payload)).toEqual([
       {
         kind: "build",
@@ -280,8 +170,8 @@ describe("deploy pipeline", () => {
     ]);
     expect((await s.deployment(id)).stage).toBe("deploying");
 
-    const onA = await s.agent("node-a");
-    const onB = await s.agent("node-b");
+    const onA = await s.infraAgent("node-a");
+    const onB = await s.infraAgent("node-b");
     expect(onA[0].cmd.idempotencyKey).toBe(`${id}:deploy:${s.nodes["node-a"].nodeId}`);
     const web = onA[0].payload.services[0];
     expect(web).toMatchObject({ name: "web", route: "shop" });
@@ -363,10 +253,10 @@ describe("deploy pipeline", () => {
     // A redeploy gets the same host ports back: they are stable per (Node, key).
     await s.beat();
     const again = await s.startUpload("shop", await s.upload());
-    await s.agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
-    await s.agent("node-a");
-    const redeployed = await s.agent("node-a");
-    await s.agent("node-b");
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
+    await s.infraAgent("node-a");
+    const redeployed = await s.infraAgent("node-a");
+    await s.infraAgent("node-b");
     expect((await s.deployment(again)).stage).toBe("done");
     expect(redeployed[0].payload.services[0]).toMatchObject({ port: web.port });
     expect(redeployed[0].payload.services[0].env.DB_PORT).toBe(web.env.DB_PORT);
@@ -377,8 +267,8 @@ describe("deploy pipeline", () => {
     await s.beat();
     const storageId = await s.upload();
     const id = await s.startUpload("shop", storageId);
-    await s.agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
-    await s.agent("node-a", () => ({ outcome: "failure" }));
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
+    await s.infraAgent("node-a", () => ({ outcome: "failure" }));
     const run = await s.deployment(id);
     expect(run).toMatchObject({ stage: "failed", detail: "building" });
     expect(run.error).toContain("build-web failed on node-a");
@@ -411,7 +301,7 @@ describe("deploy pipeline", () => {
 
     await s.beat();
     const second = await s.startUpload("shop", await s.upload());
-    await s.agent("node-a", () => ({ outcome: "unknown" }));
+    await s.infraAgent("node-a", () => ({ outcome: "unknown" }));
     expect((await s.deployment(second)).error).toContain("unknown outcome");
   });
 
@@ -480,7 +370,7 @@ describe("deploy pipeline", () => {
       `${one}:spec:${s.nodes["node-a"].nodeId}`,
     ]);
 
-    await s.agent("node-a", () => ({ outcome: "failure" }));
+    await s.infraAgent("node-a", () => ({ outcome: "failure" }));
     expect((await s.deployment(one)).stage).toBe("failed");
     expect((await s.deployment(two)).stage).toBe("reading-spec");
     expect((await s.deployment(two)).leaseEpoch).toBe((await s.deployment(one)).leaseEpoch! + 1);
@@ -512,10 +402,10 @@ describe("adopting a container (erainfra deploy --adopt)", () => {
     const s = await setup();
     await s.beat();
     const id = await s.startUpload("shop", await s.upload(), { adopt: ["shop-web"] });
-    await s.agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
-    await s.agent("node-a"); // build web
-    const onA = await s.agent("node-a");
-    const onB = await s.agent("node-b");
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
+    await s.infraAgent("node-a"); // build web
+    const onA = await s.infraAgent("node-a");
+    const onB = await s.infraAgent("node-b");
     expect(onA[0].payload).toMatchObject({ kind: "deploy", app: "shop", adopt: ["shop-web"] });
     expect(onB[0].payload.adopt).toBeUndefined();
     expect((await s.deployment(id)).stage).toBe("done");
@@ -527,9 +417,9 @@ describe("adopting a container (erainfra deploy --adopt)", () => {
 
     // The next deploy adopts nothing unless it asks again.
     await s.startUpload("shop", await s.upload());
-    await s.agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
-    await s.agent("node-a");
-    const again = await s.agent("node-a");
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
+    await s.infraAgent("node-a");
+    const again = await s.infraAgent("node-a");
     expect(again[0].payload.kind).toBe("deploy");
     expect(again[0].payload.adopt).toBeUndefined();
   });
@@ -538,7 +428,7 @@ describe("adopting a container (erainfra deploy --adopt)", () => {
     const s = await setup();
     await s.beat();
     const id = await s.startUpload("shop", await s.upload(), { adopt: ["shop-cache"] });
-    await s.agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
     const run = await s.deployment(id);
     expect(run.stage).toBe("failed");
     expect(run.error).toBe(
@@ -583,7 +473,7 @@ services:
 async function drive(s: Awaited<ReturnType<typeof setup>>, spec: string) {
   for (let i = 0; i < 6; i++)
     for (const name of Object.keys(s.nodes))
-      await s.agent(name, (_p, c) =>
+      await s.infraAgent(name, (_p, c) =>
         c.kind === "spec" ? { outcome: "success", spec } : { outcome: "success" },
       );
 }
@@ -777,7 +667,7 @@ describe("push-to-deploy", () => {
         },
       );
     });
-    const seen = await s.agent("node-a", () => ({
+    const seen = await s.infraAgent("node-a", () => ({
       outcome: "success",
       spec: "services:\n  web:\n    build: .\n    port: 8080\n    route: true\n",
     }));
@@ -802,8 +692,8 @@ describe("push-to-deploy", () => {
     );
     expect(dump).not.toContain("ghs_minted");
 
-    await s.agent("node-a"); // build
-    await s.agent("node-a"); // deploy
+    await s.infraAgent("node-a"); // build
+    await s.infraAgent("node-a"); // deploy
     const status = await s.t.run((ctx) => ctx.db.get(binding));
     expect(status?.lastStatus).toMatchObject({ sha, ok: true, stage: "done" });
   });
@@ -877,13 +767,6 @@ describe("webhook secrets", () => {
   });
 });
 
-type Key = { pair: CryptoKeyPair; id: string };
-async function newKey(): Promise<Key> {
-  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
-  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-  return { pair, id: Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("") };
-}
-
 describe("mesh links from the pipeline", () => {
   it("publishes cross-Node needs and the registry links in each Node's mesh snapshot", async () => {
     process.env.ERAINFRA_REGISTRY = "127.0.0.1:5000";
@@ -891,29 +774,8 @@ describe("mesh links from the pipeline", () => {
     const s = await setup();
     await s.beat();
     // Each Node proves its endpoint key the way connect-convex does with its sidecar.
-    const keys: Record<string, Key> = {};
-    for (const name of ["node-a", "node-b", "node-c"]) {
-      keys[name] = await newKey();
-      const address = { id: keys[name].id, relay_urls: [], direct_addrs: ["127.0.0.1:4433"] };
-      const challenge = await s.nodeApi("endpoint/challenge", name, { address });
-      expect(challenge.status).toBe(200);
-      const { challengeId, message } = (await challenge.json()) as {
-        challengeId: string;
-        message: string;
-      };
-      const signature = new Uint8Array(
-        await crypto.subtle.sign(
-          "Ed25519",
-          keys[name].pair.privateKey,
-          new TextEncoder().encode(message),
-        ),
-      );
-      const published = await s.nodeApi("endpoint", name, {
-        challengeId,
-        signature: btoa(String.fromCharCode(...signature)),
-      });
-      expect(published.status).toBe(200);
-    }
+    const keys: Record<string, string> = {};
+    for (const name of ["node-a", "node-b", "node-c"]) keys[name] = await s.prove(name);
     const snapshot = async (name: string) => {
       const res = await s.nodeApi("state", name);
       expect(res.status).toBe(200);
@@ -921,17 +783,17 @@ describe("mesh links from the pipeline", () => {
     };
 
     const id = await s.startUpload("shop", await s.upload());
-    await s.agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
     // Planning wired the registry before the build: node-a pushes, node-a and node-b pull.
     expect((await snapshot("node-a")).links).toContainEqual({
       name: "registry-node-a",
-      peer: keys["node-c"].id,
+      peer: keys["node-c"],
       service: "registry-node-a",
       listen: "127.0.0.1:5000",
     });
-    await s.agent("node-a"); // build
-    const deployedA = await s.agent("node-a");
-    await s.agent("node-b");
+    await s.infraAgent("node-a"); // build
+    const deployedA = await s.infraAgent("node-a");
+    await s.infraAgent("node-b");
     expect((await s.deployment(id)).stage).toBe("done");
     const web = deployedA[0].payload.services[0];
     const db = (await s.t.run((ctx) => ctx.db.query("apps").first()))!.services.find(
@@ -943,11 +805,11 @@ describe("mesh links from the pipeline", () => {
     expect(b.exposures).toContainEqual({
       name: "shop-db",
       target: `127.0.0.1:${db.port}`,
-      allowed_peers: [keys["node-a"].id],
+      allowed_peers: [keys["node-a"]],
     });
     expect(b.links).toContainEqual({
       name: "registry-node-b",
-      peer: keys["node-c"].id,
+      peer: keys["node-c"],
       service: "registry-node-b",
       listen: "127.0.0.1:5000",
     });
@@ -958,7 +820,7 @@ describe("mesh links from the pipeline", () => {
     expect(a.v).toBe(2);
     expect(a.links).toContainEqual({
       name: "shop-db",
-      peer: keys["node-b"].id,
+      peer: keys["node-b"],
       service: "shop-db",
       listen: `bridge:${web.env.DB_PORT}`,
     });
@@ -967,8 +829,8 @@ describe("mesh links from the pipeline", () => {
     // node-c, the registry Node, grants each consumer its own link and nothing else.
     const c = await snapshot("node-c");
     expect(c.exposures).toEqual([
-      { name: "registry-node-a", target: "127.0.0.1:5000", allowed_peers: [keys["node-a"].id] },
-      { name: "registry-node-b", target: "127.0.0.1:5000", allowed_peers: [keys["node-b"].id] },
+      { name: "registry-node-a", target: "127.0.0.1:5000", allowed_peers: [keys["node-a"]] },
+      { name: "registry-node-b", target: "127.0.0.1:5000", allowed_peers: [keys["node-b"]] },
     ]);
     expect(c.links).toEqual([]);
     // Snapshots without a scoped listener stay version 1, for agents that know only it.
@@ -997,7 +859,7 @@ describe("mesh links from the pipeline", () => {
       }),
     );
     const id = await s.startUpload("shop", await s.upload());
-    await s.agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
     expect(await s.deployment(id)).toMatchObject({
       stage: "failed",
       error: "the mesh link name registry-node-a is taken by a link someone declared",
@@ -1027,7 +889,7 @@ describe("mesh links from the pipeline", () => {
       );
       const spec = "services:\n  web:\n    build: .\n    port: 80\n    route: true\n";
       const id = await s.startUpload("built", await s.upload());
-      await s.agent("node-a", () => ({ outcome: "success", spec }));
+      await s.infraAgent("node-a", () => ({ outcome: "success", spec }));
       const run = await s.deployment(id);
       expect(run.error).toBeUndefined();
       expect(run.stage).toBe("building");
@@ -1043,7 +905,7 @@ describe("mesh links from the pipeline", () => {
     await s.beat();
     const attempt = async () => {
       const id = await s.startUpload("shop", await s.upload());
-      await s.agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
+      await s.infraAgent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
       const run = await s.deployment(id);
       expect(run.stage).toBe("failed");
       expect(run.detail).toBe("planning");
@@ -1082,7 +944,7 @@ describe("mesh links from the pipeline", () => {
       buildNode: "solo",
       node: "solo",
     });
-    await s.agent("solo", () => ({ outcome: "success", spec }));
+    await s.infraAgent("solo", () => ({ outcome: "success", spec }));
     const run = await s.deployment(id);
     expect(run.error).toBeUndefined();
     expect(run.stage).toBe("building");
@@ -1094,8 +956,8 @@ describe("mesh links from the pipeline", () => {
     await s.beat();
     const spec = "services:\n  web:\n    image: nginx:1\n    port: 80\n    route: true\n";
     const id = await s.startUpload("plain", await s.upload());
-    await s.agent("node-a", () => ({ outcome: "success", spec }));
-    await s.agent("node-a");
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec }));
+    await s.infraAgent("node-a");
     expect((await s.deployment(id)).stage).toBe("done");
   });
 });
@@ -1156,7 +1018,7 @@ describe("failover", () => {
 
     const routeBefore = await s.t.run((ctx) => ctx.db.query("appRoutes").first());
     expect(routeBefore?.nodeId).toBe(a);
-    const onB = await s.agent("node-b");
+    const onB = await s.infraAgent("node-b");
     expect(onB[0].payload.services.map((x: { name: string; image: string }) => x.name)).toEqual([
       "web",
       "db",
@@ -1213,27 +1075,8 @@ describe("failover", () => {
       }),
     );
     // node-c is a gateway; node-b and node-c prove their mesh keys.
-    const prove = async (name: string) => {
-      const key = await newKey();
-      const address = { id: key.id, relay_urls: [], direct_addrs: ["127.0.0.1:4433"] };
-      const res = await s.nodeApi("endpoint/challenge", name, { address });
-      expect(res.status).toBe(200);
-      const { challengeId, message } = (await res.json()) as {
-        challengeId: string;
-        message: string;
-      };
-      const signature = new Uint8Array(
-        await crypto.subtle.sign("Ed25519", key.pair.privateKey, new TextEncoder().encode(message)),
-      );
-      const published = await s.nodeApi("endpoint", name, {
-        challengeId,
-        signature: btoa(String.fromCharCode(...signature)),
-      });
-      expect(published.status).toBe(200);
-      return key.id;
-    };
-    const idB = await prove("node-b");
-    const idC = await prove("node-c");
+    const idB = await s.prove("node-b");
+    const idC = await s.prove("node-c");
     await s.human.mutation(api.infra.nodes.setPlacementRoles, { nodeId: c, roles: ["gateway"] });
 
     let now = T0 + NODE_SILENCE_MS + 1_000;
@@ -1245,7 +1088,7 @@ describe("failover", () => {
     await s.beat("node-b", "node-c");
     const [runId] = await s.t.mutation(internal.infra.failover.check, {});
     await s.settle();
-    await s.agent("node-b");
+    await s.infraAgent("node-b");
     expect((await s.deployment(runId)).stage).toBe("done");
 
     const newPort = (await allocation(b, "shop/web"))!.port;
@@ -1303,7 +1146,7 @@ describe("failover", () => {
     const run = await s.deployment(runId);
     // node-a is the first survivor; db joins web there.
     expect(run.failover).toMatchObject({ toNodeId: a });
-    await s.agent("node-a");
+    await s.infraAgent("node-a");
     expect((await s.deployment(runId)).stage).toBe("done");
     const app = await s.t.run((ctx) => ctx.db.query("apps").first());
     expect(app?.nodeId).toBe(a);
@@ -1326,8 +1169,8 @@ describe("the registry Node is needed only by Nodes that use the registry", () =
     const spec =
       "services:\n  web:\n    image: traefik/whoami:v1.10\n    port: 80\n    route: true\n";
     const id = await s.startUpload("hello-retire", await s.upload());
-    await s.agent("node-a", () => ({ outcome: "success", spec }));
-    await s.agent("node-a");
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec }));
+    await s.infraAgent("node-a");
     const run = await s.deployment(id);
     expect(run.error).toBeUndefined();
     expect(run.stage).toBe("done");
@@ -1344,7 +1187,7 @@ describe("the registry Node is needed only by Nodes that use the registry", () =
     const spec =
       "services:\n  web:\n    image: 127.0.0.1:61050/web:1\n    port: 80\n    route: true\n";
     const id = await s.startUpload("pulls", await s.upload());
-    await s.agent("node-a", () => ({ outcome: "success", spec }));
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec }));
     const run = await s.deployment(id);
     expect(run.stage).toBe("failed");
     expect(run.error).toContain("the registry Node node-c (ERAINFRA_REGISTRY_NODE)");
@@ -1361,8 +1204,8 @@ describe("failover off the registry Node", () => {
     await s.t.run((ctx) => ctx.db.patch(s.nodes["node-a"].nodeId, { endpointProvenAt: T0 }));
     const spec = "services:\n  web:\n    image: nginx:1\n    port: 80\n    route: true\n";
     const id = await s.startUpload("plain", await s.upload());
-    await s.agent("node-a", () => ({ outcome: "success", spec }));
-    await s.agent("node-a");
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec }));
+    await s.infraAgent("node-a");
     expect((await s.deployment(id)).stage).toBe("done");
 
     let now = T0 + NODE_SILENCE_MS + 1_000;

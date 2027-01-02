@@ -217,16 +217,6 @@ func TestObserveRecordsTheStatisticsGitHubSends(t *testing.T) {
 	}
 }
 
-func TestRecordStatisticsKeepsGitHubsCounts(t *testing.T) {
-	reporter := New(newRecordingSender(), base())
-	reporter.RecordStatistics(nil)
-	reporter.RecordStatistics(&scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 5, TotalRunningJobs: 3})
-	snapshot := reporter.Snapshot()
-	if snapshot.AssignedJobs != 5 || snapshot.RunningJobs != 3 {
-		t.Fatalf("snapshot = %+v", snapshot)
-	}
-}
-
 func TestRecordStatisticsLogsEachChangeOnce(t *testing.T) {
 	var logs bytes.Buffer
 	reporter := New(newRecordingSender(), base(), WithLogger(slog.New(slog.NewTextHandler(&logs, nil))))

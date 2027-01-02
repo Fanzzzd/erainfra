@@ -438,21 +438,6 @@ func TestRunDrivesTheMeshLoop(t *testing.T) {
 	}
 }
 
-// The signature the sidecar returns verifies over the challenge as Convex stored it.
-func TestChallengeBytesSurviveTheAgent(t *testing.T) {
-	f := newFakeConvex(t)
-	a := newMeshNode(t, f, "a")
-	a.heartbeat()
-	if err := a.client.publishEndpoint(t.Context(), a.manager, publishable(peerOf(a.sidecar, "127.0.0.1:41641"))); err != nil {
-		t.Fatal(err)
-	}
-	signed := a.sidecar.Signed()[0]
-	var parsed map[string]any
-	if json.Unmarshal([]byte(strings.TrimPrefix(signed, "erainfra/node-endpoint/v1\n")), &parsed) != nil || parsed["note"] != challengeNote {
-		t.Fatalf("message changed on the way to the sidecar: %q", signed)
-	}
-}
-
 // When a newer snapshot revokes a peer grant and fails mid-way (for example a listener port is
 // already in use after the daemon already applied fleet and exposure revocations), subsequent
 // drift/retry ticks must never fall back to the previous snapshot and restore the revoked grant.

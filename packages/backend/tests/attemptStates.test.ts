@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
@@ -12,6 +12,7 @@ import {
   TERMINAL_EXPERIMENT_STATES,
 } from "../convex/attemptStates";
 import schema from "../convex/schema";
+import { convexModules } from "./support/convexModules.ts";
 
 function stateLiterals(table: "attempts" | "experiments"): string[] {
   const state = schema.tables[table].validator.fields.state;
@@ -24,20 +25,6 @@ function stateLiterals(table: "attempts" | "experiments"): string[] {
 
 function sorted(values: readonly string[]) {
   return values.toSorted((left, right) => left.localeCompare(right));
-}
-
-function convexModules(directory: URL, prefix = ""): Array<{ name: string; url: URL }> {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const name = `${prefix}${entry.name}`;
-    if (entry.isDirectory()) {
-      return entry.name === "_generated"
-        ? []
-        : convexModules(new URL(`${entry.name}/`, directory), `${name}/`);
-    }
-    return entry.isFile() && entry.name.endsWith(".ts")
-      ? [{ name, url: new URL(entry.name, directory) }]
-      : [];
-  });
 }
 
 describe("attemptStates", () => {
@@ -70,7 +57,7 @@ describe("attemptStates", () => {
     const stateList = new RegExp(
       String.raw`\[\s*(?:${activeState}\s*,\s*)+${activeState}\s*,?\s*\]`,
     );
-    const copies = convexModules(new URL("../convex/", import.meta.url))
+    const copies = convexModules()
       .filter(({ name }) => name !== "attemptStates.ts")
       .filter(({ url }) => stateList.test(readFileSync(url, "utf8")))
       .map(({ name }) => name);

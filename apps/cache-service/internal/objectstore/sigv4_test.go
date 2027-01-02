@@ -42,6 +42,9 @@ func TestSignRequestMatchesTheGetObjectExample(t *testing.T) {
 	}
 }
 
+// A presigned URL is only allowed to be one object and one method (ADR 0007
+// rule 4). The method is not a parameter of the URL, it is baked into the
+// string that was signed, so the same URL replayed as a PUT does not verify.
 func TestPresignGetMatchesTheQueryParameterExample(t *testing.T) {
 	target, err := url.Parse("https://examplebucket.s3.amazonaws.com/test.txt")
 	if err != nil {
@@ -56,10 +59,9 @@ func TestPresignGetMatchesTheQueryParameterExample(t *testing.T) {
 	}
 }
 
-// A presigned URL is only allowed to be one object and one method (ADR 0007
-// rule 4). The method is not a parameter of the URL, it is baked into the
-// string that was signed, so the same URL replayed as a PUT does not verify.
-func TestPresignGetSignsTheMethodIntoTheSignature(t *testing.T) {
+// The expiry in the URL is the caller's, not a constant or a floor, and the URL
+// names one object and signs only the host header (ADR 0007 rule 4).
+func TestPresignGetKeepsTheCallersExpiryAndObject(t *testing.T) {
 	target, _ := url.Parse("https://examplebucket.s3.amazonaws.com/test.txt")
 	signed := presignGet(target, exampleCreds, time.Minute, exampleTime)
 

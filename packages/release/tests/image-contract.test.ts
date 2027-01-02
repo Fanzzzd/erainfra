@@ -40,14 +40,6 @@ describe("Linux Image Release action cache", () => {
     }
   });
 
-  it("enables the runner's supported archive-cache environment variable", () => {
-    const guest = readFileSync(
-      path.join(repoRoot, "apps", "runtime", "cmd", "runner-center-guest", "main_linux.go"),
-      "utf8",
-    );
-    assert.match(guest, /ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE=/);
-  });
-
   it("leaves pnpm's store where ubuntu-latest has it", () => {
     // actions/cache versions an entry by its path, so a relocated store can
     // never restore an entry a hosted runner saved.

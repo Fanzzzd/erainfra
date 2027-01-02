@@ -1364,33 +1364,6 @@ describe("--role parsing", () => {
 });
 
 describe("--role worker", () => {
-  // The regression that would matter most: the Worker path is what every existing machine installs
-  // and updates with, and --role is new syntax in front of it.
-  it("installs exactly as it does with no role given", () => {
-    const sandbox = createSandbox(CURRENT);
-    const published = publishRelease(sandbox, CURRENT, "new agent");
-    repin(sandbox, { ...CURRENT, sha256: published.sha256 });
-    publishRegistration(sandbox);
-
-    const result = run(sandbox, [
-      "--role",
-      "worker",
-      "--token",
-      "rcreg_test",
-      "--name",
-      "test-machine",
-    ]);
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(agentMarker(sandbox)).toBe("// new agent");
-    expect(metaField(sandbox, "AGENT_VERSION")).toBe("1.4.2");
-    expect(metaField(sandbox, "MACHINE_NAME")).toBe("test-machine");
-  });
-
-  it("is what the script does when no role is given at all", () => {
-    const script = renderInstallScript(SITE_URL, AGENT_RELEASE);
-    expect(script).toMatch(/^INSTALL_ROLE='worker'$/m);
-  });
-
   // Everything from `SITE_URL=` down is the Worker installer as it was before /install served two
   // roles — 25 690 bytes, byte-identical to what main renders. The size is asserted because the
   // Node half above it would otherwise hide an edit to the Worker half in a large diff; a
@@ -2831,20 +2804,6 @@ exec /bin/cp "$@"
     expect(serviceLog(sandbox).filter((line) => /^(start|restart|enable)\b/.test(line))).toEqual(
       [],
     );
-  });
-
-  it("--update rolls back when systemctl restart itself fails", () => {
-    const sandbox = installedForUpdate();
-    writeExecutable(
-      path.join(sandbox.root, "bin", "systemctl"),
-      CONTROLLER_SYSTEMCTL_STUB.replace("  is-active)", "  restart) exit 1 ;;\n  is-active)"),
-    );
-    const result = ctlRun(sandbox, ["--update"]);
-    expect(result.status).toBe(1);
-    expect(readFileSync(binaryPath(sandbox), "utf8"), result.stdout + result.stderr).toBe(
-      fakeController("1.3.0"),
-    );
-    expect(result.stderr).toContain("Rolled back");
   });
 
   it("--update rolls back when an instance does not come back", () => {

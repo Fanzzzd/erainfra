@@ -6,9 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
-	"io"
 	"net/http"
-	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -312,34 +310,12 @@ func TestAFetchDepthZeroCheckoutUsesTheMirror(t *testing.T) {
 // repository.
 func slowRefreshFake(t *testing.T, gitPath string, delay time.Duration) *fakeGitHub {
 	t.Helper()
-	fake := &fakeGitHub{t: t, root: t.TempDir()}
-	backend := &cgi.Handler{
-		Path: gitPath, Args: []string{"http-backend"},
-		Env: []string{"GIT_PROJECT_ROOT=" + fake.root, "GIT_HTTP_EXPORT_ALL=1",
-			"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull},
-		InheritEnv: []string{"PATH"},
+	fake := newFakeGitHub(t, gitPath)
+	fake.onPost = func(body []byte) {
+		if bytes.Contains(body, []byte("command=ls-refs")) && bytes.Contains(body, []byte("ref-prefix refs/tags/")) {
+			time.Sleep(delay)
+		}
 	}
-	fake.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if user, password, ok := r.BasicAuth(); !ok || user != "x-access-token" || password != goodToken {
-			w.Header().Set("WWW-Authenticate", `Basic realm="GitHub"`)
-			http.Error(w, "authentication required", http.StatusUnauthorized)
-			return
-		}
-		for _, suffix := range []string{"/info/refs", "/git-upload-pack"} {
-			if prefix, ok := strings.CutSuffix(r.URL.Path, suffix); ok && !strings.HasSuffix(prefix, ".git") {
-				r.URL.Path = prefix + ".git" + suffix
-			}
-		}
-		if r.Method == http.MethodPost {
-			body, _ := io.ReadAll(r.Body)
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			if bytes.Contains(body, []byte("command=ls-refs")) && bytes.Contains(body, []byte("ref-prefix refs/tags/")) {
-				time.Sleep(delay)
-			}
-		}
-		backend.ServeHTTP(w, r)
-	}))
-	t.Cleanup(fake.server.Close)
 	return fake
 }
 
@@ -482,32 +458,15 @@ func TestACredentialForAnotherRepositoryNeverReadsTheSeed(t *testing.T) {
 	const appToken, libToken = "ghs_token_for_acme_app_only", "ghs_token_for_acme_lib_only"
 	gitPath := requireGit(t)
 	tokens := map[string]string{appToken: "acme/app", libToken: "acme/lib"}
-	fake := &fakeGitHub{t: t, root: t.TempDir()}
-	backend := &cgi.Handler{
-		Path: gitPath, Args: []string{"http-backend"},
-		Env: []string{"GIT_PROJECT_ROOT=" + fake.root, "GIT_HTTP_EXPORT_ALL=1",
-			"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull},
-		InheritEnv: []string{"PATH"},
-	}
-	fake.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fake := newFakeGitHub(t, gitPath)
+	fake.allows = func(password string, r *http.Request) bool {
 		segments := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 3)
 		repository := ""
 		if len(segments) >= 2 {
 			repository = strings.ToLower(segments[0] + "/" + strings.TrimSuffix(segments[1], ".git"))
 		}
-		if user, password, ok := r.BasicAuth(); !ok || user != "x-access-token" || tokens[password] != repository {
-			w.Header().Set("WWW-Authenticate", `Basic realm="GitHub"`)
-			http.Error(w, "authentication required", http.StatusUnauthorized)
-			return
-		}
-		for _, suffix := range []string{"/info/refs", "/git-upload-pack"} {
-			if prefix, ok := strings.CutSuffix(r.URL.Path, suffix); ok && !strings.HasSuffix(prefix, ".git") {
-				r.URL.Path = prefix + ".git" + suffix
-			}
-		}
-		backend.ServeHTTP(w, r)
-	}))
-	t.Cleanup(fake.server.Close)
+		return tokens[password] == repository
+	}
 	app := fake.newRepository(t, "acme/app")
 	basicHistory(app)
 	lib := fake.newRepository(t, "acme/lib")

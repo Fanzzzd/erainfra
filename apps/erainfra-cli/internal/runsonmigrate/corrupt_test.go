@@ -166,7 +166,7 @@ func TestVerifyRefusesAnyOtherChange(t *testing.T) {
 		{"planned label missed", string(original), runsOn, false},
 		{"a structure change", "on: push\nenv:\n  HOSTED: &os ubuntu-latest\njobs:\n  a:\n    runs-on: [erainfra-4vcpu-ubuntu-2404]\n    env: { ALSO: *os }\n", runsOn, false},
 		{"a type change", "on: push\nenv:\n  HOSTED: &os ubuntu-latest\njobs:\n  a:\n    runs-on: 2404\n    env: { ALSO: *os }\n", map[string]string{firstDocument([]string{"jobs", "a", "runs-on"}): "2404"}, false},
-		{"a later document", string(original) + "---\nx: 1\n", runsOn, false},
+		{"a later document", "on: push\nenv:\n  HOSTED: &os ubuntu-latest\njobs:\n  a:\n    runs-on: erainfra-4vcpu-ubuntu-2404\n    env: { ALSO: *os }\n---\nx: 1\n", runsOn, false},
 		{"no longer YAML", "on: push\nenv: [\n", runsOn, false},
 	} {
 		err := verify(original, []byte(c.updated), c.want)
@@ -249,7 +249,11 @@ func TestRewriteLatin1(t *testing.T) {
 func TestRewriteMultiDoc(t *testing.T) {
 	src := []byte("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: [{ run: \"true\" }]\n---\njobs:\n  b:\n    runs-on: ubuntu-latest\n")
 	r := rewriteOne(t, "multi.yml", src)
-	t.Logf("second doc still has ubuntu-latest: %v", bytes.Count(r.Updated, []byte("ubuntu-latest")) == 1)
+	first, second, _ := bytes.Cut(r.Updated, []byte("---\n"))
+	_, original, _ := bytes.Cut(src, []byte("---\n"))
+	if len(r.Changes) != 1 || bytes.Contains(first, []byte("ubuntu-latest")) || !bytes.Equal(second, original) {
+		t.Errorf("want only the first document rewritten, got %d changes:\n%s", len(r.Changes), r.Updated)
+	}
 }
 
 func TestRewriteTabsAndQuotedKeys(t *testing.T) {

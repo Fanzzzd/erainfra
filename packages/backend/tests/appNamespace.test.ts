@@ -2,18 +2,15 @@
 // service names may both contain `-`, so `<app>-<name>` joins can name another App's container,
 // volume, mesh link or route. Driven end to end through the operator API and the Node API, with
 // Infra Agents simulated by the test. Nothing here reaches a network.
-import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
-import type { Id } from "../convex/_generated/dataModel";
 import { upsertRoute } from "../convex/infra/apps";
 import { RENAME_LOSES_DATA } from "../convex/infra/namespace";
 import { insertNodeCommand } from "../convex/infra/nodeCommands";
 import { FAILOVER_GRACE_MS, NODE_SILENCE_MS } from "../convex/infra/policy";
-import schema from "../convex/schema";
+import { appFleet } from "./support/appFleet.ts";
 
-const modules = import.meta.glob("../convex/**/*.ts");
 const T0 = Date.parse("2026-11-06T00:00:00Z");
 
 const SHOP_SPEC = `
@@ -44,165 +41,37 @@ afterEach(() => {
     delete process.env[name];
 });
 
-type Outcome = "success" | "failure" | "unknown";
-type Cmd = { id: Id<"nodeCommands">; idempotencyKey: string; kind: string };
-
 async function setup(names = ["node-a", "node-b", "node-c"]) {
-  const t = convexTest(schema, modules);
-  const owner = await t.run((ctx) => ctx.db.insert("users", { email: "o@x.dev", role: "owner" }));
-  const human = t.withIdentity({ subject: `${owner}|session` });
-  const nodes: Record<string, { nodeId: Id<"nodes">; credential: string }> = {};
-  for (const name of names) nodes[name] = await human.mutation(api.infra.nodes.enroll, { name });
-  const admin = (await human.mutation(api.apiTokens.create, { name: "ci", scope: "admin" })).token;
-
-  const beat = async (...which: string[]) => {
-    for (const name of which.length ? which : names)
-      await t.mutation(internal.infra.nodeState.heartbeat, {
-        credential: nodes[name].credential,
-        version: "test",
-      });
-  };
-  // Let every scheduled tick and kick run. They sit on real zero-delay timers.
-  const settle = () => t.finishAllScheduledFunctions(() => {});
-  const nodeApi = (path: string, name: string, data?: unknown) =>
-    t.fetch(`/api/v1/nodes/${path}`, {
-      method: data === undefined ? "GET" : "POST",
-      headers: {
-        Authorization: `Bearer ${nodes[name].credential}`,
-        "Content-Type": "application/json",
-      },
-      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
-    });
+  const fleet = await appFleet(SHOP_SPEC, names);
   const operator = (method: string, path: string, data?: unknown) =>
-    t.fetch(`/api/v1/${path}`, {
-      method,
-      headers: { Authorization: `Bearer ${admin}`, "Content-Type": "application/json" },
-      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
-    });
-  const pending = async (name: string): Promise<Cmd[]> =>
-    (
-      await t.query(internal.infra.nodeState.pending, {
-        credential: nodes[name].credential,
-        cursor: null,
-      })
-    ).commands;
-
-  /**
-   * One poll of a simulated Infra Agent over the real Node HTTP API: claim each unsettled command,
-   * fetch its payload, let `decide` say how it went, report. Returns what it saw.
-   */
-  const agent = async (
-    name: string,
-    decide: (payload: any, cmd: Cmd) => { outcome: Outcome; spec?: string } = () => ({
-      outcome: "success",
-    }),
-  ) => {
-    const seen: Array<{ cmd: Cmd; payload: any }> = [];
-    for (const cmd of await pending(name)) {
-      const claim = await nodeApi("commands/claim", name, { commandId: cmd.id, owner: name });
-      expect(claim.status).toBe(200);
-      const { epoch } = (await claim.json()) as { epoch: number };
-      const body = { commandId: cmd.id, owner: name, epoch };
-      const payload = await nodeApi("commands/payload", name, body);
-      expect(payload.status).toBe(200);
-      const p = await payload.json();
-      seen.push({ cmd, payload: p });
-      const reported = await nodeApi("commands/result", name, { ...body, ...decide(p, cmd) });
-      expect(reported.status).toBe(200);
-    }
-    await settle();
-    return seen;
-  };
-  const deployment = (id: string) =>
-    t.run(async (ctx) => (await ctx.db.get(id as Id<"appDeployments">))!);
-  const upload = async (bytes = "source-tarball") =>
-    t.run((ctx) => ctx.storage.store(new Blob([bytes])));
-  const startUpload = async (app: string, storageId: string, extra: object = {}) => {
-    const res = await operator("POST", "deployments", {
-      app,
-      upload: storageId,
-      buildNode: "node-a",
-      node: "node-a",
-      ...extra,
-    });
-    expect(res.status).toBe(202);
-    const id = ((await res.json()) as { deployment: { id: string } }).deployment.id;
-    await settle();
-    return id;
-  };
+    fleet.operatorApi(method, path, fleet.admin, data);
   /**
    * Deploy `app` from `spec` with prebuilt images only: read the spec on node-a, then let every
    * Node run what it is sent. Returns the run and every deploy payload a Node received.
    */
   const deploy = async (app: string, spec: string) => {
-    const id = await startUpload(app, await upload(app));
-    await agent("node-a", () => ({ outcome: "success", spec }));
+    const id = await fleet.startUpload(app, await fleet.upload(app));
+    await fleet.infraAgent("node-a", () => ({ outcome: "success", spec }));
     const seen = [];
-    for (const name of names) seen.push(...(await agent(name)));
-    return { run: await deployment(id), seen };
+    for (const name of names) seen.push(...(await fleet.infraAgent(name)));
+    return { run: await fleet.deployment(id), seen };
   };
 
-  /** Drive a full deploy of the shop App from an upload to `done`. */
-  const deployShop = async () => {
-    const id = await startUpload("shop", await upload());
-    await agent("node-a", () => ({ outcome: "success", spec: SHOP_SPEC }));
-    await agent("node-a"); // build web
-    await agent("node-a"); // deploy web
-    await agent("node-b"); // deploy db
-    return id;
-  };
   const route = (label: string) =>
-    t.run((ctx) =>
+    fleet.t.run((ctx) =>
       ctx.db
         .query("appRoutes")
         .withIndex("by_name", (q) => q.eq("name", label))
         .unique(),
     );
-  /** Give a Node a proven mesh endpoint, as connect-convex Nodes publish one. Returns its id. */
-  const prove = async (name: string) => {
-    const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
-    const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-    const id = Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("");
-    const address = { id, relay_urls: [], direct_addrs: ["127.0.0.1:4433"] };
-    const res = await nodeApi("endpoint/challenge", name, { address });
-    const { challengeId, message } = (await res.json()) as {
-      challengeId: string;
-      message: string;
-    };
-    const signature = new Uint8Array(
-      await crypto.subtle.sign("Ed25519", pair.privateKey, new TextEncoder().encode(message)),
-    );
-    await nodeApi("endpoint", name, {
-      challengeId,
-      signature: btoa(String.fromCharCode(...signature)),
-    });
-    return id;
-  };
   const gatewaySnapshot = async (name: string) => {
-    const state = await t.query(internal.infra.nodeState.state, {
-      credential: nodes[name].credential,
+    const state = await fleet.t.query(internal.infra.nodeState.state, {
+      credential: fleet.nodes[name].credential,
     });
     if (state.unchanged) throw new Error("expected a snapshot");
     return state.desired;
   };
-  return {
-    t,
-    human,
-    nodes,
-    beat,
-    settle,
-    operator,
-    pending,
-    agent,
-    deployment,
-    upload,
-    startUpload,
-    deploy,
-    deployShop,
-    route,
-    prove,
-    gatewaySnapshot,
-  };
+  return { ...fleet, operator, deploy, route, gatewaySnapshot };
 }
 
 const image = (name: string) => `registry.test:5000/${name}:1`;
@@ -229,9 +98,9 @@ services:
     route: shop
 `;
     const id = await s.startUpload("evil", await s.upload("evil-src"), { node: "node-b" });
-    await s.agent("node-a", () => ({ outcome: "success", spec: evil }));
+    await s.infraAgent("node-a", () => ({ outcome: "success", spec: evil }));
     // Refused at planning: node-b is never asked to start anything.
-    expect(await s.agent("node-b")).toEqual([]);
+    expect(await s.infraAgent("node-b")).toEqual([]);
     const run = await s.deployment(id);
     expect(run.stage).toBe("failed");
     expect(run.error).toContain('route label "shop"');
@@ -291,7 +160,7 @@ services:
     await s.beat("node-b", "node-c");
     const [runId] = await s.t.mutation(internal.infra.failover.check, {});
     await s.settle();
-    await s.agent("node-b");
+    await s.infraAgent("node-b");
     expect((await s.deployment(runId)).stage).toBe("done");
     expect(await s.route("shop")).toMatchObject({ nodeId: b, app: "shop", service: "web" });
   });
@@ -435,13 +304,13 @@ services:
     await s.beat();
     // shop-web plans and waits on its deploy step; shop plans while it is still in flight.
     const firstId = await s.startUpload("shop-web", await s.upload("one"));
-    await s.agent("node-a", () => ({
+    await s.infraAgent("node-a", () => ({
       outcome: "success",
       spec: `services:\n  api: { image: "${image("a")}" }\n`,
     }));
     expect((await s.deployment(firstId)).stage).toBe("deploying");
     const secondId = await s.startUpload("shop", await s.upload("two"));
-    const deploys = await s.agent("node-a", (_payload, cmd) =>
+    const deploys = await s.infraAgent("node-a", (_payload, cmd) =>
       cmd.kind === "spec"
         ? { outcome: "success", spec: `services:\n  web-api: { image: "${image("b")}" }\n` }
         : { outcome: "success" },
@@ -536,7 +405,7 @@ describe("removing an App and retiring containers by exact name", () => {
     );
     // App shop plans a deploy to node-b. Its names start with `shop-` too.
     const id = await s.startUpload("shop", await s.upload(), { node: "node-b" });
-    await s.agent("node-a", () => ({
+    await s.infraAgent("node-a", () => ({
       outcome: "success",
       spec: `services:\n  web: { image: "${image("w")}" }\n`,
     }));

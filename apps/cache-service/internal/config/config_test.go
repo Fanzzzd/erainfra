@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Fanzzzd/erainfra/apps/cache-service/internal/objectstore"
 )
 
 // setMinimum puts the four store variables and the signing key in the
@@ -68,16 +70,12 @@ func TestLoadRequiresTheStoreContractAndTheSigningKey(t *testing.T) {
 			t.Setenv(name, "")
 			config, err := Load()
 			if err == nil {
-				// The store variables are validated by objectstore.NewS3, so
-				// Load may pass them through; what must never happen is a
-				// usable configuration with one of them empty.
-				if strings.TrimSpace(config.Store.Endpoint) != "" &&
-					strings.TrimSpace(config.Store.Bucket) != "" &&
-					strings.TrimSpace(config.Store.AccessKey) != "" &&
-					strings.TrimSpace(config.Store.Secret) != "" &&
-					len(config.SigningKey) > 0 {
-					t.Fatalf("%s was empty and the configuration came out complete", name)
-				}
+				// Load may pass an empty store variable through; NewS3 is
+				// what refuses it at startup.
+				_, err = objectstore.NewS3(config.Store)
+			}
+			if err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("%s was empty and startup answered %v, want an error naming it", name, err)
 			}
 		})
 	}

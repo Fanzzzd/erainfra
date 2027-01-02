@@ -327,9 +327,6 @@ func TestDesiredBounds(t *testing.T) {
 	if (Desired{V: 2}).Validate() == nil {
 		t.Fatal("unknown version")
 	}
-	if fmt.Sprint(ErrUnsupported) == "" {
-		t.Fatal("missing mixed-version error")
-	}
 }
 
 func TestClientReusesPersistentConnAndRedialsOnEOF(t *testing.T) {

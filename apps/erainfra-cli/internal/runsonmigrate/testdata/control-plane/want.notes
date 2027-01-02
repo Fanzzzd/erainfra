@@ -28,3 +28,5 @@
 .github/workflows/ci.yml:123 note escaped in-place: could not find "ubuntu-latest" in the source to edit it in place; change it to erainfra-4vcpu-ubuntu-2604 by hand
 .github/workflows/ci.yml:127 note folded in-place: could not find "ubuntu-latest" in the source to edit it in place; change it to erainfra-4vcpu-ubuntu-2604 by hand
 .github/workflows/ci.yml:137 note runs-on no-profile: no active Profile registered in the control plane runs windows 2025 x64 (windows-2025); left unchanged
+.github/workflows/crlf.yaml:5:14 change build runs-on: ubuntu-latest -> erainfra-4vcpu-ubuntu-2604 [control-plane] GitHub-hosted ubuntu-latest: the newest ubuntu x64
+.github/workflows/no-final-newline.yml:5:14 change last runs-on: macos-latest -> erainfra-6vcpu-macos-15 [control-plane] GitHub-hosted macos-latest: the newest macos Apple silicon

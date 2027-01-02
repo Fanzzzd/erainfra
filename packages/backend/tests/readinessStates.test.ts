@@ -1,23 +1,10 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
 import { READINESS_STATES } from "../convex/readinessStates";
 import schema from "../convex/schema";
-
-function convexModules(directory: URL, prefix = ""): Array<{ name: string; url: URL }> {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const name = `${prefix}${entry.name}`;
-    if (entry.isDirectory()) {
-      return entry.name === "_generated"
-        ? []
-        : convexModules(new URL(`${entry.name}/`, directory), `${name}/`);
-    }
-    return entry.isFile() && entry.name.endsWith(".ts")
-      ? [{ name, url: new URL(entry.name, directory) }]
-      : [];
-  });
-}
+import { convexModules } from "./support/convexModules.ts";
 
 describe("readinessStates", () => {
   it("lists exactly the readiness states the schema stores", () => {
@@ -39,7 +26,7 @@ describe("readinessStates", () => {
     );
     // Only readiness has a "degraded" state, so a validator literal for it is a copied union.
     const stateValidator = /v\.literal\(\s*"degraded"\s*\)/;
-    const copies = convexModules(new URL("../convex/", import.meta.url))
+    const copies = convexModules()
       .filter(({ name }) => name !== "readinessStates.ts")
       .filter(({ url }) => {
         const source = readFileSync(url, "utf8");

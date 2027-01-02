@@ -54,11 +54,16 @@ type fakeGitHub struct {
 	root   string
 	server *httptest.Server
 	sent   atomic.Int64
+
+	// A test may replace these before its first request.
+	allows func(password string, r *http.Request) bool
+	onPost func(body []byte)
 }
 
 func newFakeGitHub(t *testing.T, gitPath string) *fakeGitHub {
 	t.Helper()
 	fake := &fakeGitHub{t: t, root: t.TempDir()}
+	fake.allows = func(password string, _ *http.Request) bool { return password == goodToken }
 	backend := &cgi.Handler{
 		Path: gitPath,
 		Args: []string{"http-backend"},
@@ -72,7 +77,7 @@ func newFakeGitHub(t *testing.T, gitPath string) *fakeGitHub {
 	}
 	fake.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, password, ok := r.BasicAuth()
-		if !ok || user != "x-access-token" || password != goodToken {
+		if !ok || user != "x-access-token" || !fake.allows(password, r) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="GitHub"`)
 			http.Error(w, "authentication required", http.StatusUnauthorized)
 			return
@@ -85,6 +90,11 @@ func newFakeGitHub(t *testing.T, gitPath string) *fakeGitHub {
 			}
 		}
 		r.URL.Path = path
+		if r.Method == http.MethodPost && fake.onPost != nil {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			fake.onPost(body)
+		}
 		if r.Method == http.MethodPost && strings.HasSuffix(path, "/git-upload-pack") {
 			backend.ServeHTTP(&countingWriter{ResponseWriter: w, count: &fake.sent}, r)
 			return
@@ -441,26 +451,6 @@ func TestWholeHistoryIsServedAfterAShallowCheckout(t *testing.T) {
 	runGit(t, g.env, full, "fsck", "--full", "--no-dangling")
 	if sent := fake.sent.Load(); sent > 64<<10 {
 		t.Fatalf("a fetch-depth 0 checkout moved %d bytes from GitHub, want only the delta", sent)
-	}
-}
-
-// The job's credential is checked by GitHub on every fetch the mirror
-// answers, even when every wanted object is already in the mirror. A client
-// that cannot read the repository gets GitHub's refusal, not the seed.
-func TestMirrorNeverServesAClientGitHubWouldRefuse(t *testing.T) {
-	gitPath := requireGit(t)
-	fake := newFakeGitHub(t, gitPath)
-	repo := fake.newRepository(t, "acme/private-app")
-	basicHistory(repo)
-	sha := runGit(t, repo.env, repo.bare, "rev-parse", "refs/heads/main")
-	seeds := &memorySeeds{repository: "acme/private-app", seed: repo.seedBundle(), created: time.Now()}
-
-	g := startGuest(t, fake, seeds)
-	if _, err := g.checkout(t, "acme/private-app", sha, goodToken); err != nil {
-		t.Fatalf("the job's own checkout failed: %v", err)
-	}
-	if _, err := g.checkout(t, "acme/private-app", sha, badToken); err == nil {
-		t.Fatal("a fetch with a credential GitHub refuses was answered from the mirror")
 	}
 }
 

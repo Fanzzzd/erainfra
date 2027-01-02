@@ -26,10 +26,6 @@ const ROOTS = [
 const EXTENSIONS = new Set([".md", ".sh", ".ps1", ".ts", ".tsx", ".go"]);
 const SKIP_DIRECTORIES = new Set(["node_modules", "_generated", "dist"]);
 
-// A command written for a dev deployment on purpose, by file and an exact piece of its line. Each
-// entry needs a reason a reader of that file would accept; none exists today.
-const DEV_ONLY: readonly { file: string; command: string; reason: string }[] = [];
-
 // `convex env <subcommand> <argument>` or `convex run <argument>`. A bare mention in prose, such as
 // "`npx convex run` carries no user", has no argument and is not a command to type.
 const COMMAND = /\bconvex\s+(?:env\s+(?:set|get|list|remove|rm|unset)|run)\s+(?=[^\s`"'])/;
@@ -104,24 +100,11 @@ describe("operator commands that act on a Convex deployment", () => {
   });
 
   it("name the production deployment everywhere an operator reads them", () => {
-    const offenders = commandsWithoutDeployment().filter(
-      ({ file, text }) =>
-        !DEV_ONLY.some((allowed) => allowed.file === file && text.includes(allowed.command)),
-    );
+    const offenders = commandsWithoutDeployment();
     expect(
       offenders.map(({ file, line, text }) => `${file}:${line}: ${text.trim()}`),
       "add --prod: without it the command acts on the deployment .env.local names, a dev deployment",
     ).toEqual([]);
-  });
-
-  it("keeps no stale dev-only exception", () => {
-    const remaining = commandsWithoutDeployment();
-    for (const allowed of DEV_ONLY) {
-      expect(
-        remaining.some(({ file, text }) => file === allowed.file && text.includes(allowed.command)),
-        `${allowed.file}: "${allowed.command}" no longer appears; drop it from DEV_ONLY`,
-      ).toBe(true);
-    }
   });
 
   it("checks the runbooks the rollout runs", () => {

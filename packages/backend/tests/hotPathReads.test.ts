@@ -1,6 +1,8 @@
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
+
+import { convexModules } from "./support/convexModules.ts";
 
 type FullScanAllowance = {
   occurrences: number;
@@ -72,18 +74,6 @@ const justifiedFullScans: Record<string, FullScanAllowance> = {
   },
 };
 
-function convexModules(directory: URL, prefix = ""): Array<{ name: string; url: URL }> {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const name = `${prefix}${entry.name}`;
-    if (entry.isDirectory()) {
-      return convexModules(new URL(`${entry.name}/`, directory), `${name}/`);
-    }
-    return entry.isFile() && entry.name.endsWith(".ts")
-      ? [{ name, url: new URL(entry.name, directory) }]
-      : [];
-  });
-}
-
 function fullTableCollects(moduleName: string, source: string) {
   const findings: Array<{ key: string; line: number }> = [];
   const queryCollect =
@@ -98,7 +88,7 @@ function fullTableCollects(moduleName: string, source: string) {
 
 describe("hot-path database reads", () => {
   it("indexes or explicitly justifies full scans in every Convex module", () => {
-    const modules = convexModules(new URL("../convex/", import.meta.url));
+    const modules = convexModules();
     const findings = modules.flatMap(({ name, url }) =>
       fullTableCollects(name, readFileSync(url, "utf8")),
     );

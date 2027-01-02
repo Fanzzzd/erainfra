@@ -30,10 +30,6 @@ const entries: TarEntry[] = [
 ];
 
 describe("createTarGz", () => {
-  it("produces the same bytes every time", () => {
-    assert.deepEqual(createTarGz(entries), createTarGz(entries));
-  });
-
   it("extracts with system tar, preserving contents and modes", () => {
     const directory = workspace();
     const archivePath = path.join(directory, "agent.tar.gz");

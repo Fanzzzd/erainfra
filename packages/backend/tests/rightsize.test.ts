@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import type { MutationCtx } from "../convex/_generated/server";
 import { parseRightsizeQuery } from "../convex/operatorHttp";
 import { MAX_SCANNED_SUMMARIES, windowStartFor } from "../convex/rightsize";
 import {
@@ -395,6 +396,71 @@ describe("right-sizing over stored metrics", () => {
   });
   afterEach(() => vi.useRealTimers());
 
+  /** A completed Attempt with its metrics series and the summary the report reads. */
+  async function insertMeasuredAttempt(
+    ctx: MutationCtx,
+    machineId: Id<"machines">,
+    index: number,
+    fields: {
+      repo?: string;
+      owner?: string;
+      displayName?: string;
+      createdAt?: number;
+      finishedAt?: number;
+      final?: boolean;
+      updatedAt?: number;
+    },
+  ) {
+    const { repo, owner, displayName, final = true } = fields;
+    const { createdAt = T0 - 3_600_000, finishedAt = T0 - 60_000 } = fields;
+    const attemptId = await ctx.db.insert("attempts", {
+      profile: "erainfra-4vcpu-ubuntu-2404",
+      executor: "firecracker",
+      imageRelease: IMAGE,
+      vcpus: 4,
+      memoryMiB: 16_384,
+      runnerName: `runner-${index}`,
+      runnerId: index,
+      state: "completed",
+      machineId,
+      createdAt,
+      finishedAt,
+      repo,
+      owner,
+      displayName,
+    });
+    const seriesId = await ctx.db.insert("attemptMetrics", {
+      attemptId,
+      source: "firecracker-vmm",
+      startedAt: createdAt,
+      sampleSeconds: 5,
+      bucketSeconds: 5,
+      samples: 1,
+      errors: 0,
+      memoryPeakBytes: 0,
+      oomKills: 0,
+      points: { offset: [], ms: [], cpuMs: [], cpuMaxMilli: [], memBytes: [] },
+    });
+    await ctx.db.insert("attemptMetricSummaries", {
+      attemptId,
+      machineId,
+      seriesId,
+      updatedAt: fields.updatedAt ?? finishedAt,
+      source: "firecracker-vmm",
+      samples: 120,
+      errors: 0,
+      final,
+      durationMs: 600_000,
+      vcpus: 4,
+      cpuAvgVcpus: 0.5,
+      cpuP95Vcpus: 0.8,
+      cpuMaxVcpus: 1.5,
+      memoryLimitBytes: 16 * GIB,
+      memoryPeakBytes: 3 * GIB,
+      oomKills: 0,
+    });
+  }
+
   async function seed(t: TestConvex<typeof schema>) {
     return t.run(async (ctx) => {
       const machineId = await ctx.db.insert("machines", {
@@ -423,76 +489,32 @@ describe("right-sizing over stored metrics", () => {
           updatedAt: T0,
         });
       }
-      const insert = async (
-        index: number,
-        fields: {
-          repo?: string;
-          owner?: string;
-          displayName?: string;
-          final?: boolean;
-          updatedAt?: number;
-        },
-      ) => {
-        const attemptId: Id<"attempts"> = await ctx.db.insert("attempts", {
-          profile: "erainfra-4vcpu-ubuntu-2404",
-          executor: "firecracker",
-          imageRelease: IMAGE,
-          vcpus: 4,
-          memoryMiB: 16_384,
-          runnerName: `runner-${index}`,
-          runnerId: index,
-          state: "completed",
-          machineId,
-          createdAt: T0 - 3_600_000,
-          finishedAt: T0 - 60_000,
-          repo: fields.repo,
-          owner: fields.owner,
-          displayName: fields.displayName,
-        });
-        const seriesId = await ctx.db.insert("attemptMetrics", {
-          attemptId,
-          source: "firecracker-vmm",
-          startedAt: T0 - 3_600_000,
-          sampleSeconds: 5,
-          bucketSeconds: 5,
-          samples: 1,
-          errors: 0,
-          memoryPeakBytes: 0,
-          oomKills: 0,
-          points: { offset: [], ms: [], cpuMs: [], cpuMaxMilli: [], memBytes: [] },
-        });
-        await ctx.db.insert("attemptMetricSummaries", {
-          attemptId,
-          machineId,
-          seriesId,
-          updatedAt: fields.updatedAt ?? T0 - 60_000,
-          source: "firecracker-vmm",
-          samples: 120,
-          errors: 0,
-          final: fields.final ?? true,
-          durationMs: 600_000,
-          vcpus: 4,
-          cpuAvgVcpus: 0.5,
-          cpuP95Vcpus: 0.8,
-          cpuMaxVcpus: 1.5,
-          memoryLimitBytes: 16 * GIB,
-          memoryPeakBytes: 3 * GIB,
-          oomKills: 0,
-        });
-      };
       for (let index = 0; index < 6; index += 1) {
-        await insert(index, { repo: "app", owner: "acme", displayName: "build" });
+        await insertMeasuredAttempt(ctx, machineId, index, {
+          repo: "app",
+          owner: "acme",
+          displayName: "build",
+        });
       }
       // Not counted: a live series, an unbound Attempt, a series older than the retention.
-      await insert(10, { repo: "app", owner: "acme", displayName: "build", final: false });
-      await insert(11, {});
-      await insert(12, {
+      await insertMeasuredAttempt(ctx, machineId, 10, {
+        repo: "app",
+        owner: "acme",
+        displayName: "build",
+        final: false,
+      });
+      await insertMeasuredAttempt(ctx, machineId, 11, {});
+      await insertMeasuredAttempt(ctx, machineId, 12, {
         repo: "app",
         owner: "acme",
         displayName: "build",
         updatedAt: T0 - MAX_WINDOW_MS - 1,
       });
-      await insert(13, { repo: "other", owner: "acme", displayName: "lint" });
+      await insertMeasuredAttempt(ctx, machineId, 13, {
+        repo: "other",
+        owner: "acme",
+        displayName: "lint",
+      });
     });
   }
 
@@ -540,54 +562,14 @@ describe("right-sizing over stored metrics", () => {
         state: "active",
         updatedAt: T0,
       });
-      const add = async (index: number, repo: string, finishedAt: number) => {
-        const attemptId = await ctx.db.insert("attempts", {
-          profile: "erainfra-4vcpu-ubuntu-2404",
-          executor: "firecracker",
-          imageRelease: IMAGE,
-          vcpus: 4,
-          memoryMiB: 16_384,
-          runnerName: `r${index}`,
-          runnerId: index,
-          state: "completed",
-          machineId,
-          createdAt: finishedAt - 1000,
-          finishedAt,
+      const add = (index: number, repo: string, finishedAt: number) =>
+        insertMeasuredAttempt(ctx, machineId, index, {
           repo,
           owner: "acme",
           displayName: "build",
+          createdAt: finishedAt - 1000,
+          finishedAt,
         });
-        const seriesId = await ctx.db.insert("attemptMetrics", {
-          attemptId,
-          source: "firecracker-vmm",
-          startedAt: finishedAt - 1000,
-          sampleSeconds: 5,
-          bucketSeconds: 5,
-          samples: 1,
-          errors: 0,
-          memoryPeakBytes: 0,
-          oomKills: 0,
-          points: { offset: [], ms: [], cpuMs: [], cpuMaxMilli: [], memBytes: [] },
-        });
-        await ctx.db.insert("attemptMetricSummaries", {
-          attemptId,
-          machineId,
-          seriesId,
-          updatedAt: finishedAt,
-          source: "firecracker-vmm",
-          samples: 120,
-          errors: 0,
-          final: true,
-          durationMs: 600_000,
-          vcpus: 4,
-          cpuAvgVcpus: 0.5,
-          cpuP95Vcpus: 0.8,
-          cpuMaxVcpus: 1.5,
-          memoryLimitBytes: 16 * GIB,
-          memoryPeakBytes: GIB,
-          oomKills: 0,
-        });
-      };
       for (let index = 0; index < 6; index++) await add(index, "quiet", T0 - 3 * 86_400_000);
       for (let index = 0; index < MAX_SCANNED_SUMMARIES + 1; index++) {
         await add(100 + index, "busy", T0 - 86_400_000 + index);

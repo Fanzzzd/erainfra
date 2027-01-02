@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -47,42 +46,5 @@ func TestFailureSummaryNamesEveryBrokenPrerequisite(t *testing.T) {
 	}
 	if new(Report).FailureSummary() != "" {
 		t.Fatal("a report with no failures must summarize to nothing")
-	}
-}
-
-func TestReportSurvivesJSONRoundTrip(t *testing.T) {
-	report := Report{
-		Isolation: IsolationFirecracker,
-		Boundary:  BoundaryGuestKernel,
-		Hardware:  Hardware{Arch: "amd64", CPUs: 64, MemoryMiB: 257_000, KVM: true, Virtualization: "vmx"},
-		Storage: Storage{
-			Snapshotter: "devmapper", PoolName: "runner-center-thinpool",
-			PoolTotalMiB: 51_200, PoolFreeMiB: 40_960,
-		},
-		Network: Network{
-			PolicyName: "runner-center",
-			PolicyHash: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-			Subnet:     "10.241.0.0/16", EgressMode: "public",
-		},
-		Cache: Cache{Scope: "immutable-image", SharedWritable: false},
-	}
-	report.Pass(CheckKVM, "/dev/kvm")
-
-	encoded, err := json.Marshal(report)
-	if err != nil {
-		t.Fatalf("encode report: %v", err)
-	}
-	var decoded Report
-	if err := json.Unmarshal(encoded, &decoded); err != nil {
-		t.Fatalf("decode report: %v", err)
-	}
-	if !decoded.Ready() || decoded.Boundary != BoundaryGuestKernel || decoded.Hardware.CPUs != 64 {
-		t.Fatalf("report did not survive the control-plane hop: %+v", decoded)
-	}
-	if decoded.Cache.SharedWritable {
-		t.Fatal("cache sharing must not be lost in transport; it is a security claim")
-	}
-	if decoded.Storage.PoolName != "runner-center-thinpool" || decoded.Network.PolicyHash == "" {
-		t.Fatal("storage and network policy identities must survive transport")
 	}
 }

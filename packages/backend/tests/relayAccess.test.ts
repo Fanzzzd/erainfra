@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import schema from "../convex/schema";
+import { newKey, type NodeKey, signWithKey } from "./support/nodeKey";
 
 const modules = import.meta.glob("../convex/**/*.ts");
 const T0 = Date.parse("2026-11-08T00:00:00Z");
@@ -24,21 +25,6 @@ afterEach(() => {
   delete process.env.RELAY_ACCESS_TOKEN_NEXT;
 });
 
-type Key = { pair: CryptoKeyPair; id: string };
-async function newKey(): Promise<Key> {
-  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
-  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-  return { pair, id: Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("") };
-}
-async function sign(key: Key, message: string) {
-  const signature = await crypto.subtle.sign(
-    "Ed25519",
-    key.pair.privateKey,
-    new TextEncoder().encode(message),
-  );
-  return btoa(String.fromCharCode(...new Uint8Array(signature)));
-}
-
 async function fixture() {
   const t = convexTest(schema, modules);
   const owner = await t.run((ctx) =>
@@ -53,7 +39,7 @@ async function fixture() {
       body: JSON.stringify(data),
     });
   // What the Infra Agent does with its sidecar: challenge, sign with the endpoint key, publish.
-  const prove = async (credential: string, key: Key) => {
+  const prove = async (credential: string, key: NodeKey) => {
     const address = {
       id: key.id,
       relay_urls: ["https://relay.example.com/"],
@@ -64,7 +50,7 @@ async function fixture() {
     const body = (await res.json()) as { challengeId: string; message: string };
     const published = await nodeRequest("endpoint", credential, {
       challengeId: body.challengeId,
-      signature: await sign(key, body.message),
+      signature: await signWithKey(key, body.message),
     });
     expect(published.status).toBe(200);
   };

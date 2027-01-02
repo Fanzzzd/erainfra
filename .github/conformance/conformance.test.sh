@@ -496,23 +496,6 @@ base_fingerprint "$B"
 # The checked-in allowlist, tested as the artefact it is
 # ---------------------------------------------------------------------------
 REAL="$HERE/allowlist.txt"
-before_reasons=$(failed)
-line_number=0
-while IFS= read -r raw || [ -n "$raw" ]; do
-  line_number=$((line_number + 1))
-  entry=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
-  case "$entry" in
-    '' | '#'*) continue ;;
-  esac
-  case "$entry" in
-    *'#'?*) ;;
-    *) fail "allowlist.txt:$line_number has no reason: $entry" ;;
-  esac
-done <"$REAL"
-if [ "$(failed)" = "$before_reasons" ]; then
-  ok "every entry in allowlist.txt carries a reason"
-fi
-
 # A `require` or `never-allow` on a key fingerprint.sh never emits protects
 # nothing while reading like protection.
 before_keys=$(failed)

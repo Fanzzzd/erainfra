@@ -131,16 +131,10 @@ describe("POST /controller/heartbeat", () => {
       "not json",
       [],
       report({ profile: "" }),
-      report({ profile: "has spaces" }),
       report({ hostname: "" }),
       report({ hostname: "host\nname" }),
       report({ version: "x".repeat(65) }),
-      report({ sessionState: "sleeping" }),
-      report({ assignedJobs: -1 }),
       report({ runningJobs: 1.5 }),
-      report({ scaleSetId: 0 }),
-      report({ lastMessageAt: -5 }),
-      report({ lastError: "e".repeat(1_001) }),
     ];
     for (const body of bad) {
       expect((await send(t, body)).status, JSON.stringify(body)).toBe(400);

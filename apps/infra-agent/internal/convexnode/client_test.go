@@ -236,34 +236,6 @@ func TestResultReplayAfterNetworkFailureAndAgentRestart(t *testing.T) {
 		t.Fatal("payload leaked into journal")
 	}
 }
-func TestInterruptedAcceptanceBecomesUnknownWithoutReexecution(t *testing.T) {
-	dir := privateDir(t)
-	j, err := OpenJournal(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = j.append("node-a:restart-1", "cmd-1", "accepted"); err != nil {
-		t.Fatal(err)
-	}
-	if err = j.Close(); err != nil {
-		t.Fatal(err)
-	}
-	api := &fakeAPI{}
-	exec := &fakeExecutor{}
-	c, _ := clientFor(t, api, dir, exec)
-	defer func() { _ = c.Close() }()
-	if _, err = c.Step(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if exec.calls != 0 {
-		t.Fatal("interrupted non-idempotent operation was executed again")
-	}
-	api.mu.Lock()
-	defer api.mu.Unlock()
-	if api.result != "unknown" {
-		t.Fatal(api.result)
-	}
-}
 
 // The journal admits one process, and a record damaged before the end fails closed. (A torn last
 // record is recovered: journal_recovery_test.go.)

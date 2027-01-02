@@ -2,32 +2,12 @@ import { convexTest, type TestConvex } from "convex-test";
 import { describe, expect, it } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
-import { FIRECRACKER_REQUIRED_CHECKS } from "../convex/isolation";
 import schema from "../convex/schema";
+import { FIRECRACKER_FACTS } from "./support/fleetFixture";
 
 const modules = import.meta.glob("../convex/**/*.ts");
 const OPERATOR = { subject: "operator", issuer: "https://example.test" };
 const IMAGE = `ghcr.io/fanzzzd/runner@sha256:${"a".repeat(64)}`;
-const FIRECRACKER_FACTS = {
-  isolation: "firecracker-microvm",
-  boundary: "guest-kernel" as const,
-  checks: [...FIRECRACKER_REQUIRED_CHECKS].map((name) => ({ name, passed: true })),
-  cacheScope: "immutable-image",
-  cacheSharedWritable: false,
-  hardware: { kvm: true },
-  storage: {
-    snapshotter: "devmapper",
-    poolName: "runner-center-thinpool",
-    poolTotalMiB: 51_200,
-    poolFreeMiB: 40_960,
-  },
-  network: {
-    policyName: "runner-center",
-    policyHash: `sha256:${"b".repeat(64)}`,
-    subnet: "10.241.0.0/16",
-    egressMode: "public",
-  },
-};
 
 async function setup(t: TestConvex<typeof schema>, maxSlots = 2) {
   await t.mutation(internal.controllerApi.registerProfile, {

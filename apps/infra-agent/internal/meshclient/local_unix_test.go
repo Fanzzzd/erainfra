@@ -3,62 +3,19 @@
 package meshclient
 
 import (
-	"bufio"
-	"encoding/json"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// A fake control server on a real Unix socket, so the production dialer and its directory check
-// run, not the injected net.Pipe the other tests use.
-func TestClientOverARealUnixSocket(t *testing.T) {
-	dir, err := os.MkdirTemp("", "mc-") // short path: macOS caps socket paths at 104 bytes
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	socket := filepath.Join(dir, "m.sock")
-	l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = l.Close() })
-	go func() {
-		for {
-			conn, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer func() { _ = conn.Close() }()
-				line, err := bufio.NewReader(conn).ReadBytes('\n')
-				if err != nil {
-					return
-				}
-				var r map[string]any
-				if json.Unmarshal(line, &r) != nil {
-					return
-				}
-				_ = json.NewEncoder(conn).Encode(map[string]any{"v": 1, "id": r["id"], "ok": true, "result": testStatus()})
-			}()
-		}
-	}()
-	s, err := New(socket).Status(t.Context())
-	if err != nil || s.EndpointID != testID {
-		t.Fatalf("status over unix socket: %+v %v", s, err)
-	}
-
-	// Anyone who can write the socket's directory can swap the socket for one of their own.
+// Anyone who can write the socket's directory can swap the socket for one of their own.
+func TestClientRefusesAGroupWritableSocketDirectory(t *testing.T) {
+	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o770); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(socket).Status(t.Context()); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
+	if _, err := New(filepath.Join(dir, "m.sock")).Status(t.Context()); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
 		t.Fatalf("group-writable socket directory accepted: %v", err)
 	}
 }

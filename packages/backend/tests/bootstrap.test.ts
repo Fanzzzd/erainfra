@@ -183,6 +183,17 @@ describe("sign-up gate", () => {
     expect(users).toHaveLength(0);
   });
 
+  // Accounts older than permission roles have none, and count as owners.
+  it("refuses a sign-up with no grant when the existing account has no permission role", async () => {
+    const t = harness();
+    const userId = await t.run(async (ctx) =>
+      ctx.db.insert("users", { email: "existing@example.com" }),
+    );
+    const before = await t.run(async (ctx) => ctx.db.get(userId));
+    await expect(signUp(t, "someone-else@example.com")).rejects.toThrow(SIGNUP_REFUSED);
+    expect(await t.run(async (ctx) => ctx.db.get(userId))).toEqual(before);
+  });
+
   it("refuses a made-up grant token", async () => {
     const t = harness();
     await expect(signUp(t, "attacker@example.com", "f".repeat(64))).rejects.toThrow(SIGNUP_REFUSED);
@@ -301,25 +312,5 @@ describe("bootstrap.invite", () => {
     expect(users).toHaveLength(2);
 
     await expect(signUp(t, "third@example.com", grantToken)).rejects.toThrow(SIGNUP_REFUSED);
-  });
-});
-
-describe("existing users", () => {
-  it("leaves an existing account untouched and still able to sign in", async () => {
-    const t = harness();
-    const userId = await t.run(async (ctx) =>
-      ctx.db.insert("users", {
-        email: "existing@example.com",
-        emailVerificationTime: undefined,
-      }),
-    );
-
-    // The gate only runs for *new* accounts; signing in resolves an existing
-    // account before createOrUpdateUser is ever consulted.
-    const before = await t.run(async (ctx) => ctx.db.get(userId));
-    await expect(signUp(t, "someone-else@example.com")).rejects.toThrow(SIGNUP_REFUSED);
-    const after = await t.run(async (ctx) => ctx.db.get(userId));
-
-    expect(after).toEqual(before);
   });
 });

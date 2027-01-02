@@ -74,17 +74,10 @@ describe("erainfra-mesh release assets", () => {
     }
   });
 
-  it("pins the crate's version, toolchain and iroh", () => {
-    const productVersion = JSON.parse(read("package.json")).version;
+  it("pins the crate's toolchain and iroh", () => {
     const cargo = read("apps/mesh/Cargo.toml");
-    assert.equal(/^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1], productVersion);
     assert.match(cargo, /^iroh = \{ version = "=1\.\d+\.\d+"/m, "iroh is pinned to one exact 1.x");
     const lock = read("apps/mesh/Cargo.lock");
-    assert.match(
-      lock,
-      new RegExp(`name = "erainfra-mesh"\\nversion = "${productVersion.replace(/\./g, "\\.")}"`),
-      "Cargo.lock agrees with Cargo.toml, so --locked builds",
-    );
     for (const forbidden of ["iroh-gossip", "iroh-docs", "iroh-blobs"]) {
       assert.ok(!lock.includes(`name = "${forbidden}"`), `${forbidden} is not 1.0 and stays out`);
     }

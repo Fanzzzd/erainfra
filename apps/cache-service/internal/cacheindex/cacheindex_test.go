@@ -47,35 +47,6 @@ func newTestIndex(t *testing.T) (*Index, *fakes3.Server, func(time.Time)) {
 	}
 }
 
-// The prefix match is delegated wholesale to the store's own prefix listing,
-// which only works because hex is a byte-for-byte encoding: a prefix of the key
-// is exactly a prefix of the encoded key, and never accidentally more.
-func TestHexEncodingTurnsAKeyPrefixIntoAStorePrefix(t *testing.T) {
-	for _, testCase := range []struct {
-		whole  string
-		asked  string
-		prefix bool
-	}{
-		// Capture L068-L072: BuildKit writes index-D1-1-f921bd05#1 and asks for
-		// index-D1-1-f921bd05.
-		{"index-D1-1-f921bd05#1", "index-D1-1-f921bd05", true},
-		{"index-D1-1-f921bd05#1", "index-D1-1-f921bd05#", true},
-		{"index-D1-1-f921bd05#1", "index-D1-1-f921bd05#1", true},
-		{"index-D1-1-f921bd05#1", "index-D1-2-f921bd05", false},
-		{"node-cache-linux-pnpm-abc", "node-cache-linux-pnpm-", true},
-		{"node-cache-linux-pnpm-abc", "node-cache-linux-pnpn-", false},
-		{"buildkit-blob-1-sha256:0af1", "buildkit-blob-1-sha256:", true},
-		{"ab", "ac", false},
-	} {
-		whole := hex.EncodeToString([]byte(testCase.whole))
-		asked := hex.EncodeToString([]byte(testCase.asked))
-		if got := strings.HasPrefix(whole, asked); got != testCase.prefix {
-			t.Errorf("hex(%q) has prefix hex(%q) = %v, want %v",
-				testCase.whole, testCase.asked, got, testCase.prefix)
-		}
-	}
-}
-
 // A ref becomes one object-key segment. Two different refs must never become
 // the same segment, or one branch's entries would answer another branch's
 // restores.

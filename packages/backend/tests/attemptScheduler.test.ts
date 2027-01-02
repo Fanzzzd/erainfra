@@ -3,43 +3,13 @@ import { describe, expect, it } from "vitest";
 
 import { api, internal } from "../convex/_generated/api";
 import { loadSchedulerSnapshot, placeInOrder } from "../convex/attemptScheduler";
-import { FIRECRACKER_REQUIRED_CHECKS } from "../convex/isolation";
 import { attemptDetailJson } from "../convex/operatorHttp";
 import schema from "../convex/schema";
 import { WORKER_OFFLINE_AFTER_MS } from "../convex/workerPolicy";
+import { CONTRACT, FIRECRACKER_FACTS } from "./support/fleetFixture";
 
 const modules = import.meta.glob("../convex/**/*.ts");
 type Harness = TestConvex<typeof schema>;
-
-const CONTRACT = {
-  profile: "erainfra-4vcpu-ubuntu-2404",
-  executor: "firecracker" as const,
-  imageRelease:
-    "ghcr.io/fanzzzd/runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  vcpus: 2,
-  memoryMiB: 4096,
-};
-
-const FIRECRACKER_FACTS = {
-  isolation: "firecracker-microvm",
-  boundary: "guest-kernel" as const,
-  checks: [...FIRECRACKER_REQUIRED_CHECKS].map((name) => ({ name, passed: true })),
-  cacheScope: "immutable-image",
-  cacheSharedWritable: false,
-  hardware: { kvm: true },
-  storage: {
-    snapshotter: "devmapper",
-    poolName: "runner-center-thinpool",
-    poolTotalMiB: 51_200,
-    poolFreeMiB: 40_960,
-  },
-  network: {
-    policyName: "runner-center",
-    policyHash: `sha256:${"b".repeat(64)}`,
-    subnet: "10.241.0.0/16",
-    egressMode: "public",
-  },
-};
 
 async function addWorker(t: Harness, name: string, maxSlots = 1, warmPool = 0) {
   await t.mutation(internal.controllerApi.registerProfile, {
@@ -636,9 +606,10 @@ describe("readiness-gated Attempt scheduling", () => {
       exitCode: 0,
     });
 
-    expect(await t.run(async (ctx) => ctx.db.get(attempt._id))).toMatchObject({
-      runnerCleanupPending: true,
-    });
+    // A guest too old to report `runnerExit` leaves the Attempt completed, with no error.
+    const settled = await t.run(async (ctx) => ctx.db.get(attempt._id));
+    expect(settled).toMatchObject({ state: "completed", runnerCleanupPending: true });
+    expect(settled?.lastError).toBeUndefined();
     expect(
       await t.query(internal.controllerApi.listRunnerCleanups, { profile: CONTRACT.profile }),
     ).toEqual([{ runnerName: "runner-a", runnerId: 1 }]);
@@ -682,18 +653,6 @@ describe("readiness-gated Attempt scheduling", () => {
       expect(attemptDetailJson(view).error).toBe(
         `GitHub runner exited with code 1 without taking a job: ${refused}`,
       );
-    });
-
-    it("keeps an older guest's Attempt as it was: completed, its Runner deleted", async () => {
-      const { t, id } = await readyAttempt();
-      await t.mutation(api.workerApi.reportAttempt, {
-        token: "token-alpha",
-        attemptId: id,
-        exitCode: 0,
-      });
-      const settled = await t.run(async (ctx) => ctx.db.get(id));
-      expect(settled).toMatchObject({ state: "completed", runnerCleanupPending: true });
-      expect(settled?.lastError).toBeUndefined();
     });
 
     it("does not fail a job that ran before its JobStarted arrived", async () => {

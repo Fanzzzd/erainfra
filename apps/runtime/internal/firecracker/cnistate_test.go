@@ -1,9 +1,12 @@
 package firecracker
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Fanzzzd/erainfra/apps/runtime/internal/netpolicy"
 )
 
 // The fixture mirrors what host-local actually writes on a Worker: one file
@@ -81,8 +84,20 @@ func TestReadReservationsReportsAnUnreadableOwner(t *testing.T) {
 func TestReservationDirFollowsTheRenderedConflist(t *testing.T) {
 	// The recovery path and the ptp plugin must look at the same directory:
 	// host-local appends the network name to the dataDir from the conflist.
-	if got := reservationDir("/var/lib/runner-center/cni/networks", "runner-center"); got !=
-		"/var/lib/runner-center/cni/networks/runner-center" {
-		t.Fatalf("unexpected reservation directory %q", got)
+	policy := netpolicy.DefaultPolicy("runner-center")
+	rendered, err := policy.Conflist()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conflist struct {
+		Name    string
+		Plugins []struct{ IPAM struct{ DataDir string } }
+	}
+	if err := json.Unmarshal(rendered, &conflist); err != nil {
+		t.Fatal(err)
+	}
+	want := conflist.Plugins[0].IPAM.DataDir + "/" + conflist.Name
+	if got := reservationDir(netpolicy.CNIDataDir, policy.Name); got != want {
+		t.Fatalf("reservations are read from %q, host-local writes them to %q", got, want)
 	}
 }

@@ -128,17 +128,10 @@ describe("pinned actions/runner release", () => {
     assert.match(sha256, /^[0-9a-f]{64}$/);
   });
 
-  it("is the same version everywhere it is written down", (t) => {
+  it("is the same version everywhere it is written down", () => {
     const catalog = fileURLToPath(
       new URL("../../../packages/backend/convex/catalog.ts", import.meta.url),
     );
-    if (!existsSync(catalog)) {
-      // apps/action-runner-agent is also distributed on its own, without the
-      // backend.
-      t.skip("the backend catalog is not present in this checkout");
-      return;
-    }
-
     const pinned = macRunnerPin().version;
     for (const [name, file] of [
       ["the backend image catalog", catalog],
@@ -149,14 +142,10 @@ describe("pinned actions/runner release", () => {
     }
   });
 
-  it("pulls the Docker executor's runner image by the same digest everywhere", (t) => {
+  it("pulls the Docker executor's runner image by the same digest everywhere", () => {
     const catalog = fileURLToPath(
       new URL("../../../packages/backend/convex/catalog.ts", import.meta.url),
     );
-    if (!existsSync(catalog)) {
-      t.skip("the backend catalog is not present in this checkout");
-      return;
-    }
     const linux = runnerImageRef(PROVISION_LINUX);
     assert.ok(linux, "provision-linux.sh does not pin the runner image by digest");
     assert.equal(
@@ -215,7 +204,19 @@ describe("provisionInvocation", () => {
   });
 
   it("runs the Windows provisioner through powershell", () => {
-    const { file, args } = provisionInvocation("win", "rc-machine-42");
+    // The caller holds the whole Attempt, so its secret is there to leak into argv.
+    const attempt = {
+      attemptId: "attempt-hyperv",
+      runnerName: "runner-hyperv",
+      profile: "erainfra-4vcpu-windows-2025",
+      executor: "hyperv" as const,
+      imageRelease: "windows-2025",
+      vcpus: 4,
+      memoryMiB: 8192,
+      jitConfig: "single-use-jit",
+    };
+    const { file, args, env } = attemptInvocation(attempt);
+    assert.doesNotMatch(JSON.stringify(env), /single-use-jit/);
     assert.equal(file, "powershell.exe");
     assert.deepEqual(args, [
       "-NoProfile",
@@ -407,22 +408,6 @@ describe("scale-set Attempt invocation", () => {
     assert.deepEqual(JSON.parse(experiment.env.RC_PROFILE_EGRESS ?? ""), egress);
   });
 
-  it("refuses egress variables the agent's own environment happened to hold", () => {
-    const saved = [process.env.RC_PROFILE_EGRESS, process.env.RC_EGRESS_RECORD_FILE];
-    process.env.RC_PROFILE_EGRESS = '{"mode":"public"}';
-    process.env.RC_EGRESS_RECORD_FILE = "/tmp/stale.json";
-    try {
-      const inherited = attemptEnvironment({});
-      assert.equal("RC_PROFILE_EGRESS" in inherited, false);
-      assert.equal("RC_EGRESS_RECORD_FILE" in inherited, false);
-    } finally {
-      if (saved[0] === undefined) delete process.env.RC_PROFILE_EGRESS;
-      else process.env.RC_PROFILE_EGRESS = saved[0];
-      if (saved[1] === undefined) delete process.env.RC_EGRESS_RECORD_FILE;
-      else process.env.RC_EGRESS_RECORD_FILE = saved[1];
-    }
-  });
-
   it("hands the runtime a test report path only when the Agent made one", () => {
     const base = {
       attemptId: "attempt-1",
@@ -439,20 +424,6 @@ describe("scale-set Attempt invocation", () => {
     });
     assert.equal(withReport.env.RC_TEST_REPORT_FILE, "/tmp/rc-egress-abc/tests.json");
     assert.equal("RC_TEST_REPORT_FILE" in attemptInvocation(base).env, false);
-
-    const saved = [process.env.RC_TEST_REPORT_FILE, process.env.ERAINFRA_TEST_REPORT_FILE];
-    process.env.RC_TEST_REPORT_FILE = "/tmp/stale-tests.json";
-    process.env.ERAINFRA_TEST_REPORT_FILE = "/tmp/stale-tests.json";
-    try {
-      const inherited = attemptEnvironment({});
-      assert.equal("RC_TEST_REPORT_FILE" in inherited, false);
-      assert.equal("ERAINFRA_TEST_REPORT_FILE" in inherited, false);
-    } finally {
-      if (saved[0] === undefined) delete process.env.RC_TEST_REPORT_FILE;
-      else process.env.RC_TEST_REPORT_FILE = saved[0];
-      if (saved[1] === undefined) delete process.env.ERAINFRA_TEST_REPORT_FILE;
-      else process.env.ERAINFRA_TEST_REPORT_FILE = saved[1];
-    }
   });
 
   it("reads the runtime's test report and ignores anything that is not one", async () => {
@@ -472,7 +443,7 @@ describe("scale-set Attempt invocation", () => {
     }
   });
 
-  it("hands the runtime a fresh runner exit path and never an inherited one", () => {
+  it("hands the runtime a runner exit path only when the Action Runner Agent made one", () => {
     const base = {
       attemptId: "attempt-1",
       runnerName: "runner-a",
@@ -488,20 +459,6 @@ describe("scale-set Attempt invocation", () => {
     });
     assert.equal(withFile.env.RC_RUNNER_EXIT_FILE, "/tmp/rc-egress-abc/runner-exit.json");
     assert.equal("RC_RUNNER_EXIT_FILE" in attemptInvocation(base).env, false);
-
-    const saved = [process.env.RC_RUNNER_EXIT_FILE, process.env.ERAINFRA_RUNNER_EXIT_FILE];
-    process.env.RC_RUNNER_EXIT_FILE = "/tmp/stale-runner-exit.json";
-    process.env.ERAINFRA_RUNNER_EXIT_FILE = "/tmp/stale-runner-exit.json";
-    try {
-      const inherited = attemptEnvironment({});
-      assert.equal("RC_RUNNER_EXIT_FILE" in inherited, false);
-      assert.equal("ERAINFRA_RUNNER_EXIT_FILE" in inherited, false);
-    } finally {
-      if (saved[0] === undefined) delete process.env.RC_RUNNER_EXIT_FILE;
-      else process.env.RC_RUNNER_EXIT_FILE = saved[0];
-      if (saved[1] === undefined) delete process.env.ERAINFRA_RUNNER_EXIT_FILE;
-      else process.env.ERAINFRA_RUNNER_EXIT_FILE = saved[1];
-    }
   });
 
   it("reads the runner exit the runtime wrote, keeping only what the control plane accepts", async () => {
@@ -620,22 +577,30 @@ describe("scale-set Attempt invocation", () => {
   });
 
   // attemptInvocation deciding the variables is only half the seam: spawnAttempt
-  // merges the agent's own environment into the child's, so a stale value the
-  // agent process was started with would ride that merge into an attempt that
-  // configured no cache. attemptEnvironment strips all four names before the
+  // merges the Action Runner Agent's own environment into the child's, so a stale value the
+  // process was started with would ride that merge into an attempt that
+  // configured no cache. attemptEnvironment strips every per-Attempt name before the
   // attempt's own decisions apply.
-  it("refuses cache variables the agent's own environment happened to hold", () => {
+  it("refuses per-Attempt variables the Action Runner Agent's own environment happened to hold", () => {
     const names = [
       "RC_CACHE_URL",
       "RC_CACHE_SERVICE_V2",
       "ERAINFRA_CACHE_URL",
       "ERAINFRA_CACHE_SERVICE_V2",
+      "RC_PROFILE_EGRESS",
+      "RC_EGRESS_RECORD_FILE",
+      "ERAINFRA_PROFILE_EGRESS",
+      "ERAINFRA_EGRESS_RECORD_FILE",
+      "RC_TEST_REPORT_FILE",
+      "ERAINFRA_TEST_REPORT_FILE",
+      "RC_RUNNER_EXIT_FILE",
+      "ERAINFRA_RUNNER_EXIT_FILE",
     ] as const;
     const saved = names.map((name) => [name, process.env[name]] as const);
     for (const name of names) process.env[name] = "https://stale.example/from-the-agent";
     try {
       // Unconfigured attempt: nothing inherited survives.
-      for (const name of names) assert.equal(name in attemptEnvironment({}), false);
+      for (const name of names) assert.equal(name in attemptEnvironment({}), false, name);
       // Partially configured attempt: only the configured half is present.
       const partial = attemptEnvironment({ RC_CACHE_SERVICE_V2: "true" });
       assert.equal(partial.RC_CACHE_SERVICE_V2, "true");

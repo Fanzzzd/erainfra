@@ -98,6 +98,7 @@ describe("parseControllerHeartbeat", () => {
       { runningJobs: "1" },
       { scaleSetId: 0 },
       { lastMessageAt: 0 },
+      { lastMessageAt: -5 },
       { startedAt: 1.5 },
       { lastError: 7 },
       { lastError: "e".repeat(1_001) },
@@ -110,106 +111,38 @@ describe("parseControllerHeartbeat", () => {
 
 describe("controller payloads", () => {
   it("accepts only immutable Profile contracts", () => {
+    const base = {
+      name: "erainfra-4vcpu-ubuntu-2404",
+      scaleSetName: "erainfra-4vcpu-ubuntu-2404",
+      executor: "firecracker",
+      imageRelease: `ghcr.io/fanzzzd/runner@sha256:${"a".repeat(64)}`,
+      vcpus: 2,
+      memoryMiB: 4096,
+      minRunners: 0,
+      maxRunners: 4,
+    };
+    const register = (change: object = {}) => parseRegisterProfile({ ...base, ...change });
+    expect(register()).toMatchObject({ fitPolicy: "balanced", warmPool: 0 });
+    expect(register({ warmPool: 2 })).toMatchObject({ warmPool: 2 });
+    expect(register({ fitPolicy: "cpu" })).toMatchObject({ fitPolicy: "cpu" });
+    // The size of one Runner and the number of Runners do not limit each other.
+    for (const maxRunners of [4, 16]) {
+      expect(register({ vcpus: 8, memoryMiB: 8192, maxRunners })).not.toBeNull();
+    }
     expect(
-      parseRegisterProfile({
-        name: "erainfra-4vcpu-ubuntu-2404",
-        scaleSetName: "erainfra-4vcpu-ubuntu-2404",
-        executor: "firecracker",
-        imageRelease: `ghcr.io/fanzzzd/runner@sha256:${"a".repeat(64)}`,
-        vcpus: 2,
-        memoryMiB: 4096,
-        minRunners: 0,
-        maxRunners: 4,
-      }),
-    ).toMatchObject({ fitPolicy: "balanced", warmPool: 0 });
-    expect(
-      parseRegisterProfile({
-        name: "erainfra-2vcpu-ubuntu-2404-warm",
-        scaleSetName: "erainfra-2vcpu-ubuntu-2404-warm",
-        executor: "firecracker",
-        imageRelease: `ghcr.io/fanzzzd/runner@sha256:${"a".repeat(64)}`,
-        vcpus: 2,
-        memoryMiB: 4096,
-        warmPool: 2,
-        minRunners: 0,
-        maxRunners: 4,
-      }),
-    ).toMatchObject({ warmPool: 2 });
-    expect(
-      parseRegisterProfile({
-        name: "erainfra-2vcpu-ubuntu-2404-docker",
-        scaleSetName: "erainfra-2vcpu-ubuntu-2404-docker",
-        executor: "docker",
-        imageRelease: `ghcr.io/fanzzzd/runner@sha256:${"a".repeat(64)}`,
-        vcpus: 2,
-        memoryMiB: 4096,
-        warmPool: 2,
-        minRunners: 0,
-        maxRunners: 4,
-      }),
-    ).toBeNull();
-    expect(
-      parseRegisterProfile({
-        name: "erainfra-8vcpu-ubuntu-2404-8gb",
-        scaleSetName: "erainfra-8vcpu-ubuntu-2404-8gb",
-        executor: "firecracker",
-        imageRelease: `ghcr.io/fanzzzd/runner@sha256:${"a".repeat(64)}`,
-        vcpus: 8,
-        memoryMiB: 8192,
-        fitPolicy: "cpu",
-        minRunners: 0,
-        maxRunners: 4,
-      }),
-    ).toMatchObject({ fitPolicy: "cpu" });
-    expect(
-      parseRegisterProfile({
-        name: "erainfra-4vcpu-ubuntu-2404-trusted",
-        scaleSetName: "erainfra-4vcpu-ubuntu-2404-trusted",
-        executor: "docker",
-        imageRelease: `ghcr.io/fanzzzd/runner@sha256:${"b".repeat(64)}`,
-        vcpus: 4,
-        memoryMiB: 8192,
-        minRunners: 0,
-        maxRunners: 16,
-      }),
-    ).toMatchObject({ executor: "docker", imageRelease: expect.stringContaining("@sha256:") });
-    expect(
-      parseRegisterProfile({
-        name: "erainfra-4vcpu-ubuntu-2404",
-        scaleSetName: "erainfra-4vcpu-ubuntu-2404",
-        executor: "firecracker",
-        imageRelease: "ghcr.io/fanzzzd/runner:latest",
-        vcpus: 2,
-        memoryMiB: 4096,
-        minRunners: 0,
-        maxRunners: 4,
-      }),
-    ).toBeNull();
-    expect(
-      parseRegisterProfile({
-        name: "erainfra-4vcpu-ubuntu-2404",
-        scaleSetName: "erainfra-4vcpu-ubuntu-2404",
-        executor: "firecracker",
-        imageRelease: `ghcr.io/fanzzzd/runner@sha256:${"a".repeat(64)}`,
-        vcpus: 2,
-        memoryMiB: 4096,
-        fitPolicy: "fastest",
-        minRunners: 0,
-        maxRunners: 4,
-      }),
-    ).toBeNull();
-    expect(
-      parseRegisterProfile({
-        name: "erainfra-4vcpu-ubuntu-2404",
-        scaleSetName: "erainfra-4vcpu-ubuntu-2404",
-        executor: "firecracker",
-        imageRelease: `ghcr.io/fanzzzd/runner@sha256:${"A".repeat(64)}`,
-        vcpus: 2,
-        memoryMiB: 4096,
-        minRunners: 0,
-        maxRunners: 4,
-      }),
-    ).toBeNull();
+      register({ executor: "docker", vcpus: 4, memoryMiB: 8192, maxRunners: 16 }),
+    ).toMatchObject({
+      executor: "docker",
+      imageRelease: expect.stringContaining("@sha256:"),
+    });
+    for (const change of [
+      { executor: "docker", warmPool: 2 },
+      { imageRelease: "ghcr.io/fanzzzd/runner:latest" },
+      { imageRelease: `ghcr.io/fanzzzd/runner@sha256:${"A".repeat(64)}` },
+      { fitPolicy: "fastest" },
+    ]) {
+      expect(register(change), JSON.stringify(change)).toBeNull();
+    }
   });
 
   it("accepts one complete Attempt without changing its JIT bytes", () => {
@@ -254,31 +187,7 @@ describe("controller payloads", () => {
     ).toBeNull();
   });
 
-  it("accepts scale-set lifecycle payloads", () => {
-    expect(
-      parseJobStarted({
-        profile: "erainfra-4vcpu-ubuntu-2404",
-        runnerName: "runner-a",
-        runnerRequestId: "9007199254740993",
-        repository: "runner-center",
-        owner: "Fanzzzd",
-        jobId: "job-1",
-        workflowRef: "",
-        displayName: "check",
-        workflowRunId: 99,
-        eventName: "pull_request",
-      }),
-    ).not.toBeNull();
-    expect(
-      parseJobCompleted({
-        profile: "erainfra-4vcpu-ubuntu-2404",
-        runnerName: "runner-a",
-        runnerRequestId: "9007199254740993",
-        jobId: "job-1",
-        result: "succeeded",
-        finishedAt: 1_786_300_000_000,
-      }),
-    ).not.toBeNull();
+  it("accepts a Runner cleanup confirmation", () => {
     expect(
       parseCompleteRunnerCleanup({
         profile: "erainfra-4vcpu-ubuntu-2404",

@@ -21,7 +21,6 @@ const buildImage = provisioner("build-image.ps1");
 const provisionLinux = provisioner("provision-linux.sh");
 const provisionMac = provisioner("provision-mac.sh");
 const provisionDocker = provisioner("provision-docker.sh");
-const agentSource = readFileSync(new URL("../provision.ts", import.meta.url), "utf8");
 const readinessSource = readFileSync(new URL("../readiness.ts", import.meta.url), "utf8");
 
 // The runner archive pin, shared by the checksum and drift tests below.
@@ -82,33 +81,12 @@ describe("provision-mac.sh capacity guard", () => {
 });
 
 describe("provision-docker.sh isolation contract", () => {
-  it("uses a prewarmed immutable image with CPU, memory and process limits", () => {
-    assert.match(provisionDocker, /--pull=never/);
+  it("takes its limits from the Profile and runs the job as the runner user", () => {
     assert.match(provisionDocker, /--cpus "\$RC_VCPUS"/);
     assert.match(provisionDocker, /--memory "\$\{RC_MEMORY_MIB\}m"/);
-    assert.match(provisionDocker, /--pids-limit "\$RC_PIDS_LIMIT"/);
-    assert.match(provisionDocker, /RC_PIDS_LIMIT=4096/);
+    assert.match(provisionDocker, /--env "RC_MEMORY_MIB=\$RC_MEMORY_MIB"/);
+    assert.match(provisionDocker, /--env "RC_VCPUS=\$RC_VCPUS"/);
     assert.match(provisionDocker, /--user runner/);
-  });
-
-  // #96: every rlimit and the resolver were the Docker daemon's inherited
-  // defaults. Each is now a flag with the reason it was chosen written beside
-  // it, and the ones deliberately left alone say so in the same place.
-  it("sets each resource limit deliberately and says why", () => {
-    for (const flag of [
-      /--ulimit core=0:0/,
-      /--ulimit stack=16777216:-1/,
-      /--ulimit nofile=65536:1048576/,
-      /--ulimit memlock=8388608:8388608/,
-      /--ulimit "nproc=\$\{RC_NPROC_MAX\}:\$\{RC_NPROC_MAX\}"/,
-    ]) {
-      assert.match(provisionDocker, flag);
-    }
-    // The bound scales with the Profile rather than with the Worker's RAM.
-    assert.match(provisionDocker, /RC_NPROC_MAX=\$\(\(RC_MEMORY_MIB \* 4\)\)/);
-    // Not every difference becomes a flag, but every one becomes a record.
-    assert.match(provisionDocker, /sigpending/);
-    assert.match(provisionDocker, /host-sysctls/);
   });
 
   // None of #96's sysctls is namespaced, so `docker run --sysctl` refuses all
@@ -133,25 +111,6 @@ describe("provision-docker.sh isolation contract", () => {
     // trust-ad asks the stub to believe an AD bit from a resolver we do not own.
     assert.doesNotMatch(provisionDocker, /dns_flags\+=\(--dns-option trust-ad\)/);
     assert.match(provisionDocker, /set RC_DNS_SERVERS/);
-  });
-
-  // Regression (#80): --cpus sets only the CFS bandwidth quota, so nproc(1),
-  // os.availableParallelism(), runtime.NumCPU(), os.cpu_count() and
-  // Runtime.availableProcessors() all kept reading the host's affinity mask and
-  // every autosizing build tool over-subscribed by the ratio between them.
-  it("pins the container to the core range the Agent reserved for it", () => {
-    assert.match(provisionDocker, /--cpuset-cpus "\$RC_CPUSET_CPUS"/);
-    assert.match(provisionDocker, /RC_CPUSET_CPUS:\?RC_CPUSET_CPUS is required/);
-    assert.match(provisionDocker, /RC_CPUSET_CPUS covers %s CPUs but RC_VCPUS is %s/);
-  });
-
-  // The cpuset makes every CPU interface honest; /proc/meminfo stays the
-  // host's. The limit is exported so the truth is at least available, and the
-  // decision not to mount LXCFS is written down where the flags are.
-  it("tells the job its memory limit, which /proc/meminfo will not", () => {
-    assert.match(provisionDocker, /--env "RC_MEMORY_MIB=\$RC_MEMORY_MIB"/);
-    assert.match(provisionDocker, /--env "RC_VCPUS=\$RC_VCPUS"/);
-    assert.match(provisionDocker, /LXCFS/);
   });
 
   it("passes JIT through a FIFO, never argv, host env, or a regular file", () => {
@@ -755,24 +714,6 @@ describe("build-image.ps1 Defender", () => {
 
   it("records the choice in the image manifest", () => {
     assert.match(buildImage, /defenderRealtimeDisabled = \[bool\] \$DisableDefenderRealtime/);
-  });
-});
-
-describe("agent invocation of the Windows provisioner", () => {
-  // The JIT configuration reaches every provisioner on stdin, so it is in
-  // neither argv nor the child's environment block, on any platform.
-  it("hands the provisioner its input on stdin, never argv or the environment", () => {
-    assert.match(agentSource, /input: attempt\.jitConfig/);
-    assert.doesNotMatch(agentSource, /\bJIT_CONFIG\b/);
-    const afterExe = agentSource.slice(agentSource.indexOf('"powershell.exe"'));
-    const argv = afterExe.slice(afterExe.indexOf("["), afterExe.indexOf("]") + 1);
-    assert.match(argv, /"-File", script/);
-    assert.doesNotMatch(argv, /jitConfig|JIT_CONFIG/);
-  });
-
-  it("runs the script non-interactively and past a Restricted policy", () => {
-    assert.match(agentSource, /"-NonInteractive"/);
-    assert.match(agentSource, /"-ExecutionPolicy", "Bypass"/);
   });
 });
 

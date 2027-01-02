@@ -23,7 +23,6 @@ type countingStore struct {
 	listCalls atomic.Int64
 	getCalls  atomic.Int64
 	statCalls atomic.Int64
-	openCalls atomic.Int64
 
 	onList func(ctx context.Context, prefix string)
 	onGet  func(ctx context.Context, key string)
@@ -50,46 +49,18 @@ func (s *countingStore) Stat(ctx context.Context, key string) (objectstore.Objec
 	return s.Store.Stat(ctx, key)
 }
 
-func (s *countingStore) Open(ctx context.Context, key string) (io.ReadCloser, int64, error) {
-	s.openCalls.Add(1)
-	return s.Store.Open(ctx, key)
-}
-
 func (s *countingStore) resetCounts() {
 	s.listCalls.Store(0)
 	s.getCalls.Store(0)
 	s.statCalls.Store(0)
-	s.openCalls.Store(0)
 }
 
 func newCountingTestIndex(t *testing.T) (*Index, *countingStore, *fakes3.Server, func(time.Duration)) {
 	t.Helper()
-	fake := fakes3.New()
-	t.Cleanup(fake.Close)
-	backing, err := objectstore.NewS3(objectstore.S3Config{
-		Endpoint: fake.URL, Bucket: fake.Bucket, AccessKey: fake.AccessKey,
-		Secret: fake.Secret, Region: "us-east-1", PathStyle: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var mu sync.Mutex
-	clock := time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC)
-	now := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return clock
-	}
-	fake.SetNow(now)
-	cs := &countingStore{Store: backing}
-	idx := New(cs, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	idx.Now = now
-	advance := func(d time.Duration) {
-		mu.Lock()
-		clock = clock.Add(d)
-		mu.Unlock()
-	}
-	return idx, cs, fake, advance
+	idx, fake, set := newTestIndex(t)
+	cs := &countingStore{Store: idx.store}
+	idx.store = cs
+	return idx, cs, fake, func(d time.Duration) { set(idx.Now().Add(d)) }
 }
 
 func TestExactCacheHitTTLAndDisable(t *testing.T) {

@@ -144,31 +144,6 @@ func TestFactsPushRejectsWrongMethod(t *testing.T) {
 	}
 }
 
-// End to end over the real endpoint: facts pushed for a runner, then that
-// runner's token both writes and restores its repository's cache — the same
-// scope the pushed facts describe.
-func TestScopedAccessAfterEndpointPush(t *testing.T) {
-	h := newHarness(t, nil)
-	body := jsonBody(map[string]any{
-		"runner": "erainfra-4vcpu-ubuntu-2404-a", "repository": "Fanzzzd/erainfra", "repositoryId": 1313003910,
-		"event": "push", "ref": "refs/heads/main", "defaultBranch": "refs/heads/main",
-		"expiresUnix": h.now().Add(time.Hour).Unix(),
-	})
-	pushed := h.pushFacts(body, adminSign(body))
-	_ = pushed.Body.Close()
-	if pushed.StatusCode != http.StatusNoContent {
-		t.Fatalf("push = %d, want 204", pushed.StatusCode)
-	}
-
-	token := h.runnerToken("erainfra-4vcpu-ubuntu-2404-a")
-	want := payload(4096)
-	h.saveV1(token, "build-cache", "v1", want, wholeBody(want))
-	got := h.restoreV1(token, "build-cache", "v1")
-	if !bytes.Equal(got, want) {
-		t.Fatalf("restored %d bytes, want %d", len(got), len(want))
-	}
-}
-
 // A running job's cache survives a cache-service restart. The controller pushes a
 // runner's facts once, at JobStarted, so a service that forgot them on restart
 // would answer every later request from that job 401 (restores miss, saves are

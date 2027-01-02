@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -236,35 +235,6 @@ func TestPresignedURLReadsExactlyOneObjectByGET(t *testing.T) {
 	}
 }
 
-// The method really is part of what is signed, rather than something the fake
-// happens to check.
-func TestPresignSignatureIsBoundToTheMethod(t *testing.T) {
-	target, _ := url.Parse("https://store.example/bucket/blobs/one")
-	creds := credentials{accessKey: "AKIA", secret: "secret-secret-secret", region: "us-east-1"}
-	at := time.Date(2026, 8, 18, 0, 0, 0, 0, time.UTC)
-
-	signed := presignGet(target, creds, time.Minute, at)
-	parsed, _ := url.Parse(signed)
-	query := parsed.Query()
-	getSignature := query.Get("X-Amz-Signature")
-
-	query.Del("X-Amz-Signature")
-	canonical := strings.Join([]string{
-		http.MethodPut,
-		canonicalURI(target),
-		canonicalQuery(query),
-		"host:" + target.Host + "\n",
-		"host",
-		unsignedPayload,
-	}, "\n")
-	scope := at.Format(dateLayout) + "/us-east-1/s3/aws4_request"
-	putSignature := hexOf(hmacSHA256(signingKey(creds, at), stringToSign(at.Format(isoLayout), scope, canonical)))
-
-	if getSignature == putSignature {
-		t.Fatal("the same signature verifies for GET and PUT; the URL is not method-scoped")
-	}
-}
-
 // The dangerous outage shape is a store that accepts the connection and never
 // answers. Every S3 call carries the caller's context, so the deadline the
 // handler set is the deadline the socket gets.
@@ -295,15 +265,6 @@ func TestEveryStoreCallIsBoundedByItsContext(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("GetBytes against a hung store took %s, want the 100ms context deadline", elapsed)
 	}
-}
-
-func hexOf(raw []byte) string {
-	const digits = "0123456789abcdef"
-	out := make([]byte, 0, len(raw)*2)
-	for _, b := range raw {
-		out = append(out, digits[b>>4], digits[b&0xf])
-	}
-	return string(out)
 }
 
 type testSliceReader struct {

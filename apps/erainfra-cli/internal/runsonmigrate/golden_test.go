@@ -17,7 +17,7 @@ import (
 var update = flag.Bool("update", false, "rewrite the golden files in testdata")
 
 // Each directory under testdata is a repository: workflows/ holds its
-// .github/workflows, profiles.txt (optional) the control plane's Profiles, and
+// .github/workflows (a case without one reads those of forms), profiles.txt (optional) the control plane's Profiles, and
 // map.txt (optional) the --map pairs. want.diff and want.notes are the golden
 // output; `go test ./internal/runsonmigrate -update` rewrites them.
 func TestGolden(t *testing.T) {
@@ -31,7 +31,11 @@ func TestGolden(t *testing.T) {
 		}
 		t.Run(c.Name(), func(t *testing.T) {
 			dir := filepath.Join("testdata", c.Name())
-			files := readFixture(t, filepath.Join(dir, "workflows"))
+			workflows := filepath.Join(dir, "workflows")
+			if _, err := os.Stat(workflows); os.IsNotExist(err) {
+				workflows = filepath.Join("testdata", "forms", "workflows")
+			}
+			files := readFixture(t, workflows)
 			mapper := NewMapper(readMap(t, filepath.Join(dir, "map.txt")), readProfiles(t, filepath.Join(dir, "profiles.txt")))
 			results := Rewrite(files, mapper)
 
@@ -135,9 +139,6 @@ func readProfiles(t *testing.T, path string) []Profile {
 		name, state, _ := strings.Cut(line, " ")
 		out = append(out, Profile{Name: name, State: state})
 	}
-	if out == nil && !exists(path) {
-		return nil
-	}
 	return out
 }
 
@@ -168,11 +169,6 @@ func readLines(t *testing.T, path string) []string {
 		}
 	}
 	return out
-}
-
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 func golden(t *testing.T, path, got string) {

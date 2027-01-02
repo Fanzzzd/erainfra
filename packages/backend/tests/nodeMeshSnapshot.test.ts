@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import schema from "../convex/schema";
+import { newKey, type NodeKey, signWithKey } from "./support/nodeKey";
 const modules = import.meta.glob("../convex/**/*.ts");
 const T0 = Date.parse("2026-11-05T00:00:00Z");
 beforeEach(() => {
@@ -16,21 +17,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
 });
-
-type Key = { pair: CryptoKeyPair; id: string };
-async function newKey(): Promise<Key> {
-  const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
-  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-  return { pair, id: Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("") };
-}
-async function sign(key: Key, message: string) {
-  const signature = await crypto.subtle.sign(
-    "Ed25519",
-    key.pair.privateKey,
-    new TextEncoder().encode(message),
-  );
-  return btoa(String.fromCharCode(...new Uint8Array(signature)));
-}
 
 async function fixture() {
   const t = convexTest(schema, modules);
@@ -47,17 +33,17 @@ async function fixture() {
       ...(data === undefined ? {} : { body: JSON.stringify(data) }),
     });
   // Challenge, sign with the endpoint key, publish: what the Infra Agent does with its sidecar.
-  const challenge = async (credential: string, key: Key) => {
+  const challenge = async (credential: string, key: NodeKey) => {
     const address = { id: key.id, relay_urls: [], direct_addrs: ["127.0.0.1:4433"] };
     const res = await request("endpoint/challenge", credential, { address });
     return { res, body: (await res.json()) as { challengeId: string; message: string } };
   };
-  const prove = async (credential: string, key: Key) => {
+  const prove = async (credential: string, key: NodeKey) => {
     const { res, body } = await challenge(credential, key);
     expect(res.status).toBe(200);
     const published = await request("endpoint", credential, {
       challengeId: body.challengeId,
-      signature: await sign(key, body.message),
+      signature: await signWithKey(key, body.message),
     });
     expect(published.status).toBe(200);
   };
@@ -140,7 +126,7 @@ describe("mesh snapshot peers", () => {
       (
         await request("endpoint", b.credential, {
           challengeId: stale.body.challengeId,
-          signature: await sign(keyB, stale.body.message),
+          signature: await signWithKey(keyB, stale.body.message),
         })
       ).status,
     ).toBe(409);

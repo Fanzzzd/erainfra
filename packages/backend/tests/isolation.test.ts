@@ -8,7 +8,6 @@ import { PUBLIC_EGRESS } from "../convex/egress.ts";
 import {
   assertReadinessContract,
   EXECUTOR_BOUNDARY,
-  FIRECRACKER_REQUIRED_CHECKS,
   hasSnapshotHeadroomForGuests,
   isTrustedOnly,
   LEGACY_POOL_RESERVE_MIB,
@@ -16,35 +15,13 @@ import {
   warmPoolOwnsTarget,
 } from "../convex/isolation.ts";
 import schema from "../convex/schema";
+import { FIRECRACKER_FACTS } from "./support/fleetFixture";
 
 const modules = import.meta.glob("../convex/**/*.ts");
 type Harness = TestConvex<typeof schema>;
 
 const IMAGE =
   "ghcr.io/fanzzzd/runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-const FIRECRACKER_CHECKS = [...FIRECRACKER_REQUIRED_CHECKS].map((name) => ({ name, passed: true }));
-
-const FIRECRACKER_FACTS = {
-  isolation: "firecracker-microvm",
-  boundary: "guest-kernel" as const,
-  checks: FIRECRACKER_CHECKS,
-  cacheScope: "immutable-image",
-  cacheSharedWritable: false,
-  hardware: { kvm: true },
-  storage: {
-    snapshotter: "devmapper",
-    poolName: "runner-center-thinpool",
-    poolTotalMiB: 51_200,
-    poolFreeMiB: 40_960,
-  },
-  network: {
-    policyName: "runner-center",
-    policyHash: `sha256:${"b".repeat(64)}`,
-    subnet: "10.241.0.0/16",
-    egressMode: "public",
-  },
-};
 
 function assertPublicContract(
   ...args: [

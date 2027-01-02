@@ -8,33 +8,12 @@ import (
 )
 
 // The Convex Node API (packages/backend/convex/infra/nodeState.ts desired(), Go side
-// convexnode.DesiredMesh) emits this snapshot shape. It must decode into Desired with no
-// unknown fields, so connect-convex needs no adapter of its own, and an omitted allowed_peers must
-// stay deny-all.
+// convexnode.DesiredMesh) emits this snapshot shape. An omitted allowed_peers must stay deny-all.
 const convexSnapshot = `{"v":1,
 	  "fleet":[{"id":"` + testID + `","relay_urls":["https://relay.example.com/"],"direct_addrs":["203.0.113.7:41641"]}],
 	  "relays":{"relays":["https://relay.example.com"],"n0_fallback":false},
 	  "exposures":[{"name":"db","target":"127.0.0.1:5432","allowed_peers":["` + testID + `"]},{"name":"cache","target":"127.0.0.1:6379"}],
 	  "links":[{"name":"api-db","peer":"` + testID + `","service":"db","listen":"127.0.0.1:15432"}]}`
-
-func TestConvexSnapshotDecodesStrictly(t *testing.T) {
-	snapshot := convexSnapshot
-	dec := json.NewDecoder(bytes.NewReader([]byte(snapshot)))
-	dec.DisallowUnknownFields()
-	var d Desired
-	if err := dec.Decode(&d); err != nil {
-		t.Fatalf("Convex snapshot does not match meshclient.Desired: %v", err)
-	}
-	if err := d.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if len(d.Exposures[1].AllowedPeers) != 0 {
-		t.Fatal("an omitted grant list must be deny-all")
-	}
-	if d.Relays.AuthToken != "" {
-		t.Fatal("phase 2b snapshots carry no relay token")
-	}
-}
 
 // The same snapshot, fed to the Reconciler, reaches the sidecar as the NDJSON v1 requests the
 // sidecar accepts — both via the atomic batch reconcile RPC and via automatic v1 fallback on

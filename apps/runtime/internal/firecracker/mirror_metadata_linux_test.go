@@ -4,6 +4,7 @@ package firecracker
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/executor"
@@ -18,9 +19,14 @@ func TestMetadataRoundTripsIntoTheGuestsDecoder(t *testing.T) {
 		Kind:              "ci",
 		RunnerName:        "rc-a",
 		JITConfig:         "secret",
+		Command:           []string{"node", "--version"},
+		ResultToken:       "result-token",
+		CacheURL:          "https://cache.internal:8080",
+		CacheServiceV2:    "false",
 		CacheServiceURL:   "https://cache.internal:8721",
 		CacheRunnerToken:  "erainfra-cache-runner-v1.payload.signature",
 		RegistryMirrorURL: "http://10.20.0.5:5000",
+		AptMirrorURL:      "http://10.20.0.7:3142",
 		GitMirror:         true,
 	}
 	tree := metadataFor(spec)
@@ -35,19 +41,25 @@ func TestMetadataRoundTripsIntoTheGuestsDecoder(t *testing.T) {
 	if err := decoded.Validate(); err != nil {
 		t.Fatalf("the guest refused what the host wrote: %v", err)
 	}
-	if decoded.RegistryMirrorURL != spec.RegistryMirrorURL ||
-		decoded.CacheServiceURL != spec.CacheServiceURL ||
-		decoded.CacheRunnerToken != spec.CacheRunnerToken ||
-		!decoded.GitMirror {
-		t.Fatalf("round trip lost a field: %+v", decoded)
+	want := guest.Metadata{
+		Kind: spec.Kind, RunnerName: spec.RunnerName, JITConfig: spec.JITConfig,
+		Command: spec.Command, ResultToken: spec.ResultToken,
+		CacheURL: spec.CacheURL, CacheServiceV2: spec.CacheServiceV2,
+		CacheServiceURL: spec.CacheServiceURL, CacheRunnerToken: spec.CacheRunnerToken,
+		RegistryMirrorURL: spec.RegistryMirrorURL, AptMirrorURL: spec.AptMirrorURL,
+		GitMirror: true, ShutdownOnExit: true,
+	}
+	if !reflect.DeepEqual(decoded, want) {
+		t.Fatalf("round trip lost a field: got %+v, want %+v", decoded, want)
 	}
 
 	// A fleet without a mirror writes an empty value, which the guest reads
-	// as no mirror at all.
-	tree = metadataFor(executor.Spec{Kind: "ci", RunnerName: "rc-a", JITConfig: "secret"})
+	// as no mirror at all. The cache service needs neither a mirror nor CacheURL.
+	tree = metadataFor(executor.Spec{Kind: "ci", RunnerName: "rc-a", JITConfig: "secret", CacheServiceURL: spec.CacheServiceURL})
 	encoded, _ = json.Marshal(tree["latest"].(map[string]any)["meta-data"].(map[string]any)["runner-center"])
 	decoded = guest.Metadata{}
-	if err := json.Unmarshal(encoded, &decoded); err != nil || decoded.RegistryMirrorURL != "" || decoded.Validate() != nil {
+	if err := json.Unmarshal(encoded, &decoded); err != nil || decoded.RegistryMirrorURL != "" ||
+		decoded.CacheServiceURL != spec.CacheServiceURL || decoded.Validate() != nil {
 		t.Fatalf("no-mirror metadata: %+v, %v", decoded, err)
 	}
 }

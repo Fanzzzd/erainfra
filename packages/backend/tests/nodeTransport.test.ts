@@ -9,6 +9,7 @@ import { validateOperation, COMMAND_TTL_MS } from "../convex/infra/nodeCommandMo
 import { legacyEndpointAddress } from "../convex/infra/nodeState";
 import { listNodeViews } from "../convex/infra/operator";
 import schema from "../convex/schema";
+import { newKey, signWithKey } from "./support/nodeKey";
 const modules = import.meta.glob("../convex/**/*.ts");
 const T0 = Date.parse("2026-11-05T00:00:00Z");
 beforeEach(() => {
@@ -464,71 +465,53 @@ describe("scoped Node HTTP API", () => {
 describe("mesh possession and desired state", () => {
   it("binds a one-use signed challenge to Node, credential and exact address", async () => {
     const { request, a, b } = await fixture();
-    const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
-    const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+    const key = await newKey();
     const address = {
-      id: Array.from(raw, (byte) => byte.toString(16).padStart(2, "0")).join(""),
+      id: key.id,
       relay_urls: ["https://relay.example"],
       direct_addrs: ["192.0.2.1:1234"],
     };
     const challenge = await (await request("endpoint/challenge", a.credential, { address })).json();
-    const sig = new Uint8Array(
-      await crypto.subtle.sign(
-        "Ed25519",
-        pair.privateKey,
-        new TextEncoder().encode(challenge.message),
-      ),
-    );
     const proof = {
       challengeId: challenge.challengeId,
-      signature: btoa(String.fromCharCode(...sig)),
+      signature: await signWithKey(key, challenge.message),
     };
     expect((await request("endpoint", b.credential, proof)).status).toBe(409);
     expect((await request("endpoint", a.credential, { ...proof, signature: "AA==" })).status).toBe(
       409,
     );
+    const forged = await signWithKey(await newKey(), challenge.message);
+    expect((await request("endpoint", a.credential, { ...proof, signature: forged })).status).toBe(
+      409,
+    );
     expect((await request("endpoint", a.credential, proof)).status).toBe(200);
     expect((await request("endpoint", a.credential, proof)).status).toBe(409);
     const another = await (await request("endpoint/challenge", b.credential, { address })).json();
-    const sigB = new Uint8Array(
-      await crypto.subtle.sign(
-        "Ed25519",
-        pair.privateKey,
-        new TextEncoder().encode(another.message),
-      ),
-    );
     expect(
       (
         await request("endpoint", b.credential, {
           challengeId: another.challengeId,
-          signature: btoa(String.fromCharCode(...sigB)),
+          signature: await signWithKey(key, another.message),
         })
       ).status,
     ).toBe(409);
   });
   it("refuses expired challenges and bounds the HTTP body and signed message", async () => {
     const { request, a } = await fixture();
-    const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
-    const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+    const key = await newKey();
     const address = {
-      id: Array.from(raw, (byte) => byte.toString(16).padStart(2, "0")).join(""),
+      id: key.id,
       relay_urls: [],
       direct_addrs: [],
     };
     const challenge = await (await request("endpoint/challenge", a.credential, { address })).json();
-    const signed = new Uint8Array(
-      await crypto.subtle.sign(
-        "Ed25519",
-        pair.privateKey,
-        new TextEncoder().encode(challenge.message),
-      ),
-    );
+    const signed = await signWithKey(key, challenge.message);
     vi.setSystemTime(T0 + 60001);
     expect(
       (
         await request("endpoint", a.credential, {
           challengeId: challenge.challengeId,
-          signature: btoa(String.fromCharCode(...signed)),
+          signature: signed,
         })
       ).status,
     ).toBe(409);

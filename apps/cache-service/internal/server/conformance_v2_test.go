@@ -52,9 +52,13 @@ func (h *harness) saveV2Blocks(token, key, version string, blocks [][]byte) stri
 	if commit.StatusCode != http.StatusCreated {
 		h.t.Fatalf("blocklist commit = %d %s", commit.StatusCode, commitBody)
 	}
-	// The one header that is not optional.
+	// BuildKit segfaults without this header: go-actions-cache logs
+	// *resp.RequestID with no nil check, after every byte is uploaded.
 	if commit.Header.Get("x-ms-request-id") == "" {
 		h.t.Fatal("the blocklist commit answered without x-ms-request-id")
+	}
+	if commit.Header.Get("ETag") == "" {
+		h.t.Fatal("the blocklist commit answered without an ETag")
 	}
 	return uploadURL
 }
@@ -228,6 +232,10 @@ func TestV2ABlockSentTwiceStillCommits(t *testing.T) {
 		if text := readAll(t, put); put.StatusCode != http.StatusCreated {
 			t.Fatalf("block = %d %s", put.StatusCode, text)
 		}
+		// These requests name no x-ms-version, and the answer still has to carry its headers.
+		if put.Header.Get("x-ms-request-id") == "" {
+			t.Error("the block's response has no x-ms-request-id")
+		}
 	}
 	if spooled := spooledBytes(t, h.server.config.SpoolDir); spooled != int64(len(want)) {
 		t.Errorf("%d bytes are on disk, want the second block's %d", spooled, len(want))
@@ -238,43 +246,17 @@ func TestV2ABlockSentTwiceStillCommits(t *testing.T) {
 	if text := readAll(t, commit); commit.StatusCode != http.StatusCreated {
 		t.Fatalf("commit = %d %s", commit.StatusCode, text)
 	}
+	if commit.Header.Get("x-ms-request-id") == "" {
+		t.Error("the commit's response has no x-ms-request-id")
+	}
+	if commit.Header.Get("ETag") == "" {
+		t.Error("the commit's response has no ETag")
+	}
 	if done := h.finalizeV2(token, keySetupNode, versionSetupNode, len(want)); !done.OK {
 		t.Fatalf("finalize = %+v", done)
 	}
 	if got := h.restoreV1(token, keySetupNode, versionSetupNode); !bytes.Equal(got, want) {
 		t.Fatalf("restored %d bytes, want the second block's %d", len(got), len(want))
-	}
-}
-
-// The block-list commit is where BuildKit segfaults if x-ms-request-id is
-// missing: go-actions-cache logs *resp.RequestID without a nil check, so the
-// build dies after every byte is already uploaded, with a message that names
-// nothing about the cache. This test is the whole reason the header is set on
-// every blob response rather than only where it is needed.
-func TestV2BlobCommitCarriesXMSRequestID(t *testing.T) {
-	h := newHarness(t, nil)
-	token := h.pushToken("Fanzzzd/erainfra", "refs/heads/main")
-
-	uploadURL := h.createV2(token, "index-D2-1-f921bd05#1", versionBuildKit)
-	blobPath := blobPathOf(t, uploadURL)
-
-	id := blockID(0)
-	staged := h.do(http.MethodPut, blobPath+"?comp=block&blockid="+urlEscape(id), "",
-		bytes.NewReader(payload(2305)), nil)
-	readAll(t, staged)
-
-	commit := h.do(http.MethodPut, blobPath+"?comp=blocklist", "",
-		strings.NewReader(`<?xml version="1.0" encoding="utf-8"?><BlockList><Latest>`+id+`</Latest></BlockList>`),
-		nil)
-	readAll(t, commit)
-
-	for name, response := range map[string]*http.Response{"staged block": staged, "block list commit": commit} {
-		if got := response.Header.Get("x-ms-request-id"); got == "" {
-			t.Errorf("%s answered without x-ms-request-id", name)
-		}
-	}
-	if commit.Header.Get("ETag") == "" {
-		t.Error("the block list commit answered without an ETag")
 	}
 }
 

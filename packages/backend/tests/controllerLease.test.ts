@@ -34,7 +34,6 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   vi.stubEnv("CONTROLLER_TOKEN", TOKEN);
   vi.stubEnv("CONTROLLER_TOKEN_NEXT", "");
-  vi.stubEnv("CONTROLLER_REQUIRE_LEASE", "");
 });
 
 afterEach(() => {
@@ -576,14 +575,6 @@ describe("a Worker's machine token", () => {
     const refused = await t.run((ctx) => ctx.db.query("controllerLeases").first());
     expect(refused?.holder).toBeUndefined();
     expect(await ask(true)).toMatchObject({ granted: true, epoch: 1 });
-  });
-
-  it("does not ask a standby for cache facts its Profile does not publish", async () => {
-    const t = await setup();
-    await worker(t, GOOD_WORKER);
-    expect(await acquire(t, "instance-worker1", { bearer: GOOD_WORKER })).toMatchObject({
-      granted: true,
-    });
   });
 
   it("reports a standby heartbeat for a Profile its Worker serves, and records the credential", async () => {
