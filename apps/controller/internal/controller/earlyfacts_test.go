@@ -249,21 +249,35 @@ func TestHintPollerCoalescesInFlightRunRunnersAcrossTicks(t *testing.T) {
 	}
 }
 
-// gatedRuns holds the run's job list back until the run itself has been read.
+// gatedRuns answers for a run and for its runners only once both were asked.
 type gatedRuns struct {
 	assignedRuns
-	read     chan struct{}
-	readOnce *sync.Once
+	run, runners *onceSignal
 }
 
+type onceSignal struct {
+	once sync.Once
+	c    chan struct{}
+}
+
+func newSignal() *onceSignal { return &onceSignal{c: make(chan struct{})} }
+
+func (o *onceSignal) send() { o.once.Do(func() { close(o.c) }) }
+
 func (g gatedRuns) WorkflowRun(ctx context.Context, repository string, runID int64) (githubapi.WorkflowRun, error) {
-	g.readOnce.Do(func() { close(g.read) })
-	return g.assignedRuns.WorkflowRun(ctx, repository, runID)
+	g.run.send()
+	select {
+	case <-g.runners.c:
+		return g.assignedRuns.WorkflowRun(ctx, repository, runID)
+	case <-ctx.Done():
+		return githubapi.WorkflowRun{}, ctx.Err()
+	}
 }
 
 func (g gatedRuns) RunRunners(ctx context.Context, repository string, runID int64) ([]string, error) {
+	g.runners.send()
 	select {
-	case <-g.read:
+	case <-g.run.c:
 		return g.assignedRuns.RunRunners(ctx, repository, runID)
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -279,7 +293,7 @@ func TestHintLookupsOverlapAndOnlyConfirmedRunnersGetFacts(t *testing.T) {
 	}}
 	runs := gatedRuns{
 		assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{7: {"erainfra-4vcpu-ubuntu-2404-a"}}},
-		read:         make(chan struct{}), readOnce: &sync.Once{},
+		run:          newSignal(), runners: newSignal(),
 	}
 	scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
 		WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
@@ -342,5 +356,31 @@ func TestAnUnconfirmedHintIsCheckedAgainSoonButNotForever(t *testing.T) {
 				t.Errorf("pushed facts %d times, want %d", got, tc.pushed)
 			}
 		})
+	}
+}
+
+// A check that ended in a push is not repeated at once: the next poll's answer
+// may still hold the hint from before the push. A runner GitHub did not list is
+// checked again while another runner's push goes on.
+func TestHintChecksAreRepeatedOnlyForAnUnlistedRunner(t *testing.T) {
+	now := time.Now()
+	pushed, unlisted := &hintCheck{}, &hintCheck{}
+	if !pushed.start(now) || !unlisted.start(now) {
+		t.Fatal("a new hint was not checked")
+	}
+	if pushed.start(now.Add(time.Hour)) {
+		t.Error("a second check started while the first was running")
+	}
+	pushed.end(false)
+	unlisted.end(true)
+	now = time.Now()
+	if pushed.start(now) {
+		t.Error("a hint was checked again right after its push")
+	}
+	if !unlisted.start(now) {
+		t.Error("an unlisted runner was not checked again")
+	}
+	if !pushed.start(now.Add(hintRetry + time.Second)) {
+		t.Error("a hint that is still there was never checked again")
 	}
 }

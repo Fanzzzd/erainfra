@@ -735,9 +735,10 @@ what binds the runner to the run. `JobStarted` publishes the same facts again af
 fallback.
 
 The controller reads the run, its ref and the default branch while the job list is still on its way,
-so the facts wait for two GitHub round trips, not four. It uses what it read only for a runner the
-job list confirms. GitHub can list a runner a moment late. The controller then asks again on each of
-the next three polls, and every five seconds after that.
+so the facts of a branch push wait for two GitHub round trips, not four. A tag push waits for three.
+The controller uses what it read only for a runner the job list confirms. GitHub can list a runner a
+moment late. The controller then asks again on the next polls, up to three times, and every five
+seconds after that.
 
 A request that still arrives before its facts waits up to `ERAINFRA_CACHE_FACTS_WAIT` (45s) on the
 service and is answered as soon as the push lands. The service log says

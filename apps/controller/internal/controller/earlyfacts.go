@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -59,18 +58,47 @@ const (
 
 // hintCheck is what the poller remembers about one runner's hint.
 type hintCheck struct {
+	mu sync.Mutex
+	// last is when the latest check started or, once it is over, ended.
 	last time.Time
 	// count is how many checks have started.
 	count int
-	// busy is true from a check's start until its facts are pushed or it fails.
-	busy atomic.Bool
+	// busy is true while a check runs, its push included.
+	busy bool
+	// unlisted is true when the latest check found that GitHub does not list the
+	// runner. Only then is a quick retry useful.
+	unlisted bool
 }
 
-func (c *hintCheck) due(now time.Time) bool {
-	if c.busy.Load() {
+// start reports whether the hint is due for a check at now, and starts it if so.
+func (c *hintCheck) start(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	quick := c.count == 0 || c.unlisted && c.count <= hintQuickRetries
+	if c.busy || !quick && now.Sub(c.last) < hintRetry {
 		return false
 	}
-	return c.count <= hintQuickRetries || now.Sub(c.last) >= hintRetry
+	c.last, c.busy, c.unlisted = now, true, false
+	c.count++
+	return true
+}
+
+func (c *hintCheck) end(unlisted bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last, c.busy, c.unlisted = time.Now(), false, unlisted
+}
+
+func (c *hintCheck) stale(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.busy && now.Sub(c.last) > 15*time.Minute
+}
+
+// checkedHint is a hint whose check has started.
+type checkedHint struct {
+	cachefacts.Hint
+	check *hintCheck
 }
 
 // RunHintPoller polls the cache service for the hints of runners named with
@@ -99,45 +127,33 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 			s.logger.Debug("could not list job hints", "error", err)
 		}
 		now := time.Now()
-		var groups map[runRunnersKey][]cachefacts.Hint
+		var groups map[runRunnersKey][]checkedHint
 		for _, hint := range hints {
+			owner, name, found := strings.Cut(hint.Repository, "/")
+			if !found || owner == "" || name == "" || hint.RunID <= 0 {
+				continue
+			}
 			check := checks[hint.Runner]
 			if check == nil {
 				check = &hintCheck{}
 				checks[hint.Runner] = check
 			}
-			if !check.due(now) {
-				continue
-			}
-			check.last = now
-			check.count++
-			owner, name, found := strings.Cut(hint.Repository, "/")
-			if !found || owner == "" || name == "" || hint.RunID <= 0 {
+			if !check.start(now) {
 				continue
 			}
 			if groups == nil {
-				groups = make(map[runRunnersKey][]cachefacts.Hint)
+				groups = make(map[runRunnersKey][]checkedHint)
 			}
 			key := runRunnersKey{repo: strings.ToLower(hint.Repository), runID: hint.RunID}
-			check.busy.Store(true)
-			groups[key] = append(groups[key], hint)
+			groups[key] = append(groups[key], checkedHint{Hint: hint, check: check})
 		}
 		for key, grouped := range groups {
-			started := make([]*hintCheck, 0, len(grouped))
-			for _, hint := range grouped {
-				started = append(started, checks[hint.Runner])
-			}
-			s.publishing.Add(1)
-			go func() {
-				defer s.publishing.Done()
+			s.publishing.Go(func() {
 				s.resolveHintGroup(ctx, lister, &flight, key, grouped)
-				for _, check := range started {
-					check.busy.Store(false)
-				}
-			}()
+			})
 		}
 		for runner, check := range checks {
-			if now.Sub(check.last) > 15*time.Minute {
+			if check.stale(now) {
 				delete(checks, runner)
 			}
 		}
@@ -159,18 +175,18 @@ func (k runRunnersKey) flightKey() string {
 }
 
 // resolveHintGroup checks the hints of one run with GitHub and publishes the
-// facts of every runner GitHub confirms. It returns when they are pushed.
+// facts of every runner GitHub confirms. It ends the check of each hint.
 func (s *Scaler) resolveHintGroup(
 	ctx context.Context,
 	lister RunRunners,
 	flight *singleflight.Group,
 	key runRunnersKey,
-	hints []cachefacts.Hint,
+	hints []checkedHint,
 ) {
 	if len(hints) == 0 {
 		return
 	}
-	s.readAhead(ctx, hints[0])
+	s.readAhead(ctx, hints[0].Hint)
 	// Coalesce concurrent RunRunners lookups for the same (repository, runID)
 	// across overlapping poll ticks without caching completed results, so a
 	// runner GitHub assigns later is still picked up on retry.
@@ -196,25 +212,22 @@ func (s *Scaler) resolveHintGroup(
 		for _, hint := range hints {
 			s.logger.Debug("could not check a job hint with GitHub; JobStarted will publish the facts",
 				"runner", hint.Runner, "repository", hint.Repository, "runID", hint.RunID, "error", err)
+			hint.check.end(false)
 		}
 		return
 	}
-	var confirmed []cachefacts.Hint
 	for _, hint := range hints {
 		if !slices.Contains(runners, hint.Runner) {
 			s.logger.Info("GitHub does not list this runner in the hinted run yet",
 				"runner", hint.Runner, "repository", hint.Repository, "runID", hint.RunID)
+			hint.check.end(true)
 			continue
 		}
-		confirmed = append(confirmed, hint)
-	}
-	var publishing sync.WaitGroup
-	for _, hint := range confirmed {
-		publishing.Go(func() {
-			s.publishEarlyFacts(ctx, hintedJob(hint), hint.Runner)
+		s.publishing.Go(func() {
+			defer hint.check.end(false)
+			s.publishEarlyFacts(ctx, hintedJob(hint.Hint), hint.Runner)
 		})
 	}
-	publishing.Wait()
 }
 
 func hintedJob(hint cachefacts.Hint) scaleset.JobMessageBase {
@@ -225,8 +238,8 @@ func hintedJob(hint cachefacts.Hint) scaleset.JobMessageBase {
 // readAhead starts the lookups behind a run's facts while GitHub is still being
 // asked which runners the run has. publishEarlyFacts makes the same lookups once
 // a runner is confirmed, and *githubapi.Client joins a lookup in flight and
-// remembers its answer. So the facts wait for two GitHub round trips instead of
-// four, and a confirmed run costs no more requests. readAhead publishes nothing
+// remembers its answer. So the facts of a branch push wait for two GitHub round
+// trips instead of four, and cost no more requests unless one fails. readAhead publishes nothing
 // and its result is dropped: only a confirmed runner gets facts.
 func (s *Scaler) readAhead(ctx context.Context, hint cachefacts.Hint) {
 	lookup, cancel := context.WithTimeout(ctx, s.cacheScopeBudget)
