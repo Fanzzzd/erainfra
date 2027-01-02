@@ -195,8 +195,11 @@ describe("test reports inside Convex's transaction limits", () => {
     for (let index = 0; index < 300; index++) {
       vi.setSystemTime(T0 + index * 1000);
       lastAttempt = await attempt(t, machineId, 1000 + index);
-      // One in three also fails 500 heavy cases, so the failing-runs page is full of them.
-      const cases = index % 3 === 0 ? failures : [];
+      // One in three also fails heavy cases, so the failing-runs page is full of them. The first
+      // fails all 500. The others fail 220: the newest 100 runs hold 33 of these, and reading those
+      // whole would still exceed 16 MiB. More only adds time, because convex-test scans the whole
+      // table on every indexed read.
+      const cases = index % 3 === 0 ? failures.slice(0, index === 0 ? MAX_CASES : 220) : [];
       const commitSha = index.toString(16).padStart(40, "0");
       expect(await send(t, lastAttempt, body(cases, passed, commitSha))).toBe(true);
     }

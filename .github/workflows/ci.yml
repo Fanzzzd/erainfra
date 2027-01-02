@@ -215,7 +215,13 @@ jobs:
           --filter='!@erainfra/controller'
           --filter='!@erainfra/cache-service'
           --filter='!@erainfra/erainfra-cli'
-      - run: pnpm build
+      # go-tests runs their build scripts, after the test run has compiled most of the code.
+      - run: >-
+          pnpm build
+          --filter='!@erainfra/runtime'
+          --filter='!@erainfra/controller'
+          --filter='!@erainfra/cache-service'
+          --filter='!@erainfra/erainfra-cli'
       # Runner machines install the agent with npm, not pnpm, so its lockfile
       # has to stay in sync with its package.json. This replaces the pnpm
       # node_modules in apps/action-runner-agent, so keep it last.
@@ -269,6 +275,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Test the root Go module
         run: go test ./...
+      # A release runs these scripts too. They come after the tests, which compile most of the code.
+      - name: Run the Go workspaces' build scripts
+        run: >-
+          pnpm build
+          --filter=@erainfra/runtime
+          --filter=@erainfra/controller
+          --filter=@erainfra/cache-service
+          --filter=@erainfra/erainfra-cli
 
   go-checks:
     runs-on: ubuntu-latest
