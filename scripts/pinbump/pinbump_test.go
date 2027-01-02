@@ -13,14 +13,14 @@ import (
 )
 
 // The fixtures in testdata are upstream responses for releases newer than
-// anything pinned: actions/runner 2.339.0, Node.js 22.99.0 and 24.99.1, Go
+// anything pinned: actions/runner 2.999.0, Node.js 22.99.0 and 24.99.1, Go
 // 1.27.99, gh 2.199.0, actions/setup-node v7.2.0, pnpm/action-setup v6.2.0.
 // Every checksum in them is sha256(<file name>), so a test can say which
 // artifact's checksum landed where.
 func fixtureSHA(name string) string { return sha256Hex([]byte(name)) }
 
 const (
-	runnerV       = "2.339.0"
+	runnerV       = "2.999.0"
 	runnerDigest  = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	golangDigest  = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
 	setupNodeSHA  = "027d1249de242b08892673ebda9a7785eabc5c19"
@@ -28,12 +28,22 @@ const (
 	oldSetupNode  = "e51e5fe84fc33b4c73ebe40526b2694712b5b858"
 	oldPnpmSetup  = "0977fd99725f1db4007ccb2928dbb4e90d06cc86"
 	checkoutSHA   = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+	setupGoSHA    = "b7ad1dad31e06c5925ef5d2fc7ad053ef454303e"
 	nodeKeyringOK = "signature ok"
 )
 
 // golangNextDigest is the builder image of Go 1.28.1, the newer minor the
 // fixture lists, which only -go-line moves to.
 const golangNextDigest = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+
+// startingActions is where copyTree puts each seeded Action before a bump. The fixtures answer
+// for these commits, so a real bump of the tree does not fail the tests.
+var startingActions = map[string]struct{ commit, tag string }{
+	"actions/checkout":   {checkoutSHA, "v7.0.1"},
+	"actions/setup-node": {oldSetupNode, "v7.1.0"},
+	"actions/setup-go":   {setupGoSHA, "v7.0.0"},
+	"pnpm/action-setup":  {oldPnpmSetup, "v6.0.10"},
+}
 
 type fakeUpstream struct {
 	routes  map[string][]byte
@@ -149,20 +159,39 @@ func repoRoot(t *testing.T) string {
 	return root
 }
 
-// copyTree copies the pinned files into a fresh directory and returns it.
+// copyTree copies the pinned files into a fresh directory, moves the seeded Actions to
+// startingActions, and returns it.
 func copyTree(t *testing.T) string {
 	t.Helper()
 	src, dst := repoRoot(t), t.TempDir()
+	dockerfile := readFile(t, src, dockerfilePath)
+	var edits []func(string) string
+	for _, m := range seedPattern.FindAllStringSubmatch(dockerfile, -1) {
+		slug, pinned := m[1]+"/"+m[2], m[3]
+		start, ok := startingActions[slug]
+		if !ok {
+			t.Fatalf("the image seeds %s, which the fixtures do not know", slug)
+		}
+		comment := regexp.MustCompile(regexp.QuoteMeta(slug+"@"+pinned) + ` # v\S+`)
+		edits = append(edits, func(content string) string {
+			content = comment.ReplaceAllString(content, slug+"@"+start.commit+" # "+start.tag)
+			return strings.ReplaceAll(content, pinned, start.commit)
+		})
+	}
 	for _, rel := range pinnedFiles(t) {
 		raw, err := os.ReadFile(filepath.Join(src, filepath.FromSlash(rel)))
 		if err != nil {
 			t.Fatal(err)
 		}
+		content := string(raw)
+		for _, edit := range edits {
+			content = edit(content)
+		}
 		path := filepath.Join(dst, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, raw, 0o644); err != nil {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
