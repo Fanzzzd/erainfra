@@ -46,6 +46,7 @@ import {
   FIRECRACKER_RUNTIME_UNIT_SHA256,
 } from "../convex/provisionerFirecrackerHost.generated.ts";
 import { resolveSiteUrl } from "../convex/siteUrl.ts";
+import { MIN_WORKER_NODE_MAJOR } from "../convex/workerNode.ts";
 
 const SITE_URL = "https://example.convex.site";
 const TEST_REPO = "runner-center-tests/runner-center";
@@ -472,6 +473,63 @@ describe("install", () => {
     expect(
       existsSync(path.join(sandbox.rcHome, "agent", "node_modules", ".installed")),
     ).toBeTruthy();
+  });
+
+  // execa 10 throws on Node.js 20 before the Agent's first line, so a host's own older Node.js
+  // must lose to the official build, on PATH and under ~/.runner-center alike.
+  it("installs Node.js 22 when the host's own is older than the Agent supports", () => {
+    const sandbox = createSandbox(CURRENT);
+    publishRelease(sandbox, CURRENT, "new agent");
+    publishRegistration(sandbox);
+    const nodeStub = (major: number) =>
+      `#!/usr/bin/env bash\ncase "$2" in *process.versions*) echo ${major}; exit 0 ;; esac\nexec ${process.execPath} "$@"\n`;
+    writeExecutable(path.join(sandbox.root, "bin", "node"), nodeStub(21));
+    mkdirSync(path.join(sandbox.rcHome, "node", "bin"), { recursive: true });
+    writeExecutable(path.join(sandbox.rcHome, "node", "bin", "node"), nodeStub(20));
+
+    const target = `${process.platform === "darwin" ? "darwin" : "linux"}-${process.arch}`;
+    const name = `node-v22.23.2-${target}`;
+    const bin = path.join(sandbox.fixtures, name, "bin");
+    mkdirSync(bin, { recursive: true });
+    writeExecutable(path.join(bin, "node"), nodeStub(22));
+    writeExecutable(path.join(bin, "npm"), NPM_STUB);
+    const archive = path.join(sandbox.fixtures, `${name}.tar.gz`);
+    const tar = spawnSync("tar", ["-czf", archive, "-C", sandbox.fixtures, name]);
+    expect(tar.status, tar.stderr?.toString()).toBe(0);
+    const shasums = path.join(sandbox.fixtures, "SHASUMS256.txt");
+    const sha256 = createHash("sha256").update(readFileSync(archive)).digest("hex");
+    writeFileSync(shasums, `${sha256}  ${name}.tar.gz\n`);
+    route(sandbox, "https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt", shasums);
+    route(sandbox, `https://nodejs.org/dist/latest-v22.x/${name}.tar.gz`, archive);
+
+    const result = run(sandbox, ["--token", "rcreg_test"]);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain("Installing the latest official Node.js 22 release");
+    const installed = path.join(sandbox.rcHome, "node", "bin", "node");
+    expect(metaField(sandbox, "NODE_BIN")).toBe(installed);
+    expect(readFileSync(installed, "utf8")).toBe(nodeStub(22));
+  });
+
+  it("accepts no Node.js older than the Agent's packages support", () => {
+    const lock = JSON.parse(
+      readFileSync(
+        new URL("../../../apps/action-runner-agent/package-lock.json", import.meta.url),
+        "utf8",
+      ),
+    ) as { packages: Record<string, { dev?: boolean; engines?: { node?: string } }> };
+    const floors = Object.entries(lock.packages).flatMap(([name, entry]) => {
+      const range = entry.engines?.node;
+      if (entry.dev === true || range === undefined) return [];
+      expect(range, `${name} states a range this test cannot read`).toMatch(/^>=\s*\d+[\d.]*$/);
+      const [major = 0, minor = 0, patch = 0] = range
+        .replace(/^>=\s*/, "")
+        .split(".")
+        .map(Number);
+      return [{ name, range, packed: (major * 1000 + minor) * 1000 + patch }];
+    });
+    expect(floors.length).toBeGreaterThan(0);
+    // The installers compare majors only, so they accept the first release of this one.
+    expect(floors.filter((floor) => floor.packed > MIN_WORKER_NODE_MAJOR * 1_000_000)).toEqual([]);
   });
 });
 

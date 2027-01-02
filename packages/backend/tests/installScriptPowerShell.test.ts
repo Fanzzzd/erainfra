@@ -424,7 +424,12 @@ exit $LASTEXITCODE
  */
 const NODE_STUB = `#!/usr/bin/env bash
 if [ "$1" = "-" ]; then exec "$RC_TEST_REAL_NODE" "$@"; fi
-if [ "$1" = "-p" ]; then printf '22\\n'; exit 0; fi
+# Windows PowerShell 5.1 strips double quotes from a native argument; pwsh, which runs here, keeps
+# them, so a program that carries one is answered the way a broken program would be.
+if [ "$1" = "-p" ]; then
+  case "$2" in *'"'*) exit 1 ;; esac
+  exec "$RC_TEST_REAL_NODE" -p "((process) => ($2))({ version: 'v22.0.0', versions: { node: '22.0.0' } })"
+fi
 if [ "$1" = "--version" ]; then printf 'v22.0.0\\n'; exit 0; fi
 printf 'agent stub running %s\\n' "$1"
 exit 0
@@ -935,8 +940,22 @@ describeExecuted("the Windows installer, executed", () => {
 
   // The Node-runtime answer, executed: a host with no Node gets the official Node 22 build for
   // win-x64, checked against nodejs.org's own SHASUMS256.txt, before anything runs it.
-  it("installs a checksum-verified Node.js runtime on a host that has none", () => {
-    const sandbox = createWinSandbox(CURRENT, { withNode: false });
+  it.each([
+    ["has none", undefined],
+    ["has one older than the Agent supports", { version: "20.9.0", npm: true }],
+    ["has one without npm", { version: "22.9.0", npm: false }],
+  ])("installs a checksum-verified Node.js runtime on a host that %s", (_case, host) => {
+    const sandbox = createWinSandbox(CURRENT, { withNode: host !== undefined });
+    if (host !== undefined) {
+      const stub = NODE_STUB.replaceAll("22.0.0", host.version).replace(
+        "agent stub running",
+        "host Node.js running",
+      );
+      expect(stub).toContain(`node: '${host.version}'`);
+      expect(stub).toContain("host Node.js running");
+      writeExecutable(path.join(sandbox.root, "bin", "node.exe"), stub);
+      if (!host.npm) rmSync(path.join(sandbox.root, "bin", "npm.cmd"));
+    }
     const published = publishRelease(sandbox, CURRENT, "runtime-less host");
     repin(sandbox, { ...CURRENT, sha256: published.sha256 });
     publishRegistration(sandbox);
