@@ -374,6 +374,19 @@ function spawnOptions(sandbox: Sandbox, options: { connect?: boolean; npmFails?:
   };
 }
 
+/**
+ * Replaces `sleep` with one that returns at once and records its argument. Returns the recorded
+ * waits, so a test can check how long the script would have waited without waiting itself.
+ */
+function recordSleeps(sandbox: Sandbox) {
+  const log = path.join(sandbox.root, "sleep.log");
+  writeExecutable(
+    path.join(sandbox.root, "bin", "sleep"),
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> '${log}'\n`,
+  );
+  return () => readLog(log).split("\n").filter(Boolean);
+}
+
 function readLog(filePath: string) {
   return existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
 }
@@ -603,23 +616,24 @@ describe("checksum verification", () => {
 });
 
 describe("rollback", { timeout: 120_000 }, () => {
-  // This one waits out the installer's own connect timeout before rolling
-  // back, so it needs more than vitest's 5s default. The wait is the
-  // behaviour under test: the script must not declare success early.
+  // The wait is the behaviour under test: the script must give the new agent its full 20 seconds
+  // to connect before it rolls back, and must not declare success early.
   it("restores the previous agent when the new one never connects", () => {
     const sandbox = createSandbox(CURRENT);
     publishRelease(sandbox, CURRENT, "new agent");
     seedExistingInstall(sandbox, "1.3.0", "older agent");
     // A previous process or version must never satisfy this rollout's probe.
     writeFileSync(path.join(sandbox.rcHome, "agent.ready"), `${CURRENT.version}\n`);
+    const waits = recordSleeps(sandbox);
 
     const result = run(sandbox, ["--update"], { connect: false });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/rolled back to the previous installation/);
+    expect(waits()).toEqual(Array.from({ length: 20 }, () => "1"));
     expect(agentMarker(sandbox)).toBe("// older agent");
     expect(!existsSync(path.join(sandbox.rcHome, "agent.previous"))).toBeTruthy();
     expect(metaField(sandbox, "AGENT_VERSION")).toBe("1.3.0");
-  }, 60_000);
+  });
 
   it("leaves the running agent in place when dependency installation fails", () => {
     const sandbox = createSandbox(CURRENT);
@@ -1011,6 +1025,7 @@ exec "$@"
     writeExecutable(path.join(bin, "sudo"), SYSTEMD_ROOT_SUDO_STUB);
     writeExecutable(path.join(bin, "systemctl"), statefulSystemctl(units));
     writeExecutable(path.join(bin, "uname"), UNAME_STUB);
+    const waits = recordSleeps(sandbox);
 
     const base = `https://github.com/${CURRENT.repo}/releases/download/v${CURRENT.version}`;
     const agent = path.join(sandbox.fixtures, `infra-agent-${TARGET}`);
@@ -1047,6 +1062,7 @@ exec "$@"
         "erainfra-node",
       ),
       unitFile: (name: string) => path.join(sandbox.sudoRoot, "etc", "systemd", "system", name),
+      waits,
       isLive: (unit: string, state: "active" | "enabled") =>
         existsSync(path.join(units, `${unit}.${state}`)),
       serviceLog: () => readLog(path.join(sandbox.root, "service.log")).trimEnd().split("\n"),
@@ -1070,6 +1086,8 @@ exec "$@"
     expect(unit).toContain(
       "ExecStart=/usr/local/lib/erainfra/erainfra-node connect-convex --credential-file /etc/erainfra-node.credential --state-dir /var/lib/erainfra-node\n",
     );
+    // The unit gets a second to fail before the script asks whether it is active.
+    expect(box.waits()).toEqual(["1"]);
     expect(readFileSync(box.installedAgent, "utf8")).toBe(FAKE_AGENT);
     expect(statSync(box.installedAgent).mode & 0o777).toBe(0o755);
     expect(unit).toMatch(/^Environment=ERAINFRA_CONVEX_SITE=https:\/\/example\.convex\.site$/m);
