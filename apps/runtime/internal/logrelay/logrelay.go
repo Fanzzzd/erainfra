@@ -144,8 +144,8 @@ func New(config Config) (*Relay, error) {
 		config.Logf = func(string, ...any) {}
 	}
 	return &Relay{
-		config:  config,
-		slots:   make(chan struct{}, parallelUploads),
+		config: config,
+		slots:  make(chan struct{}, parallelUploads),
 
 		attemptTimeout: attemptTimeout,
 
