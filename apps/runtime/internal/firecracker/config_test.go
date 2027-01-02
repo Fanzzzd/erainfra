@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +17,21 @@ func TestConfigRejectsKernelArgumentsThatBypassTheNetworkPolicy(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "ipv6.disable=1") {
 		t.Fatalf("the error must name the missing argument, got %v", err)
+	}
+}
+
+func TestDefaultKernelArgsKeepTheBootShortAndTheReset(t *testing.T) {
+	args := strings.Fields(DefaultConfig().KernelArgs)
+	for _, c := range []struct{ argument, without string }{
+		{"i8042.dumbkbd", "every x86 boot waits 500 ms for a keyboard that does not answer"},
+		{"quiet", "every boot writes its whole log to the serial port"},
+		{"reboot=k", "a guest cannot end its VMM, and the Attempt runs until its timeout"},
+	} {
+		t.Run(c.argument, func(t *testing.T) {
+			if !slices.Contains(args, c.argument) {
+				t.Errorf("default kernel arguments %q lack %s: %s", args, c.argument, c.without)
+			}
+		})
 	}
 }
 

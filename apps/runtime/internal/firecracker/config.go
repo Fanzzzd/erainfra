@@ -95,6 +95,15 @@ func DefaultConfig() Config {
 		// parameter at all; the kernel hands words it does not recognise to init
 		// as arguments.
 		//
+		// i8042.dumbkbd tells the keyboard driver not to send commands to the
+		// keyboard. Firecracker has no keyboard to answer one, so without it
+		// every x86 boot waits out the driver's 500 ms timeout. The driver still
+		// loads, and reboot=k, which ends the VMM, does not go through it.
+		//
+		// quiet keeps the routine boot log off the serial console, where every
+		// byte written costs a VM exit. OOM kills, panics and failed systemd
+		// units still reach it.
+		//
 		// rootflags are the root mount options GitHub's hosted image sets through
 		// GRUB. Our image has no GRUB, so they live here. The root is a
 		// per-Attempt snapshot that nothing reads after the VM ends, so
@@ -107,7 +116,7 @@ func DefaultConfig() Config {
 		// makes ext4 refuse the mount and the guest kernel panics.
 		// images/ubuntu-24.04-js/boot-test.sh reads this line, so keep the value
 		// one string literal on one line.
-		KernelArgs:          "console=ttyS0 reboot=k panic=1 pci=off ipv6.disable=1 rw rootflags=nobarrier,data=writeback,journal_async_commit,commit=30,noauto_da_alloc",
+		KernelArgs:          "console=ttyS0 reboot=k panic=1 quiet pci=off i8042.dumbkbd ipv6.disable=1 rw rootflags=nobarrier,data=writeback,journal_async_commit,commit=30,noauto_da_alloc",
 		ContainerdAddress:   "/run/runner-center-containerd/containerd.sock",
 		ContainerdNamespace: "runner-center",
 		Snapshotter:         "devmapper",
