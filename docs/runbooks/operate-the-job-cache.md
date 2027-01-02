@@ -1305,10 +1305,11 @@ job as completed only after the last one. The logs of the last few steps therefo
 after its work is done. A job that `needs` it waits too, and so does the microVM.
 
 The interceptor (§8) already terminates TLS for the host that takes these requests. With the relay
-on, it answers each of the three at once and sends the real ones in the background, up to eight logs
-at a time (`apps/runtime/internal/logrelay`). The runner sends the job's own log last. The relay
-completes that log only after every upload before it has ended, so a job that GitHub shows as
-completed has its logs stored.
+on, it answers each of the three at once and sends the real ones in the background, up to eight
+requests at a time (`apps/runtime/internal/logrelay`). The runner sends the job's own log last. The
+relay completes that log only after every upload before it has ended, or after 90 seconds. So a job
+that GitHub shows as completed has its logs stored, except a log whose upload failed or was still
+stuck then. The guest journal names both cases.
 
 ### Turn it on
 
@@ -1326,11 +1327,13 @@ unset it and restart the runtime. Guests claimed afterwards forward every log re
 ### Limits
 
 - The first log of a job is forwarded unchanged, because the relay learns the shape of GitHub's
-  answer from it. If that shape changes, every log is forwarded.
+  answer from it. If that first answer has an unknown shape, the relay forwards every log.
 - A log over 1 MiB, and a log the runner writes in several pieces because its step runs long, is
-  forwarded while the runner waits. The relay holds at most 32 MiB of logs in the guest's memory.
-- The runner does not learn that a relayed upload failed. The relay tries each request four times,
-  then writes `log relay:` and the reason to the guest journal. The job's result does not change; the
+  forwarded while the runner waits. The relay holds at most 32 MiB of log content in the guest's
+  memory, and the requests of at most 256 logs that are not complete. Past either limit it forwards.
+- The runner does not learn that a relayed upload failed. The relay tries a request up to four times
+  when it gets no answer or a 408, 429 or 5xx, and once when GitHub refuses it. Then it
+  writes `log relay:` and the reason to the guest journal. The job's result does not change; the
   runner also treats logs as best effort.
 - The job log's completion waits at most 90 seconds for the uploads before it. A step log that takes
   longer can appear after the job completes, or not at all.

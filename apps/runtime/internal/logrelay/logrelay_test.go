@@ -30,11 +30,17 @@ type fakeGitHub struct {
 	storage string
 	// gate holds every blob write while it is not nil.
 	gate chan struct{}
-	// putStatus answers the nth write of an owner's blob; zero stores it.
+	// notOK makes the completion of this owner's log answer {"ok":false}.
+	notOK string
+	// putStatus answers the nth write of an owner's blob; zero stores it, and so
+	// does storedButLost, which answers 500 like a front end that lost the
+	// answer. A later write of a stored blob is a conflict, as in Azure.
 	putStatus func(owner string, try int) int
 	tries     map[string]int
 	barrier   time.Duration
 }
+
+const storedButLost = -1
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
 	g := &fakeGitHub{t: t, blobs: map[string]string{}, headers: map[string]http.Header{}, tries: map[string]int{}, storage: azureStorage}
@@ -67,12 +73,25 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		try := g.tries[owner]
 		g.mu.Unlock()
 		if g.putStatus != nil {
-			if status := g.putStatus(owner, try); status != 0 {
+			status := g.putStatus(owner, try)
+			if status == storedButLost {
+				g.mu.Lock()
+				g.blobs[owner] = string(body)
+				g.mu.Unlock()
+				status = http.StatusInternalServerError
+			}
+			if status != 0 {
 				w.WriteHeader(status)
 				return
 			}
 		}
 		g.mu.Lock()
+		if _, exists := g.blobs[owner]; exists && r.Header.Get("If-None-Match") == "*" {
+			g.mu.Unlock()
+			w.Header().Set("X-Ms-Error-Code", blobExists)
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
 		g.blobs[owner] += string(body)
 		g.headers[owner] = r.Header.Clone()
 		g.mu.Unlock()
@@ -101,6 +120,10 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	case stepDone, jobDone:
 		g.record("done " + owner)
+		if owner == g.notOK {
+			fmt.Fprint(w, `{"ok":false}`)
+			return
+		}
 		fmt.Fprint(w, `{"ok":true}`)
 	default:
 		g.record("other " + r.URL.Path)
@@ -286,9 +309,7 @@ func TestAWriteIsRetriedAndALostAnswerCountsAsStored(t *testing.T) {
 		case owner == "s2" && try <= 2:
 			return http.StatusServiceUnavailable
 		case owner == "s3" && try == 1:
-			return http.StatusInternalServerError // stored, but the answer was lost
-		case owner == "s3":
-			return http.StatusConflict
+			return storedButLost
 		}
 		return 0
 	}
@@ -301,8 +322,102 @@ func TestAWriteIsRetriedAndALostAnswerCountsAsStored(t *testing.T) {
 			t.Errorf("no %q in %v", want, github.seen())
 		}
 	}
+	if github.blobs["s3"] != "log" || github.tries["s3"] != 2 {
+		t.Errorf("s3 is %q after %d writes", github.blobs["s3"], github.tries["s3"])
+	}
 	if lines.String() != "" {
 		t.Errorf("logged %q", lines)
+	}
+}
+
+// A conflict that does not say the blob exists is a failure.
+func TestAnotherConflictIsNotAStoredLog(t *testing.T) {
+	github := newFakeGitHub(t)
+	github.putStatus = func(owner string, try int) int {
+		switch {
+		case owner != "s2":
+			return 0
+		case try == 1:
+			return http.StatusInternalServerError
+		}
+		return http.StatusConflict
+	}
+	runner, relay, lines := start(t, github)
+	runner.upload("s1", "log")
+	runner.upload("s2", "log")
+	relay.Wait(t.Context())
+	if slices.Contains(github.seen(), "done s2") || !strings.Contains(lines.String(), "blob storage answered 409") {
+		t.Errorf("events %v, logged %q", github.seen(), lines)
+	}
+}
+
+// A write that breaks off on its way to the relay can be sent again.
+func TestABrokenWriteCanBeSentAgain(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, relay, lines := start(t, github)
+	runner.upload("s1", "log")
+	target := runner.sign("s2")
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPut, target, io.MultiReader(strings.NewReader("who"), errorReader{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header, request.ContentLength = blockBlob(), int64(len("whole"))
+	if response, err := runner.client.Do(request); err == nil {
+		response.Body.Close()
+		t.Fatal("the broken write was answered")
+	}
+	if code, _ := runner.do(http.MethodPut, target, "whole", blockBlob()); code != http.StatusCreated {
+		t.Fatalf("the second write answered %d", code)
+	}
+	if code, _ := runner.do(http.MethodPut, target, "other", blockBlob()); code != http.StatusConflict {
+		t.Errorf("a write after the log was taken answered %d", code)
+	}
+	runner.call(stepDone, "s2")
+	relay.Wait(t.Context())
+	if github.blobs["s2"] != "whole" || !slices.Contains(github.seen(), "done s2") || lines.String() != "" {
+		t.Errorf("stored %q, events %v, logged %q", github.blobs["s2"], github.seen(), lines)
+	}
+}
+
+type errorReader struct{}
+
+func (errorReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestACompletionGitHubRefusesIsReported(t *testing.T) {
+	github := newFakeGitHub(t)
+	github.notOK = "s2"
+	runner, relay, lines := start(t, github)
+	runner.upload("s1", "log")
+	runner.upload("s2", "log")
+	relay.Wait(t.Context())
+	if !strings.Contains(lines.String(), "did not answer ok") {
+		t.Errorf("logged %q", lines)
+	}
+}
+
+// The relay keeps nothing about a log that is done, and signs no more logs than
+// it can keep track of.
+func TestTheRelayForgetsFinishedLogsAndBoundsOpenOnes(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, relay, _ := start(t, github)
+	runner.upload("s1", "log")
+	for i := range 20 {
+		runner.upload(fmt.Sprintf("n%d", i), "log")
+	}
+	relay.Wait(t.Context())
+	relay.mu.Lock()
+	logs, owners, pending := len(relay.logs), len(relay.byOwner), relay.pending
+	relay.mu.Unlock()
+	if logs != 0 || owners != 0 || pending != 0 {
+		t.Errorf("kept %d logs, %d owners and %d bytes", logs, owners, pending)
+	}
+	for i := range maxLogs {
+		if got := runner.sign(fmt.Sprintf("open%d", i)); !strings.HasPrefix(got, runner.url) {
+			t.Fatalf("log %d was signed by GitHub", i)
+		}
+	}
+	if got := runner.sign("more"); !strings.HasPrefix(got, github.server.URL) {
+		t.Errorf("signed URL %q past the limit is not GitHub's", got)
 	}
 }
 
@@ -436,13 +551,16 @@ func TestTheBarrierGivesUpOnAStuckStepLog(t *testing.T) {
 		}
 		return 0
 	}
-	runner, relay, _ := start(t, github)
+	runner, relay, lines := start(t, github)
 	runner.upload("s1", "log")
 	runner.upload("s2", "stuck")
 	runner.upload("", "whole job")
 	events := github.seen()
 	if !slices.Contains(events, "done job") || slices.Contains(events, "done s2") {
 		t.Errorf("events %v", events)
+	}
+	if !strings.Contains(lines.String(), "before every step log reached GitHub") {
+		t.Errorf("logged %q", lines)
 	}
 	close(release)
 	relay.Wait(t.Context())

@@ -15,7 +15,8 @@
 // Its completion is the barrier: the relay answers that request with GitHub's
 // answer, and only after every upload it still owes has ended or
 // barrierTimeout has passed. So a job GitHub shows as completed has its logs
-// stored, as it does without the relay.
+// stored, except a log that failed or was still stuck then, which the journal
+// names.
 //
 // The relay learns what GitHub's answers look like from the first log, which
 // it forwards unchanged. Every request it does not recognize, a log written in
@@ -48,6 +49,7 @@ const (
 	localPrefix = "/_erainfra-log/"
 
 	azureStorage = "BLOB_STORAGE_TYPE_AZURE"
+	blobExists   = "BlobAlreadyExists" // Azure's error code
 
 	// maxLogBytes is the largest log the relay holds in memory, and
 	// maxPendingBytes the most it holds at a time. A log past either is
@@ -56,8 +58,11 @@ const (
 	maxPendingBytes = 32 << 20
 	// maxMessageBytes bounds a request or answer of the results API.
 	maxMessageBytes = 64 << 10
-	// parallelUploads is how many logs are in flight at a time.
+	// parallelUploads is how many background requests are in flight at a time.
 	parallelUploads = 8
+	// maxLogs is how many logs the relay keeps track of at a time. Past it, a
+	// log is signed by GitHub and the relay does not see its content.
+	maxLogs = 256
 	// attempts and attemptTimeout are the runner's own for a blob upload.
 	attempts       = 4
 	attemptTimeout = 30 * time.Second
@@ -100,6 +105,7 @@ type Relay struct {
 
 // upload is one log on its way to GitHub.
 type upload struct {
+	id       string
 	signPath string
 	signBody []byte
 	header   http.Header // of the signing request, its credential included
@@ -108,24 +114,11 @@ type upload struct {
 	signed   *url.URL
 	signErr  error
 
-	// Set once the relay has taken the log's content. written is closed when
-	// blob storage has it or the relay gave up, which writeErr says.
+	// written is nil until the relay has the log's whole content, and never
+	// changes after that; Relay.mu guards it. It is closed when blob storage has
+	// the log or the relay gave up, which writeErr says.
 	written  chan struct{}
 	writeErr error
-}
-
-// stored reports whether blob storage has the log, as far as the relay knows: a
-// log it did not take was written by the runner itself.
-func (u *upload) stored() bool {
-	if u.written == nil {
-		return true
-	}
-	select {
-	case <-u.written:
-		return u.writeErr == nil
-	default:
-		return false
-	}
 }
 
 // New returns a Relay for one guest.
@@ -165,6 +158,9 @@ func (l *Relay) Serve(w http.ResponseWriter, r *http.Request, github http.Handle
 		// The barrier. The runner reports the job's result after this answer.
 		ctx, cancel := context.WithTimeout(r.Context(), l.config.Barrier)
 		l.Wait(ctx)
+		if ctx.Err() != nil {
+			l.config.Logf("log relay: the job log completes before every step log reached GitHub")
+		}
 		cancel()
 	case signStep, signJob, stepDone:
 	default:
@@ -245,8 +241,12 @@ func ownerOf(path string, body []byte) (string, bool) {
 // the same fields.
 func (l *Relay) serveSign(w http.ResponseWriter, r, forward *http.Request, body []byte, owner string, github http.Handler) {
 	l.mu.Lock()
-	answer := l.answer
+	answer, full := l.answer, len(l.logs) >= maxLogs
 	l.mu.Unlock()
+	if full {
+		github.ServeHTTP(w, forward)
+		return
+	}
 	if answer == nil {
 		recorder := &recorder{ResponseWriter: w}
 		// The answer is read here, so it must come uncompressed.
@@ -258,7 +258,7 @@ func (l *Relay) serveSign(w http.ResponseWriter, r, forward *http.Request, body 
 	id := rand.Text()
 	header := r.Header.Clone()
 	header.Del("Accept-Encoding")
-	log := &upload{signPath: r.URL.Path, signBody: body, header: header}
+	log := &upload{id: id, signPath: r.URL.Path, signBody: body, header: header}
 	l.mu.Lock()
 	l.logs[id], l.byOwner[owner] = log, log
 	l.mu.Unlock()
@@ -300,14 +300,22 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 	whole := r.Method == http.MethodPut && r.URL.Query().Get("comp") == "" &&
 		r.Header.Get("X-Ms-Blob-Type") == "BlockBlob" && r.ContentLength >= 0 && r.ContentLength <= maxLogBytes
 	size := int(r.ContentLength)
-	if !whole || !l.reserve(log, size) {
+	if !whole || !l.reserve(size) {
 		l.forwardBlob(w, r, log)
 		return
 	}
 	content := make([]byte, size)
 	if _, err := io.ReadFull(r.Body, content); err != nil {
-		l.settle(log, size, fmt.Errorf("read the log from the runner: %w", err))
+		// The runner sends the log again, and the relay has not taken it.
+		l.release(size)
 		http.Error(w, "log unreadable", http.StatusBadRequest)
+		return
+	}
+	if !l.take(log) {
+		// Azure's answer to a second write with "If-None-Match: *".
+		l.release(size)
+		w.Header().Set("X-Ms-Error-Code", blobExists)
+		w.WriteHeader(http.StatusConflict)
 		return
 	}
 	header, query := r.Header.Clone(), r.URL.Query()
@@ -328,28 +336,51 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// reserve takes responsibility for a log's content, unless the relay holds too
-// much already or has this log's.
-func (l *Relay) reserve(log *upload, size int) bool {
+// reserve sets memory aside for a log, unless the relay holds too much already.
+func (l *Relay) reserve(size int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if log.written != nil || l.pending+size > maxPendingBytes {
+	if l.pending+size > maxPendingBytes {
 		return false
 	}
 	l.pending += size
+	return true
+}
+
+func (l *Relay) release(size int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pending -= size
+}
+
+// take makes the relay responsible for a log's content, once.
+func (l *Relay) take(log *upload) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if log.written != nil {
+		return false
+	}
 	log.written = make(chan struct{})
 	l.owe()
 	return true
+}
+
+// forget drops a log whose completion the relay has dealt with.
+func (l *Relay) forget(owner string, log *upload) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.logs, log.id)
+	if l.byOwner[owner] == log {
+		delete(l.byOwner, owner)
+	}
 }
 
 func (l *Relay) settle(log *upload, size int, err error) {
 	if err != nil {
 		l.config.Logf("log relay: a log did not reach GitHub: %v", err)
 	}
-	l.mu.Lock()
-	l.pending -= size
+	l.release(size)
 	log.writeErr = err
-	l.mu.Unlock()
 	close(log.written)
 	l.paid()
 }
@@ -372,13 +403,25 @@ func (l *Relay) serveStepDone(w http.ResponseWriter, r, forward *http.Request, b
 	header.Del("Accept-Encoding")
 	go func() {
 		defer l.paid()
+		defer l.forget(owner, log)
 		<-log.written
 		if log.writeErr != nil {
 			return
 		}
+		l.slots <- struct{}{}
+		defer func() { <-l.slots }()
 		err := l.retry(func(ctx context.Context, _ bool) (bool, error) {
-			_, again, err := l.call(ctx, path, header, body)
-			return again, err
+			answer, again, err := l.call(ctx, path, header, body)
+			if err != nil {
+				return again, err
+			}
+			var result struct {
+				OK bool `json:"ok"`
+			}
+			if json.Unmarshal(answer, &result) != nil || !result.OK {
+				return false, fmt.Errorf("%s did not answer ok", path)
+			}
+			return false, nil
 		})
 		if err != nil {
 			l.config.Logf("log relay: GitHub did not take a log's completion: %v", err)
@@ -393,10 +436,22 @@ func (l *Relay) serveStepDone(w http.ResponseWriter, r, forward *http.Request, b
 func (l *Relay) serveJobDone(w http.ResponseWriter, forward *http.Request, owner string, github http.Handler) {
 	l.mu.Lock()
 	log := l.byOwner[owner]
+	var written chan struct{} // nil for a log the runner wrote itself
+	if log != nil {
+		written = log.written
+	}
 	l.mu.Unlock()
-	if log != nil && !log.stored() {
-		http.Error(w, "the job log was not stored", http.StatusBadGateway)
-		return
+	if written != nil {
+		stored := false
+		select {
+		case <-written:
+			stored = log.writeErr == nil
+		default:
+		}
+		if !stored {
+			http.Error(w, "the job log was not stored", http.StatusBadGateway)
+			return
+		}
 	}
 	github.ServeHTTP(w, forward)
 }
@@ -410,10 +465,11 @@ func (l *Relay) sign(log *upload) (*url.URL, error) {
 				return again, err
 			}
 			var fields struct {
-				URL string `json:"logs_url"`
+				URL     string `json:"logs_url"`
+				Storage string `json:"blob_storage_type"`
 			}
-			if err := json.Unmarshal(answer, &fields); err != nil {
-				return false, fmt.Errorf("read the signed URL: %w", err)
+			if json.Unmarshal(answer, &fields) != nil || fields.Storage != azureStorage {
+				return false, errors.New("the answer is not a signed Azure URL")
 			}
 			signed, err := url.Parse(fields.URL)
 			if err != nil || signed.Scheme != "https" || signed.Host == "" {
@@ -468,9 +524,10 @@ func (l *Relay) put(ctx context.Context, log *upload, header http.Header, query 
 	switch {
 	case response.StatusCode == http.StatusCreated:
 		return false, nil
-	case again && response.StatusCode == http.StatusConflict:
-		// The runner writes with "If-None-Match: *". An earlier attempt whose
-		// answer was lost had stored the log.
+	case again && response.StatusCode == http.StatusConflict && response.Header.Get("X-Ms-Error-Code") == blobExists:
+		// The runner writes with "If-None-Match: *" to a URL signed for this log
+		// alone, and a blob write is all or nothing. So the blob is the one an
+		// earlier attempt stored before its answer was lost.
 		return false, nil
 	}
 	return retryable(response.StatusCode), fmt.Errorf("blob storage answered %d", response.StatusCode)
