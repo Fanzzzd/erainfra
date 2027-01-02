@@ -175,6 +175,8 @@ type Sandbox = {
   sudoRoot: string;
   /** Kills the script after this many milliseconds. */
   timeout?: number;
+  /** How many times `run` ran the script here. */
+  runs?: number;
 };
 
 function createSandbox(release: AgentRelease): Sandbox {
@@ -354,6 +356,7 @@ function seedExistingInstall(
 type RunOptions = { connect?: boolean; npmFails?: boolean; env?: Record<string, string> };
 
 function run(sandbox: Sandbox, args: readonly string[], options: RunOptions = {}) {
+  sandbox.runs = (sandbox.runs ?? 0) + 1;
   const result = spawnSync("bash", [sandbox.scriptPath, ...args], spawnOptions(sandbox, options));
   // A script killed at its timeout has no exit status, which would pass for a failed install.
   if (result.error) throw result.error;
@@ -1068,7 +1071,7 @@ exec "$@"
 `;
 
   // The fake clock hides a wait that would be too long for a real install. So no Node test may wait
-  // anywhere but after a restart, and then for one second.
+  // anywhere but after its one restart, and then for one second.
   const nodeSandboxes: Sandbox[] = [];
   afterEach(() => {
     for (const sandbox of nodeSandboxes.splice(0)) {
@@ -1077,6 +1080,7 @@ exec "$@"
         .filter((line) => line === "restart erainfra-node" || line.startsWith("sleep "));
       const restarts = events.filter((line) => line === "restart erainfra-node");
       expect(events).toEqual(restarts.flatMap((restart) => [restart, "sleep 1"]));
+      expect(restarts.length).toBeLessThanOrEqual(sandbox.runs ?? 0);
     }
   });
 
