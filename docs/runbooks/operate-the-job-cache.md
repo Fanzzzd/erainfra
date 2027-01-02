@@ -1328,6 +1328,20 @@ RC_LOG_RELAY=on
 The runtime refuses to start with `RC_LOG_RELAY=on` and no `RC_CACHE_SERVICE_URL`. To roll back,
 unset both names and restart the runtime. Guests claimed afterwards forward every log request unchanged.
 
+### What it saves
+
+Seconds from the end of the job's last command to the moment the runner reports the job complete:
+
+| Round trip to GitHub | Steps in the job | Relay off | Relay on |
+| --- | --- | --- | --- |
+| 240 ms | 15 | 16.0 | 6.1 |
+| 240 ms | 6 | 9.5 | 5.4 |
+| 20 ms | 6 | 1.7 | 1.4 |
+
+These are medians of three to six alternating runs on 2027-01-02, with GitHub's runner, short steps
+and a local stand-in for GitHub that delays every answer. They are not production numbers. The runner
+still sends the job's own log and its other requests one after another, which is most of what remains.
+
 ### Limits
 
 - The first log of a job is forwarded unchanged, because the relay learns the shape of GitHub's
