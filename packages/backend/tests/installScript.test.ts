@@ -1142,6 +1142,8 @@ exec "$@"
       "sleep 1",
       "is-active --quiet erainfra-node",
     ]);
+    // It is the only wait of the whole install.
+    expect(box.serviceLog().filter((line) => line.startsWith("sleep "))).toEqual(["sleep 1"]);
     expect(readFileSync(box.installedAgent, "utf8")).toBe(FAKE_AGENT);
     expect(statSync(box.installedAgent).mode & 0o777).toBe(0o755);
     expect(unit).toMatch(/^Environment=ERAINFRA_CONVEX_SITE=https:\/\/example\.convex\.site$/m);
