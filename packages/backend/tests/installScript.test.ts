@@ -171,6 +171,8 @@ type Sandbox = {
   npmLog: string;
   fixtures: string;
   sudoRoot: string;
+  /** Kills the script after this many milliseconds. */
+  timeout?: number;
 };
 
 function createSandbox(release: AgentRelease): Sandbox {
@@ -358,6 +360,7 @@ function run(
 function spawnOptions(sandbox: Sandbox, options: { connect?: boolean; npmFails?: boolean } = {}) {
   return {
     encoding: "utf8" as const,
+    timeout: sandbox.timeout,
     env: {
       PATH: `${path.join(sandbox.root, "bin")}:/usr/bin:/bin:/usr/sbin:/sbin`,
       HOME: sandbox.home,
@@ -376,10 +379,12 @@ function spawnOptions(sandbox: Sandbox, options: { connect?: boolean; npmFails?:
 
 /**
  * Replaces `sleep` with one that returns at once and logs its call next to the service manager's,
- * and `date +%s` with a clock that only those sleeps advance. Returns the recorded waits, so a
- * test can check how long the script would have waited without waiting itself.
+ * and `date +%s` with a clock that only those sleeps advance. Returns the waits and the service
+ * (re)starts in order, so a test can check when and how long the script would have waited. A loop
+ * that stops sleeping would never reach its deadline on that clock, so the script gets a timeout.
  */
 function recordSleeps(sandbox: Sandbox) {
+  sandbox.timeout = 60_000;
   const bin = path.join(sandbox.root, "bin");
   writeExecutable(
     path.join(bin, "sleep"),
@@ -396,7 +401,8 @@ awk '$1 == "sleep" { slept += $2 } END { printf "%d\\n", 1800000000 + slept }' "
   return () =>
     readLog(path.join(sandbox.root, "service.log"))
       .split("\n")
-      .filter((line) => line.startsWith("sleep "));
+      .filter((line) => /^sleep |\b(kickstart|restart)\b/.test(line))
+      .map((line) => (line.startsWith("sleep ") ? line : "start"));
 }
 
 function readLog(filePath: string) {
@@ -636,12 +642,17 @@ describe("rollback", { timeout: 120_000 }, () => {
     seedExistingInstall(sandbox, "1.3.0", "older agent");
     // A previous process or version must never satisfy this rollout's probe.
     writeFileSync(path.join(sandbox.rcHome, "agent.ready"), `${CURRENT.version}\n`);
-    const waits = recordSleeps(sandbox);
+    const startsAndWaits = recordSleeps(sandbox);
 
     const result = run(sandbox, ["--update"], { connect: false });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/rolled back to the previous installation/);
-    expect(waits()).toEqual(Array.from({ length: 20 }, () => "sleep 1"));
+    // The new version starts, gets its 20 seconds, and only then does the old one start again.
+    expect(startsAndWaits()).toEqual([
+      "start",
+      ...Array.from({ length: 20 }, () => "sleep 1"),
+      "start",
+    ]);
     expect(agentMarker(sandbox)).toBe("// older agent");
     expect(!existsSync(path.join(sandbox.rcHome, "agent.previous"))).toBeTruthy();
     expect(metaField(sandbox, "AGENT_VERSION")).toBe("1.3.0");
@@ -748,7 +759,7 @@ describe("update health check", { timeout: 120_000 }, () => {
 
   it("rolls back an update whose Profile is still preparing at the deadline", () => {
     const sandbox = updateFrom(BEFORE);
-    const waits = recordSleeps(sandbox);
+    const startsAndWaits = recordSleeps(sandbox);
     readinessAfterStart(sandbox, CURRENT.version, [
       fresh(SMALL, "ready"),
       { ...fresh(LARGE, "preparing"), detail: "Checking firecracker and prewarming the image" },
@@ -761,13 +772,13 @@ describe("update health check", { timeout: 120_000 }, () => {
         `Profile ${LARGE} did not report ready within 2 seconds; it last reported preparing: Checking firecracker`,
       ),
     );
-    expect(waits()).toEqual(["sleep 2"]);
+    expect(startsAndWaits()).toEqual(["start", "sleep 2", "start"]);
     expectRolledBack(sandbox);
   });
 
   it("does not count a ready report from before the restart", () => {
     const sandbox = updateFrom(BEFORE);
-    const waits = recordSleeps(sandbox);
+    const startsAndWaits = recordSleeps(sandbox);
     // The control plane never hears from the new Agent: it still holds the old reports.
 
     const result = run(sandbox, ["--update", "--ready-timeout", "2"]);
@@ -777,7 +788,7 @@ describe("update health check", { timeout: 120_000 }, () => {
         `Profile ${SMALL} did not report ready within 2 seconds; it has not reported since the Agent restarted`,
       ),
     );
-    expect(waits()).toEqual(["sleep 2"]);
+    expect(startsAndWaits()).toEqual(["start", "sleep 2", "start"]);
     expectRolledBack(sandbox);
   });
 
