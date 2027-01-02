@@ -388,6 +388,32 @@ func TestASlowSigningLeavesTheWriteItsAttempts(t *testing.T) {
 	}
 }
 
+// A write sent again while the relay holds all it may is still answered from what
+// the relay holds.
+func TestARepeatedWriteNeedsNoMemory(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, relay, lines := start(t, github)
+	runner.upload("s1", "log")
+	gate := make(chan struct{})
+	github.mu.Lock()
+	github.gate = gate
+	github.mu.Unlock()
+	target := runner.sign("s2")
+	runner.do(http.MethodPut, target, "log", blockBlob())
+	if !relay.reserve(maxPendingBytes - len("log")) {
+		t.Fatal("the relay holds more than the log")
+	}
+	if code, _ := runner.do(http.MethodPut, target, "log", blockBlob()); code != http.StatusCreated {
+		t.Errorf("the repeated write answered %d", code)
+	}
+	close(gate)
+	runner.call(stepDone, "s2")
+	relay.Wait(t.Context())
+	if github.tries["s2"] != 1 || !slices.Contains(github.seen(), "done s2") || lines.String() != "" {
+		t.Errorf("%d writes, events %v, logged %q", github.tries["s2"], github.seen(), lines)
+	}
+}
+
 // A log is replaced when the runner asks for its URL again. A write that was
 // under way then is refused, because nothing would wait for it.
 func TestAReplacedLogIsNotTaken(t *testing.T) {

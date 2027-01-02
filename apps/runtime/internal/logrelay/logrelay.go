@@ -308,6 +308,7 @@ func (l *Relay) learn(answer *recorder) {
 func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 	l.mu.Lock()
 	log := l.logs[id]
+	held := log != nil && log.written != nil
 	l.mu.Unlock()
 	if log == nil {
 		http.NotFound(w, r)
@@ -315,6 +316,17 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	whole := r.Method == http.MethodPut && r.URL.Query().Get("comp") == "" &&
 		r.Header.Get("X-Ms-Blob-Type") == "BlockBlob" && r.ContentLength >= 0 && r.ContentLength <= maxLogBytes
+	if whole && held {
+		// A repeated write needs no memory: only its checksum matters.
+		sum := sha256.New()
+		if _, err := io.CopyN(sum, r.Body, r.ContentLength); err != nil {
+			http.Error(w, "log unreadable", http.StatusBadRequest)
+			return
+		}
+		_, same := l.take(log, [sha256.Size]byte(sum.Sum(nil)))
+		answerWrite(w, r, id, same)
+		return
+	}
 	size := int(r.ContentLength)
 	if !whole || !l.reserve(size) {
 		l.forwardBlob(w, r, log)
@@ -331,12 +343,6 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 	if !first {
 		l.release(size)
 	}
-	if !same {
-		// Azure's answer to a second write with "If-None-Match: *".
-		w.Header().Set("X-Ms-Error-Code", blobExists)
-		w.WriteHeader(http.StatusConflict)
-		return
-	}
 	if first {
 		header, query := r.Header.Clone(), r.URL.Query()
 		go func() {
@@ -344,6 +350,17 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 			defer func() { <-l.slots }()
 			l.settle(log, size, l.store(log, header, query, content))
 		}()
+	}
+	answerWrite(w, r, id, same)
+}
+
+// answerWrite answers a whole write as Azure would: stored, or a conflict when
+// the log already has other content.
+func answerWrite(w http.ResponseWriter, r *http.Request, id string, same bool) {
+	if !same {
+		w.Header().Set("X-Ms-Error-Code", blobExists)
+		w.WriteHeader(http.StatusConflict)
+		return
 	}
 	// What Azure's client reads from a finished upload.
 	now := time.Now().UTC().Format(http.TimeFormat)

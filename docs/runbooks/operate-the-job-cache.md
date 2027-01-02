@@ -1309,7 +1309,9 @@ on, it answers each of the three at once and sends the real ones in the backgrou
 requests at a time (`apps/runtime/internal/logrelay`). The runner uploads the job's own log last, and
 the relay does not take that one. It only holds back that log's completion until every step log has
 ended, or for 90 seconds. So a job that GitHub shows as completed has its logs stored, except a log
-whose upload failed or was still stuck then. The guest journal reports both cases.
+whose upload failed or was still stuck then. The guest journal reports both cases. If the job's own
+log fails to upload, the runner sends no completion for it, and step logs can arrive after the job
+completes.
 
 ### Turn it on
 
