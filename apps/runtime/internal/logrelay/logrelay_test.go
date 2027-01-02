@@ -414,6 +414,36 @@ func TestARepeatedWriteNeedsNoMemory(t *testing.T) {
 	}
 }
 
+// Blob storage may have kept a write whose answer was lost. A repeat of it goes
+// to blob storage too, so the runner gets the conflict it knows how to read.
+func TestAForwardedLogIsNeverTaken(t *testing.T) {
+	github := newFakeGitHub(t)
+	github.putStatus = func(owner string, try int) int {
+		if owner == "s2" && try == 1 {
+			return storedButLost
+		}
+		return 0
+	}
+	runner, relay, lines := start(t, github)
+	runner.upload("s1", "log")
+	relay.Wait(t.Context())
+	target := runner.sign("s2")
+	if !relay.reserve(maxPendingBytes) {
+		t.Fatal("the relay still holds a log")
+	}
+	if code, _ := runner.do(http.MethodPut, target, "log", blockBlob()); code != http.StatusInternalServerError {
+		t.Fatalf("the forwarded write answered %d", code)
+	}
+	relay.release(maxPendingBytes)
+	if code, _ := runner.do(http.MethodPut, target, "log", blockBlob()); code != http.StatusConflict {
+		t.Errorf("the repeated write answered %d, want blob storage's conflict", code)
+	}
+	runner.call(stepDone, "s2")
+	if !slices.Contains(github.seen(), "done s2") || lines.String() != "" {
+		t.Errorf("events %v, logged %q", github.seen(), lines)
+	}
+}
+
 // A log is replaced when the runner asks for its URL again. A write that was
 // under way then is refused, because nothing would wait for it.
 func TestAReplacedLogIsNotTaken(t *testing.T) {
@@ -584,7 +614,7 @@ func TestALogThatCannotBeStoredIsReportedAndNotCompleted(t *testing.T) {
 	if github.tries["s2"] != 1 {
 		t.Errorf("a refused write was tried %d times", github.tries["s2"])
 	}
-	if got := lines.String(); !strings.Contains(got, "blob storage answered 403") || strings.Contains(got, "secret") {
+	if got := lines.String(); !strings.Contains(got, "step s2 did not reach GitHub") || !strings.Contains(got, "blob storage answered 403") || strings.Contains(got, "secret") {
 		t.Errorf("logged %q", got)
 	}
 }

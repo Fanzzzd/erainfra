@@ -15,8 +15,8 @@
 // to GitHub, without the relay. That log's completion is the barrier: the relay
 // lets it through only after every upload it still owes has ended or
 // barrierTimeout has passed. So a job GitHub shows as completed has its logs
-// stored, except a log that failed or was still stuck then, which the journal
-// names.
+// stored, except a log that failed or was still stuck then. The journal reports
+// both.
 //
 // The relay learns what GitHub's answers look like from the first log, which
 // it forwards unchanged. Every request it does not recognize, a log written in
@@ -108,6 +108,7 @@ type Relay struct {
 // upload is one log on its way to GitHub.
 type upload struct {
 	id       string
+	step     string // GitHub's ID of the step, for the journal
 	signPath string
 	signBody []byte
 	header   http.Header // of the signing request, its credential included
@@ -127,6 +128,10 @@ type upload struct {
 	// completed is true once the runner has sent the log's completion. Relay.mu
 	// guards it.
 	completed bool
+	// forwarded is true once any of the log's content went to blob storage while
+	// the runner waited. The relay does not take the log after that: it cannot
+	// tell whether blob storage kept what it was sent. Relay.mu guards it.
+	forwarded bool
 }
 
 // New returns a Relay for one guest.
@@ -183,13 +188,13 @@ func (l *Relay) Serve(w http.ResponseWriter, r *http.Request, github http.Handle
 	}
 	forward := r.Clone(r.Context())
 	forward.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
-	owner, ok := ownerOf(body)
+	owner, step, ok := ownerOf(body)
 	if !ok || len(body) > maxMessageBytes {
 		github.ServeHTTP(w, forward)
 		return true
 	}
 	if r.URL.Path == signStep {
-		l.serveSign(w, r, forward, body, owner, github)
+		l.serveSign(w, r, forward, body, owner, step, github)
 	} else {
 		l.serveStepDone(w, r, forward, body, owner, github)
 	}
@@ -235,26 +240,26 @@ func (l *Relay) paid() {
 
 // ownerOf names the log a message is about. The signing and the completing
 // message of one log carry the same backend IDs.
-func ownerOf(body []byte) (string, bool) {
+func ownerOf(body []byte) (owner, step string, ok bool) {
 	var ids struct {
 		Run  string `json:"workflow_run_backend_id"`
 		Job  string `json:"workflow_job_run_backend_id"`
 		Step string `json:"step_backend_id"`
 	}
 	if json.Unmarshal(body, &ids) != nil || ids.Run == "" || ids.Job == "" || ids.Step == "" {
-		return "", false
+		return "", "", false
 	}
-	return ids.Run + "/" + ids.Job + "/" + ids.Step, true
+	return ids.Run + "/" + ids.Job + "/" + ids.Step, ids.Step, true
 }
 
 // serveSign gives the runner a URL on this relay instead of a signed one. The
 // first answer is GitHub's own and is remembered: every step log gets the same
 // fields.
-func (l *Relay) serveSign(w http.ResponseWriter, r, forward *http.Request, body []byte, owner string, github http.Handler) {
+func (l *Relay) serveSign(w http.ResponseWriter, r, forward *http.Request, body []byte, owner, step string, github http.Handler) {
 	id := rand.Text()
 	header := r.Header.Clone()
 	header.Del("Accept-Encoding")
-	log := &upload{id: id, signPath: r.URL.Path, signBody: body, header: header}
+	log := &upload{id: id, step: step, signPath: r.URL.Path, signBody: body, header: header}
 	l.mu.Lock()
 	answer, earlier := l.answer, l.byOwner[owner]
 	taken := earlier != nil && earlier.written != nil
@@ -309,6 +314,7 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 	l.mu.Lock()
 	log := l.logs[id]
 	held := log != nil && log.written != nil
+	forwarded := log != nil && log.forwarded
 	l.mu.Unlock()
 	if log == nil {
 		http.NotFound(w, r)
@@ -328,7 +334,10 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	size := int(r.ContentLength)
-	if !whole || !l.reserve(size) {
+	if !whole || forwarded || !l.reserve(size) {
+		l.mu.Lock()
+		log.forwarded = true
+		l.mu.Unlock()
 		l.forwardBlob(w, r, log)
 		return
 	}
@@ -419,7 +428,7 @@ func (l *Relay) forget(owner string, log *upload) {
 
 func (l *Relay) settle(log *upload, size int, err error) {
 	if err != nil {
-		l.config.Logf("log relay: a log did not reach GitHub: %v", err)
+		l.config.Logf("log relay: the log of step %s did not reach GitHub: %v", log.step, err)
 	}
 	l.release(size)
 	log.writeErr = err
@@ -477,7 +486,7 @@ func (l *Relay) serveStepDone(w http.ResponseWriter, r, forward *http.Request, b
 			return false, nil
 		})
 		if err != nil {
-			l.config.Logf("log relay: GitHub did not take a log's completion: %v", err)
+			l.config.Logf("log relay: GitHub did not take the completion of step %s's log: %v", log.step, err)
 		}
 	}()
 	writeJSON(w, map[string]any{"ok": true})
