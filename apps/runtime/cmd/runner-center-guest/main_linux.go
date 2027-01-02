@@ -548,7 +548,7 @@ func run(ctx context.Context) error {
 	// consumes cacheTrustAnchorPath.
 	var (
 		cacheTrustAnchorPath string
-		stopCacheRedirect    func()
+		cacheRedirect        *guestcache.Redirect
 		buildCacheProxy      *guestcache.BuildProxy
 		buildCacheEnv        []string
 		stopGitMirror        func()
@@ -558,11 +558,11 @@ func run(ctx context.Context) error {
 	go func() {
 		defer initWG.Done()
 		if metadata.CacheServiceURL != "" && metadata.CacheRunnerToken != "" {
-			caPath, stop, cacheErr := startCacheRedirect(ctx, metadata)
+			caPath, redirect, cacheErr := startCacheRedirect(ctx, metadata)
 			if cacheErr != nil {
 				fmt.Fprintf(os.Stderr, "job cache redirect disabled: %v\n", cacheErr)
 			} else {
-				stopCacheRedirect = stop
+				cacheRedirect = redirect
 				cacheTrustAnchorPath = caPath
 			}
 		}
@@ -596,8 +596,8 @@ func run(ctx context.Context) error {
 		stopGitMirror = sync.OnceFunc(startGitMirrorIfEnabled(ctx, metadata))
 	}()
 	initWG.Wait()
-	if stopCacheRedirect != nil {
-		defer stopCacheRedirect()
+	if cacheRedirect != nil {
+		defer cacheRedirect.Stop()
 	}
 	if buildCacheProxy != nil {
 		defer closeBuildCacheProxy(buildCacheProxy)
@@ -630,6 +630,7 @@ func run(ctx context.Context) error {
 	// Before the reset below: a seed save started during the job gets its
 	// grace period to finish, and the VM is not torn down under it.
 	stopGitMirror()
+	flushLogs(ctx, cacheRedirect)
 	if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
 		return ctx.Err()
 	}

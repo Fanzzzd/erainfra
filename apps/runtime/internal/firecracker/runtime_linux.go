@@ -438,11 +438,13 @@ func (r *Runtime) Start(ctx context.Context, spec executor.Spec) (_ executor.Lea
 	if spec.AptMirrorURL == "" {
 		spec.AptMirrorURL = r.config.AptMirrorURL
 	}
-	// And for the git checkout mirror, which needs the cache service the spec
-	// ended up with.
+	// And for the git checkout mirror and the log relay, which need the cache
+	// service the spec ended up with.
 	spec.GitMirror = spec.GitMirror || r.config.GitMirror
+	spec.LogRelay = spec.LogRelay || r.config.LogRelay
 	if spec.CacheServiceURL == "" {
 		spec.GitMirror = false
+		spec.LogRelay = false
 	}
 	lease, err := r.pool.Claim(ctx, spec)
 	if err == nil {

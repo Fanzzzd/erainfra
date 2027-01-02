@@ -22,6 +22,7 @@ func TestMetadataRoundTripsIntoTheGuestsDecoder(t *testing.T) {
 		CacheRunnerToken:  "erainfra-cache-runner-v1.payload.signature",
 		RegistryMirrorURL: "http://10.20.0.5:5000",
 		GitMirror:         true,
+		LogRelay:          true,
 	}
 	tree := metadataFor(spec)
 	encoded, err := json.Marshal(tree["latest"].(map[string]any)["meta-data"].(map[string]any)["runner-center"])
@@ -38,7 +39,7 @@ func TestMetadataRoundTripsIntoTheGuestsDecoder(t *testing.T) {
 	if decoded.RegistryMirrorURL != spec.RegistryMirrorURL ||
 		decoded.CacheServiceURL != spec.CacheServiceURL ||
 		decoded.CacheRunnerToken != spec.CacheRunnerToken ||
-		!decoded.GitMirror {
+		!decoded.GitMirror || !decoded.LogRelay {
 		t.Fatalf("round trip lost a field: %+v", decoded)
 	}
 

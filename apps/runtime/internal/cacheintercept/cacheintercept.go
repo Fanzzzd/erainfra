@@ -40,6 +40,7 @@ import (
 	"sync"
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/cacheca"
+	"github.com/Fanzzzd/erainfra/apps/runtime/internal/logrelay"
 )
 
 type proxyBufPool struct {
@@ -88,6 +89,8 @@ type Config struct {
 	Cache           *url.URL
 	CacheTransport  http.RoundTripper
 	Bearer          BearerFunc
+	// Logs answers the runner's log uploads. Nil forwards them to GitHub.
+	Logs *logrelay.Relay
 }
 
 // Interceptor terminates TLS for the cache host and routes requests. It is an
@@ -97,6 +100,7 @@ type Interceptor struct {
 	github    *httputil.ReverseProxy
 	cache     *httputil.ReverseProxy // nil when no cache upstream is configured
 	bearer    BearerFunc
+	logs      *logrelay.Relay // nil when log uploads are forwarded
 }
 
 // bearerContextKey carries the minted token from serveCache to the cache proxy's
@@ -170,6 +174,7 @@ func New(cfg Config) (*Interceptor, error) {
 	ic := &Interceptor{
 		tlsConfig: &tls.Config{Certificates: []tls.Certificate{leaf}, MinVersion: tls.VersionTLS12},
 		github:    github,
+		logs:      cfg.Logs,
 	}
 
 	if cfg.Cache != nil {
@@ -278,6 +283,9 @@ func (i *Interceptor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// swap its Authorization — exactly what a transparent forward must not do.
 	if i.cache != nil && strings.HasPrefix(r.URL.Path, cacheServiceMarker) {
 		i.serveCache(w, r)
+		return
+	}
+	if i.logs != nil && i.logs.Serve(w, r, i.github) {
 		return
 	}
 	i.github.ServeHTTP(w, r)

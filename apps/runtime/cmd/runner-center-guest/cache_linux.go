@@ -45,7 +45,8 @@ const (
 // best-effort and transactional: on any failure it leaves the guest talking to
 // GitHub directly exactly as a guest without a cache does, and returns why. On
 // success it returns the trust-anchor path to hand the runner as
-// NODE_EXTRA_CA_CERTS and a stop func, safe to call more than once.
+// NODE_EXTRA_CA_CERTS and the redirect, whose Stop is safe to call more than
+// once.
 //
 // Every process on the guest itself resolves through /etc/hosts, so the
 // runner, its actions, and anything they start, as any user, reach the
@@ -55,11 +56,12 @@ const (
 // sudoers drop-in keeps across sudo. The interceptor's own forward to GitHub
 // resolves through guestcache.Upstream, which never reads /etc/hosts, so it
 // cannot loop back into itself.
-func startCacheRedirect(ctx context.Context, md guest.Metadata) (caPath string, stop func(), err error) {
+func startCacheRedirect(ctx context.Context, md guest.Metadata) (caPath string, _ *guestcache.Redirect, err error) {
 	docker := guestdocker.NewClient(guestdocker.DefaultSocket)
 	redirect, err := guestcache.StartRedirect(ctx, guestcache.RedirectConfig{
 		CacheServiceURL: md.CacheServiceURL,
 		RunnerToken:     md.CacheRunnerToken,
+		LogRelay:        md.LogRelay,
 		ListenAddr:      net.JoinHostPort(cacheRedirectAddr, cacheRedirectPort),
 		HostsFile:       hostsFile,
 		// replace rather than add: a unit restarted after a crash finds the
@@ -94,7 +96,23 @@ func startCacheRedirect(ctx context.Context, md guest.Metadata) (caPath string, 
 	if err != nil {
 		return "", nil, err
 	}
-	return cacheTrustAnchor, redirect.Stop, nil
+	return cacheTrustAnchor, redirect, nil
+}
+
+// logFlushTimeout bounds how long a guest outlives its runner to send step
+// logs. The runner's last log request already waits for them, so time is
+// spent here only when the runner stopped without making that request.
+const logFlushTimeout = 15 * time.Second
+
+// flushLogs sends what the log relay still holds. The guest resets without
+// returning, so it calls this before it does.
+func flushLogs(ctx context.Context, redirect *guestcache.Redirect) {
+	if redirect == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, logFlushTimeout)
+	defer cancel()
+	redirect.FlushLogs(ctx)
 }
 
 // buildCacheAddr is where the build cache proxy listens: guest loopback, so

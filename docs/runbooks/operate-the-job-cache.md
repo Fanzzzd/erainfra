@@ -1293,3 +1293,48 @@ GitHub and saves a fresh one.
   writable state outside the job. Seeding from the job's own fetch needs neither.
 - **`url.<mirror>.insteadOf`.** It changes what `git remote get-url origin` prints, which tools such
   as semantic-release and goreleaser parse.
+
+## 12. Log relay
+
+With `RC_LOG_RELAY=on` on a Worker, the guest uploads a job's step logs to GitHub in parallel. It is
+off by default.
+
+GitHub's runner uploads each step's log in three requests: it asks for a signed URL, writes the log
+to blob storage, and reports the log as complete. It sends one request at a time, and it reports the
+job as completed only after the last one. The logs of the last few steps therefore hold the job open
+after its work is done. A job that `needs` it waits too, and so does the microVM.
+
+The interceptor (§8) already terminates TLS for the host that takes these requests. With the relay
+on, it answers each of the three at once and sends the real ones in the background, up to eight logs
+at a time (`apps/runtime/internal/logrelay`). The runner sends the job's own log last. The relay
+completes that log only after every upload before it has ended, so a job that GitHub shows as
+completed has its logs stored.
+
+### Turn it on
+
+The Worker must already run the Firecracker interceptor cache (§8). Repin the Profile to an Image
+Release whose guest carries the relay, then add the switch to `runner-center-runtime.service`'s
+environment and restart the runtime:
+
+```bash
+RC_LOG_RELAY=on      # also read as ERAINFRA_LOG_RELAY; on/off, 1/0, true/false
+```
+
+The runtime refuses to start with `RC_LOG_RELAY=on` and no `RC_CACHE_SERVICE_URL`. To roll back,
+unset it and restart the runtime. Guests claimed afterwards forward every log request unchanged.
+
+### Limits
+
+- The first log of a job is forwarded unchanged, because the relay learns the shape of GitHub's
+  answer from it. If that shape changes, every log is forwarded.
+- A log over 1 MiB, and a log the runner writes in several pieces because its step runs long, is
+  forwarded while the runner waits. The relay holds at most 32 MiB of logs in the guest's memory.
+- The runner does not learn that a relayed upload failed. The relay tries each request four times,
+  then writes `log relay:` and the reason to the guest journal. The job's result does not change; the
+  runner also treats logs as best effort.
+- The job log's completion waits at most 90 seconds for the uploads before it. A step log that takes
+  longer can appear after the job completes, or not at all.
+- If the runner stops without sending the job's log, the guest waits up to 15 seconds for the
+  uploads before it resets.
+- If the interceptor stops during a job, a log it holds or has given a URL for can be lost. Later
+  logs go to GitHub directly.

@@ -1,0 +1,449 @@
+package logrelay
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeGitHub is the results API and blob storage on one server. It records
+// what arrives, in order, as "<kind> <owner>".
+type fakeGitHub struct {
+	t      *testing.T
+	server *httptest.Server
+
+	mu      sync.Mutex
+	events  []string
+	blobs   map[string]string
+	headers map[string]http.Header
+	storage string
+	// gate holds every blob write while it is not nil.
+	gate chan struct{}
+	// putStatus answers the nth write of an owner's blob; zero stores it.
+	putStatus func(owner string, try int) int
+	tries     map[string]int
+	barrier   time.Duration
+}
+
+func newFakeGitHub(t *testing.T) *fakeGitHub {
+	g := &fakeGitHub{t: t, blobs: map[string]string{}, headers: map[string]http.Header{}, tries: map[string]int{}, storage: azureStorage}
+	g.server = httptest.NewTLSServer(g)
+	t.Cleanup(g.server.Close)
+	return g
+}
+
+func (g *fakeGitHub) record(event string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.events = append(g.events, event)
+}
+
+func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if owner, ok := strings.CutPrefix(r.URL.Path, "/blob/"); ok {
+		g.mu.Lock()
+		gate := g.gate
+		g.mu.Unlock()
+		if gate != nil {
+			<-gate
+		}
+		if r.URL.Query().Get("sig") != "secret" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		g.mu.Lock()
+		g.tries[owner]++
+		try := g.tries[owner]
+		g.mu.Unlock()
+		if g.putStatus != nil {
+			if status := g.putStatus(owner, try); status != 0 {
+				w.WriteHeader(status)
+				return
+			}
+		}
+		g.mu.Lock()
+		g.blobs[owner] += string(body)
+		g.headers[owner] = r.Header.Clone()
+		g.mu.Unlock()
+		g.record(strings.TrimSpace("blob " + owner + " " + r.URL.Query().Get("comp")))
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	var ids struct {
+		Job  string `json:"workflow_job_run_backend_id"`
+		Step string `json:"step_backend_id"`
+	}
+	_ = json.Unmarshal(body, &ids)
+	owner := ids.Step
+	if owner == "" {
+		owner = ids.Job
+	}
+	if r.Header.Get("Authorization") != "Bearer job" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	switch r.URL.Path {
+	case signStep, signJob:
+		g.record("sign " + owner)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"logs_url": g.server.URL + "/blob/" + owner + "?sig=secret", "blob_storage_type": g.storage, "soft_size_limit": "10",
+		})
+	case stepDone, jobDone:
+		g.record("done " + owner)
+		fmt.Fprint(w, `{"ok":true}`)
+	default:
+		g.record("other " + r.URL.Path)
+	}
+}
+
+func (g *fakeGitHub) seen() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.events)
+}
+
+// runner is what the GitHub runner does, one request after the other.
+type runner struct {
+	t      *testing.T
+	client *http.Client
+	url    string
+}
+
+func start(t *testing.T, g *fakeGitHub) (*runner, *Relay, *logLines) {
+	t.Helper()
+	results, err := url.Parse(g.server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := g.server.Client().Transport
+	lines := &logLines{}
+	relay, err := New(Config{Results: results, ResultsTransport: transport, BlobTransport: transport, RetryWait: time.Millisecond, Barrier: g.barrier, Logf: lines.add})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{Transport: transport, Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(results) }}
+	guest := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !relay.Serve(w, r, proxy) {
+			proxy.ServeHTTP(w, r)
+		}
+	}))
+	t.Cleanup(guest.Close)
+	return &runner{t: t, client: guest.Client(), url: guest.URL}, relay, lines
+}
+
+type logLines struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logLines) add(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *logLines) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+func (r *runner) do(method, target, body string, header http.Header) (int, string) {
+	r.t.Helper()
+	request, err := http.NewRequestWithContext(r.t.Context(), method, target, strings.NewReader(body))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	request.Header = header
+	response, err := r.client.Do(request)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer response.Body.Close()
+	answer, err := io.ReadAll(response.Body)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return response.StatusCode, string(answer)
+}
+
+func message(step string) string {
+	if step == "" {
+		return `{"workflow_run_backend_id":"run","workflow_job_run_backend_id":"job"}`
+	}
+	return `{"workflow_run_backend_id":"run","workflow_job_run_backend_id":"job","step_backend_id":"` + step + `"}`
+}
+
+func (r *runner) call(path, step string) (int, string) {
+	r.t.Helper()
+	return r.do(http.MethodPost, r.url+path, message(step), http.Header{"Authorization": {"Bearer job"}})
+}
+
+func (r *runner) sign(step string) string {
+	r.t.Helper()
+	path := signStep
+	if step == "" {
+		path = signJob
+	}
+	code, answer := r.call(path, step)
+	var fields map[string]string
+	if code != http.StatusOK || json.Unmarshal([]byte(answer), &fields) != nil {
+		r.t.Fatalf("sign %q answered %d %s", step, code, answer)
+	}
+	if fields["blob_storage_type"] == "" || fields["soft_size_limit"] != "10" {
+		r.t.Fatalf("sign %q lost GitHub's fields: %s", step, answer)
+	}
+	return fields["logs_url"]
+}
+
+func blockBlob() http.Header {
+	return http.Header{"X-Ms-Blob-Type": {"BlockBlob"}, "X-Ms-Version": {"2024-11-04"}, "If-None-Match": {"*"}}
+}
+
+// upload sends one whole log and its completion.
+func (r *runner) upload(step, content string) {
+	r.t.Helper()
+	if code, _ := r.do(http.MethodPut, r.sign(step), content, blockBlob()); code != http.StatusCreated {
+		r.t.Fatalf("write of %q answered %d", step, code)
+	}
+	path := stepDone
+	if step == "" {
+		path = jobDone
+	}
+	if code, answer := r.call(path, step); code != http.StatusOK || strings.TrimSpace(answer) != `{"ok":true}` {
+		r.t.Fatalf("completion of %q answered %d %s", step, code, answer)
+	}
+}
+
+func TestStepLogsDoNotHoldTheRunnerAndTheJobLogWaitsForThem(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, _, lines := start(t, github)
+	runner.upload("s1", "first") // teaches the relay GitHub's answer
+
+	gate := make(chan struct{})
+	github.mu.Lock()
+	github.gate = gate
+	github.mu.Unlock()
+	// With blob storage standing still, every one of these still returns.
+	for i := 2; i <= 6; i++ {
+		runner.upload(fmt.Sprintf("s%d", i), fmt.Sprintf("log %d", i))
+	}
+	for _, event := range github.seen() {
+		if strings.HasPrefix(event, "done ") && event != "done s1" {
+			t.Fatalf("%q before its log was stored", event)
+		}
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		runner.upload("", "whole job")
+	}()
+	select {
+	case <-finished:
+		t.Fatal("the job log completed while step logs were still on their way")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(gate)
+	<-finished
+
+	events := github.seen()
+	if last := events[len(events)-1]; last != "done job" {
+		t.Fatalf("last request was %q, want the job log's completion: %v", last, events)
+	}
+	for i := 1; i <= 6; i++ {
+		step := fmt.Sprintf("s%d", i)
+		if slices.Index(events, "blob "+step) < 0 || slices.Index(events, "done "+step) < slices.Index(events, "blob "+step) {
+			t.Errorf("%s was not stored and then completed: %v", step, events)
+		}
+	}
+	if github.blobs["s4"] != "log 4" || github.blobs["job"] != "whole job" {
+		t.Errorf("stored %q", github.blobs)
+	}
+	if got := github.headers["s4"]; got.Get("X-Ms-Blob-Type") != "BlockBlob" || got.Get("If-None-Match") != "*" {
+		t.Errorf("the runner's blob headers were lost: %v", got)
+	}
+	if lines.String() != "" {
+		t.Errorf("logged %q", lines)
+	}
+}
+
+func TestAWriteIsRetriedAndALostAnswerCountsAsStored(t *testing.T) {
+	github := newFakeGitHub(t)
+	github.putStatus = func(owner string, try int) int {
+		switch {
+		case owner == "s2" && try <= 2:
+			return http.StatusServiceUnavailable
+		case owner == "s3" && try == 1:
+			return http.StatusInternalServerError // stored, but the answer was lost
+		case owner == "s3":
+			return http.StatusConflict
+		}
+		return 0
+	}
+	runner, _, lines := start(t, github)
+	for _, step := range []string{"s1", "s2", "s3", ""} {
+		runner.upload(step, "log")
+	}
+	for _, want := range []string{"blob s2", "done s2", "done s3", "done job"} {
+		if !slices.Contains(github.seen(), want) {
+			t.Errorf("no %q in %v", want, github.seen())
+		}
+	}
+	if lines.String() != "" {
+		t.Errorf("logged %q", lines)
+	}
+}
+
+func TestALogThatCannotBeStoredIsReportedAndNotCompleted(t *testing.T) {
+	github := newFakeGitHub(t)
+	github.putStatus = func(owner string, _ int) int {
+		if owner == "s2" || owner == "job" {
+			return http.StatusForbidden
+		}
+		return 0
+	}
+	runner, _, lines := start(t, github)
+	runner.upload("s1", "log")
+	runner.upload("s2", "log")
+	runner.upload("s3", "log")
+	if code, _ := runner.do(http.MethodPut, runner.sign(""), "job", blockBlob()); code != http.StatusCreated {
+		t.Fatalf("job log write answered %d", code)
+	}
+	if code, _ := runner.call(jobDone, ""); code != http.StatusBadGateway {
+		t.Errorf("completion of a job log that was not stored answered %d", code)
+	}
+	events := github.seen()
+	if slices.Contains(events, "done s2") || slices.Contains(events, "done job") || !slices.Contains(events, "done s3") {
+		t.Errorf("events %v", events)
+	}
+	if github.tries["s2"] != 1 {
+		t.Errorf("a refused write was tried %d times", github.tries["s2"])
+	}
+	if got := lines.String(); !strings.Contains(got, "blob storage answered 403") || strings.Contains(got, "secret") {
+		t.Errorf("logged %q", got)
+	}
+}
+
+// The runner writes a long step's log in pieces to an append blob. Order
+// matters there, so the relay passes each piece on while the runner waits.
+func TestALogInPiecesGoesThroughInOrder(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, _, _ := start(t, github)
+	runner.upload("s1", "log")
+	target := runner.sign("s2")
+	if code, _ := runner.do(http.MethodPut, target, "", http.Header{"X-Ms-Blob-Type": {"AppendBlob"}}); code != http.StatusCreated {
+		t.Fatalf("create answered %d", code)
+	}
+	for _, piece := range []string{"a", "b", "c"} {
+		if code, _ := runner.do(http.MethodPut, target+"&comp=appendblock", piece, http.Header{}); code != http.StatusCreated {
+			t.Fatalf("append answered %d", code)
+		}
+	}
+	if code, _ := runner.call(stepDone, "s2"); code != http.StatusOK {
+		t.Fatalf("completion answered %d", code)
+	}
+	want := []string{"sign s1", "blob s1", "done s1", "sign s2", "blob s2", "blob s2 appendblock", "blob s2 appendblock", "blob s2 appendblock", "done s2"}
+	if got := github.seen(); !slices.Equal(got, want) {
+		t.Errorf("GitHub saw %v, want %v", got, want)
+	}
+	if github.blobs["s2"] != "abc" {
+		t.Errorf("stored %q", github.blobs["s2"])
+	}
+}
+
+func TestALogTooLargeToHoldIsWrittenWhileTheRunnerWaits(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, _, _ := start(t, github)
+	runner.upload("s1", "log")
+	large := string(bytes.Repeat([]byte("x"), maxLogBytes+1))
+	if code, _ := runner.do(http.MethodPut, runner.sign("s2"), large, blockBlob()); code != http.StatusCreated {
+		t.Fatalf("write answered %d", code)
+	}
+	if github.blobs["s2"] != large {
+		t.Fatal("the write returned before blob storage had the log")
+	}
+}
+
+// An answer that is not the one the relay knows leaves the runner's uploads as
+// they are without it.
+func TestAnUnknownAnswerKeepsEveryUploadOnGitHub(t *testing.T) {
+	github := newFakeGitHub(t)
+	github.storage = "BLOB_STORAGE_TYPE_OTHER"
+	runner, _, _ := start(t, github)
+	for range 3 {
+		if got := runner.sign("s1"); !strings.HasPrefix(got, github.server.URL) {
+			t.Fatalf("signed URL %q is not GitHub's", got)
+		}
+	}
+}
+
+func TestOtherRequestsAndUnknownLogsAreNotAnswered(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, _, _ := start(t, github)
+	runner.upload("s1", "log")
+	runner.call(receiver+"CreateStepSummaryMetadata", "s1")
+	if got := github.seen(); got[len(got)-1] != "other "+receiver+"CreateStepSummaryMetadata" {
+		t.Errorf("GitHub saw %v", got)
+	}
+	if code, _ := runner.do(http.MethodPut, runner.url+localPrefix+"nope?sig=local", "x", blockBlob()); code != http.StatusNotFound {
+		t.Errorf("an unknown log answered %d", code)
+	}
+}
+
+func TestWaitEndsWithItsContext(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, relay, _ := start(t, github)
+	relay.Wait(t.Context()) // nothing owed
+	runner.upload("s1", "log")
+	gate := make(chan struct{})
+	github.mu.Lock()
+	github.gate = gate
+	github.mu.Unlock()
+	runner.upload("s2", "log")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	relay.Wait(ctx)
+	if ctx.Err() == nil {
+		t.Error("Wait returned with a log still on its way")
+	}
+	close(gate)
+	relay.Wait(t.Context())
+	if !slices.Contains(github.seen(), "done s2") {
+		t.Error("Wait returned before the log's completion was sent")
+	}
+}
+
+// A step log that hangs must not take the job's own log with it.
+func TestTheBarrierGivesUpOnAStuckStepLog(t *testing.T) {
+	github := newFakeGitHub(t)
+	github.barrier = 200 * time.Millisecond
+	release := make(chan struct{})
+	github.putStatus = func(owner string, _ int) int {
+		if owner == "s2" {
+			<-release
+		}
+		return 0
+	}
+	runner, relay, _ := start(t, github)
+	runner.upload("s1", "log")
+	runner.upload("s2", "stuck")
+	runner.upload("", "whole job")
+	events := github.seen()
+	if !slices.Contains(events, "done job") || slices.Contains(events, "done s2") {
+		t.Errorf("events %v", events)
+	}
+	close(release)
+	relay.Wait(t.Context())
+}

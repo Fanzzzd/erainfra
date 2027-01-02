@@ -85,6 +85,10 @@ func run(ctx context.Context, args []string) (int, error) {
 		if err != nil {
 			return 2, err
 		}
+		config.LogRelay, err = boolEnv("RC_LOG_RELAY")
+		if err != nil {
+			return 2, err
+		}
 		config.StartBudget, err = startBudgetEnv()
 		if err != nil {
 			return 2, err

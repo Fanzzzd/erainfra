@@ -73,6 +73,10 @@ type Config struct {
 	// from GitHub only what the repository's seed in the cache service lacks.
 	// It needs the cache service, which holds the seeds.
 	GitMirror bool
+	// LogRelay makes every guest upload its job's step logs to GitHub in
+	// parallel (RC_LOG_RELAY). It needs CacheServiceURL, because it works in
+	// the guest's cache redirect.
+	LogRelay bool
 	// HugePages controls 2 MiB hugepage backing for Firecracker guest RAM
 	// (RC_HUGEPAGES / ERAINFRA_HUGEPAGES): "" or "auto" (default), "2m", or
 	// "off".
@@ -184,6 +188,9 @@ func (c Config) Validate() error {
 	}
 	if c.GitMirror && c.CacheServiceURL == "" {
 		return errors.New("RC_GIT_MIRROR needs RC_CACHE_SERVICE_URL: the cache service holds the seeds the mirror starts from")
+	}
+	if c.LogRelay && c.CacheServiceURL == "" {
+		return errors.New("RC_LOG_RELAY needs RC_CACHE_SERVICE_URL: the relay works in the guest's cache redirect")
 	}
 	if _, err := normalizeHugePagesMode(c.HugePages); err != nil {
 		return fmt.Errorf("RC_HUGEPAGES: %w", err)

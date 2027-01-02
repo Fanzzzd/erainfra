@@ -65,6 +65,10 @@ type Spec struct {
 	// configuration the host fills in at claim; false boots the guest a fleet
 	// without it boots.
 	GitMirror bool
+	// LogRelay makes the guest upload the job's step logs to GitHub in
+	// parallel. It works in the guest's cache redirect, so it needs
+	// CacheServiceURL.
+	LogRelay bool
 	// Egress is the Profile's published egress policy. The zero value is
 	// public egress, which is what a Profile without one means.
 	Egress netpolicy.ProfileEgress

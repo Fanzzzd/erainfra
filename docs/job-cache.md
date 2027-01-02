@@ -106,6 +106,10 @@ The caches of `actions/cache`, `setup-node` and `setup-go` all take this path.
   refusal on any other ref holds for that ref only, because the job there chose the length it
   declared and must not stop the default branch's seed. Details, measurements and limits are in
   [the runbook](runbooks/operate-the-job-cache.md#11-git-checkout-mirror).
+- **Log relay.** With `RC_LOG_RELAY=on`, the interceptor uploads a job's step logs to GitHub in
+  parallel. GitHub's runner uploads them one at a time, three requests each, and reports the job as
+  completed after the last one. Details, measurements and limits are in
+  [the runbook](runbooks/operate-the-job-cache.md#12-log-relay).
 - **Activation.** The cache is off until an operator deploys the service and its bucket and turns
   the interception on, following
   [docs/runbooks/operate-the-job-cache.md](runbooks/operate-the-job-cache.md). Until every

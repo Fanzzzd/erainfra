@@ -322,6 +322,7 @@ func metadataFor(spec executor.Spec) map[string]any {
 					"registry_mirror_url": spec.RegistryMirrorURL,
 					"apt_mirror_url":      spec.AptMirrorURL,
 					"git_mirror":          spec.GitMirror,
+					"log_relay":           spec.LogRelay,
 					"shutdown_on_exit":    true,
 				},
 			},

@@ -22,6 +22,7 @@ import (
 
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/cacheca"
 	"github.com/Fanzzzd/erainfra/apps/runtime/internal/cacheintercept"
+	"github.com/Fanzzzd/erainfra/apps/runtime/internal/logrelay"
 )
 
 // certLifetime is how long the per-guest CA and leaf live. It tracks the guest,
@@ -55,6 +56,10 @@ type Config struct {
 	// has already been installed. When set, Start uses it directly without
 	// minting a second authority or calling InstallTrustAnchor again.
 	Authority *cacheca.Authority
+	// LogRelay uploads the runner's step logs in parallel (package logrelay).
+	LogRelay bool
+	// Logf writes one line to the guest journal. Nil discards.
+	Logf func(format string, args ...any)
 	// ListenAddr is where the interceptor's TLS listener binds. Defaults to
 	// 127.0.0.1:0, an ephemeral loopback port.
 	ListenAddr string
@@ -65,6 +70,7 @@ type Interceptor struct {
 	server   *http.Server
 	listener net.Listener
 	errc     chan error
+	logs     *logrelay.Relay // nil without Config.LogRelay
 }
 
 // Addr is the address the interceptor listens on. A redirect points the cache
@@ -107,14 +113,29 @@ func Start(cfg Config) (*Interceptor, error) {
 		}
 	}
 
+	githubTransport := transportOrDefault(cfg.GitHubTransport)
+	var logs *logrelay.Relay
+	if cfg.LogRelay {
+		logs, err = logrelay.New(logrelay.Config{
+			Results:          github,
+			ResultsTransport: githubTransport,
+			BlobTransport:    transportOrDefault(nil),
+			Logf:             cfg.Logf,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("guestcache: %w", err)
+		}
+	}
+
 	token := cfg.RunnerToken
 	ic, err := cacheintercept.New(cacheintercept.Config{
 		Authority:       authority,
 		GitHub:          github,
-		GitHubTransport: transportOrDefault(cfg.GitHubTransport),
+		GitHubTransport: githubTransport,
 		Cache:           cache,
 		CacheTransport:  transportOrDefault(cfg.CacheTransport),
 		Bearer:          func(*http.Request) (string, error) { return token, nil },
+		Logs:            logs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("guestcache: build interceptor: %w", err)
@@ -136,7 +157,7 @@ func Start(cfg Config) (*Interceptor, error) {
 		// opens a connection and sends no request should not hold it forever.
 		ReadHeaderTimeout: 30 * time.Second,
 	}
-	interceptor := &Interceptor{server: server, listener: listener, errc: make(chan error, 1)}
+	interceptor := &Interceptor{server: server, listener: listener, logs: logs, errc: make(chan error, 1)}
 	go func() {
 		// The empty cert and key make ServeTLS use TLSConfig.Certificates — the
 		// leaf cacheca minted for CacheHost.
@@ -155,6 +176,14 @@ func (i *Interceptor) Close(ctx context.Context) error {
 		err = errors.Join(err, closeErr)
 	}
 	return err
+}
+
+// FlushLogs returns when every step log the relay accepted has been sent, or
+// when ctx ends. Without a relay there is nothing to wait for.
+func (i *Interceptor) FlushLogs(ctx context.Context) {
+	if i.logs != nil {
+		i.logs.Wait(ctx)
+	}
 }
 
 // Wait returns when the interceptor's server stops, with the reason. A caller

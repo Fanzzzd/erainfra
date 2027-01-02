@@ -52,7 +52,11 @@ type Metadata struct {
 	// GitMirror turns on the git checkout mirror, which keeps its seeds in the
 	// cache service at CacheServiceURL. False leaves the job's git exactly as
 	// it is on a guest without one.
-	GitMirror      bool `json:"git_mirror,omitempty"`
+	GitMirror bool `json:"git_mirror,omitempty"`
+	// LogRelay uploads the job's step logs to GitHub in parallel. It works in
+	// the cache redirect, so it needs CacheServiceURL too. False leaves the
+	// runner's uploads as they are.
+	LogRelay       bool `json:"log_relay,omitempty"`
 	ShutdownOnExit bool `json:"shutdown_on_exit"`
 }
 

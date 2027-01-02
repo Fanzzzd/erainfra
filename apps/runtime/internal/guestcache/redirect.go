@@ -53,6 +53,8 @@ type RedirectConfig struct {
 	// Discover finds the real upstream before the pin hides it. Nil means
 	// DiscoverUpstream.
 	Discover func(ctx context.Context, host string) (*Upstream, error)
+	// LogRelay uploads the runner's step logs in parallel (package logrelay).
+	LogRelay bool
 	// Logf reports why a live redirect was withdrawn. Nil discards.
 	Logf func(format string, args ...any)
 }
@@ -225,6 +227,8 @@ func StartRedirect(ctx context.Context, cfg RedirectConfig) (_ *Redirect, err er
 		GitHubTransport: upstream.Transport(),
 		Authority:       authority,
 		ListenAddr:      cfg.ListenAddr,
+		LogRelay:        cfg.LogRelay,
+		Logf:            logf,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("start interceptor: %w", err)
@@ -270,6 +274,10 @@ func StartRedirect(ctx context.Context, cfg RedirectConfig) (_ *Redirect, err er
 	}()
 	return &Redirect{interceptor: interceptor, stop: stop}, nil
 }
+
+// FlushLogs waits for the step logs the log relay still has to send
+// (Interceptor.FlushLogs). The guest calls it before it resets itself.
+func (r *Redirect) FlushLogs(ctx context.Context) { r.interceptor.FlushLogs(ctx) }
 
 // Stop withdraws the redirect. It is safe to call more than once and from
 // more than one goroutine.
