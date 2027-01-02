@@ -248,3 +248,99 @@ func TestHintPollerCoalescesInFlightRunRunnersAcrossTicks(t *testing.T) {
 		t.Fatalf("pushed %d facts, want 2", len(pushed))
 	}
 }
+
+// gatedRuns holds the run's job list back until the run itself has been read.
+type gatedRuns struct {
+	assignedRuns
+	read     chan struct{}
+	readOnce *sync.Once
+}
+
+func (g gatedRuns) WorkflowRun(ctx context.Context, repository string, runID int64) (githubapi.WorkflowRun, error) {
+	g.readOnce.Do(func() { close(g.read) })
+	return g.assignedRuns.WorkflowRun(ctx, repository, runID)
+}
+
+func (g gatedRuns) RunRunners(ctx context.Context, repository string, runID int64) ([]string, error) {
+	select {
+	case <-g.read:
+		return g.assignedRuns.RunRunners(ctx, repository, runID)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// The run is read while GitHub is still being asked for its runners, and a
+// runner GitHub does not confirm gets no facts from that reading.
+func TestHintLookupsOverlapAndOnlyConfirmedRunnersGetFacts(t *testing.T) {
+	cache := &hintingCache{hints: []cachefacts.Hint{
+		{Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+		{Runner: "erainfra-4vcpu-ubuntu-2404-liar", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+	}}
+	runs := gatedRuns{
+		assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{7: {"erainfra-4vcpu-ubuntu-2404-a"}}},
+		read:         make(chan struct{}), readOnce: &sync.Once{},
+	}
+	scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
+		WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scaler.hintPoll = 5 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
+	scaler.publishing.Wait()
+	if pushed := cache.facts(); len(pushed) != 1 || pushed[0].Runner != "erainfra-4vcpu-ubuntu-2404-a" {
+		t.Fatalf("pushed %#v, want the facts of erainfra-4vcpu-ubuntu-2404-a once", pushed)
+	}
+}
+
+// lateRuns lists no runner for a run until it has been asked misses times.
+type lateRuns struct {
+	assignedRuns
+	misses int64
+	asked  *atomic.Int64
+}
+
+func (l lateRuns) RunRunners(ctx context.Context, repository string, runID int64) ([]string, error) {
+	if l.asked.Add(1) <= l.misses {
+		return nil, nil
+	}
+	return l.assignedRuns.RunRunners(ctx, repository, runID)
+}
+
+// A runner GitHub lists a moment late is found on the next polls, and one it
+// never lists is not asked about on every poll.
+func TestAnUnconfirmedHintIsCheckedAgainSoonButNotForever(t *testing.T) {
+	for name, tc := range map[string]struct{ misses, asked, pushed int64 }{
+		"listed late":  {misses: hintQuickRetries, asked: hintQuickRetries + 1, pushed: 1},
+		"never listed": {misses: 1000, asked: hintQuickRetries + 1, pushed: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cache := &hintingCache{hints: []cachefacts.Hint{{
+				Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1,
+			}}}
+			runs := lateRuns{
+				assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{7: {"erainfra-4vcpu-ubuntu-2404-a"}}},
+				misses:       tc.misses, asked: &atomic.Int64{},
+			}
+			scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
+				WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
+			if err != nil {
+				t.Fatal(err)
+			}
+			scaler.hintPoll = 5 * time.Millisecond
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
+			scaler.publishing.Wait()
+			if got := runs.asked.Load(); got != tc.asked {
+				t.Errorf("asked GitHub %d times, want %d", got, tc.asked)
+			}
+			if got := int64(len(cache.facts())); got != tc.pushed {
+				t.Errorf("pushed facts %d times, want %d", got, tc.pushed)
+			}
+		})
+	}
+}

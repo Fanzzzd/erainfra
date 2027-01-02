@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -47,10 +49,29 @@ var (
 // JobStarted still publishes the same facts afterwards, as the fallback.
 const (
 	defaultHintPoll = time.Second
-	// hintRetry is how soon a hint GitHub did not confirm is checked again.
-	// GitHub can list the job a moment after the runner starts it.
-	hintRetry = 5 * time.Second
+	// GitHub can list the job a moment after the runner starts it, and the job's
+	// checkout waits for its facts. So a hint GitHub did not confirm is checked
+	// again on each of the next hintQuickRetries polls, and every hintRetry after
+	// that.
+	hintQuickRetries = 3
+	hintRetry        = 5 * time.Second
 )
+
+// hintCheck is what the poller remembers about one runner's hint.
+type hintCheck struct {
+	last time.Time
+	// count is how many checks have started.
+	count int
+	// busy is true from a check's start until its facts are pushed or it fails.
+	busy atomic.Bool
+}
+
+func (c *hintCheck) due(now time.Time) bool {
+	if c.busy.Load() {
+		return false
+	}
+	return c.count <= hintQuickRetries || now.Sub(c.last) >= hintRetry
+}
 
 // RunHintPoller polls the cache service for the hints of runners named with
 // runnerPrefix until ctx ends. It returns at once when the Scaler has no cache
@@ -68,7 +89,7 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 	if poll <= 0 {
 		poll = defaultHintPoll
 	}
-	tried := map[string]time.Time{}
+	checks := map[string]*hintCheck{}
 	var flight singleflight.Group
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
@@ -80,10 +101,16 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 		now := time.Now()
 		var groups map[runRunnersKey][]cachefacts.Hint
 		for _, hint := range hints {
-			if last, seen := tried[hint.Runner]; seen && now.Sub(last) < hintRetry {
+			check := checks[hint.Runner]
+			if check == nil {
+				check = &hintCheck{}
+				checks[hint.Runner] = check
+			}
+			if !check.due(now) {
 				continue
 			}
-			tried[hint.Runner] = now
+			check.last = now
+			check.count++
 			owner, name, found := strings.Cut(hint.Repository, "/")
 			if !found || owner == "" || name == "" || hint.RunID <= 0 {
 				continue
@@ -92,18 +119,26 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 				groups = make(map[runRunnersKey][]cachefacts.Hint)
 			}
 			key := runRunnersKey{repo: strings.ToLower(hint.Repository), runID: hint.RunID}
+			check.busy.Store(true)
 			groups[key] = append(groups[key], hint)
 		}
 		for key, grouped := range groups {
+			started := make([]*hintCheck, 0, len(grouped))
+			for _, hint := range grouped {
+				started = append(started, checks[hint.Runner])
+			}
 			s.publishing.Add(1)
-			go func(key runRunnersKey, grouped []cachefacts.Hint) {
+			go func() {
 				defer s.publishing.Done()
 				s.resolveHintGroup(ctx, lister, &flight, key, grouped)
-			}(key, grouped)
+				for _, check := range started {
+					check.busy.Store(false)
+				}
+			}()
 		}
-		for runner, last := range tried {
-			if now.Sub(last) > 15*time.Minute {
-				delete(tried, runner)
+		for runner, check := range checks {
+			if now.Sub(check.last) > 15*time.Minute {
+				delete(checks, runner)
 			}
 		}
 		select {
@@ -123,6 +158,8 @@ func (k runRunnersKey) flightKey() string {
 	return k.repo + "\x00" + strconv.FormatInt(k.runID, 10)
 }
 
+// resolveHintGroup checks the hints of one run with GitHub and publishes the
+// facts of every runner GitHub confirms. It returns when they are pushed.
 func (s *Scaler) resolveHintGroup(
 	ctx context.Context,
 	lister RunRunners,
@@ -133,6 +170,7 @@ func (s *Scaler) resolveHintGroup(
 	if len(hints) == 0 {
 		return
 	}
+	s.readAhead(ctx, hints[0])
 	// Coalesce concurrent RunRunners lookups for the same (repository, runID)
 	// across overlapping poll ticks without caching completed results, so a
 	// runner GitHub assigns later is still picked up on retry.
@@ -170,23 +208,40 @@ func (s *Scaler) resolveHintGroup(
 		}
 		confirmed = append(confirmed, hint)
 	}
-	if len(confirmed) == 1 {
-		owner, name, _ := strings.Cut(confirmed[0].Repository, "/")
-		s.publishEarlyFacts(ctx, scaleset.JobMessageBase{
-			OwnerName: owner, RepositoryName: name, WorkflowRunID: confirmed[0].RunID,
-		}, confirmed[0].Runner)
-		return
-	}
+	var publishing sync.WaitGroup
 	for _, hint := range confirmed {
-		owner, name, _ := strings.Cut(hint.Repository, "/")
-		s.publishing.Add(1)
-		go func(hint cachefacts.Hint, owner, name string) {
-			defer s.publishing.Done()
-			s.publishEarlyFacts(ctx, scaleset.JobMessageBase{
-				OwnerName: owner, RepositoryName: name, WorkflowRunID: hint.RunID,
-			}, hint.Runner)
-		}(hint, owner, name)
+		publishing.Go(func() {
+			s.publishEarlyFacts(ctx, hintedJob(hint), hint.Runner)
+		})
 	}
+	publishing.Wait()
+}
+
+func hintedJob(hint cachefacts.Hint) scaleset.JobMessageBase {
+	owner, name, _ := strings.Cut(hint.Repository, "/")
+	return scaleset.JobMessageBase{OwnerName: owner, RepositoryName: name, WorkflowRunID: hint.RunID}
+}
+
+// readAhead starts the lookups behind a run's facts while GitHub is still being
+// asked which runners the run has. publishEarlyFacts makes the same lookups once
+// a runner is confirmed, and *githubapi.Client joins a lookup in flight and
+// remembers its answer. So the facts wait for two GitHub round trips instead of
+// four, and a confirmed run costs no more requests. readAhead publishes nothing
+// and its result is dropped: only a confirmed runner gets facts.
+func (s *Scaler) readAhead(ctx context.Context, hint cachefacts.Hint) {
+	lookup, cancel := context.WithTimeout(ctx, s.cacheScopeBudget)
+	var reading sync.WaitGroup
+	reading.Go(func() { _, _ = s.runs.DefaultBranch(lookup, hint.Repository) })
+	reading.Go(func() {
+		started := scaleset.JobStarted{JobMessageBase: hintedJob(hint)}
+		if run, err := workflowRunOf(lookup, s.runs, &started); err == nil {
+			_, _ = cacheFactsFromRun(lookup, s.runs, &started, run)
+		}
+	})
+	s.publishing.Go(func() {
+		reading.Wait()
+		cancel()
+	})
 }
 
 // publishEarlyFacts publishes one runner's facts from its run. Facts it cannot

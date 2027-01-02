@@ -734,6 +734,11 @@ logs `published cache facts early`. The hint chooses which GitHub record to read
 what binds the runner to the run. `JobStarted` publishes the same facts again afterwards, as the
 fallback.
 
+The controller reads the run, its ref and the default branch while the job list is still on its way,
+so the facts wait for two GitHub round trips, not four. It uses what it read only for a runner the
+job list confirms. GitHub can list a runner a moment late. The controller then asks again on each of
+the next three polls, and every five seconds after that.
+
 A request that still arrives before its facts waits up to `ERAINFRA_CACHE_FACTS_WAIT` (45s) on the
 service and is answered as soon as the push lands. The service log says
 `request waited for job facts` with the time held. A request still without facts when the wait ends
