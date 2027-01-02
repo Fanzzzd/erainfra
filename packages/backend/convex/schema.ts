@@ -384,7 +384,10 @@ export default defineSchema({
     // of scanning every measured one. Not staged: settled Attempts are deleted 30 days after they
     // finish (reconcile.ts), so the backfill is one table of a month's jobs and fits inside the
     // push, where a staged index would leave the query unusable until a second deploy.
-    .index("by_repo_finishedAt", ["repo", "finishedAt"]),
+    .index("by_repo_finishedAt", ["repo", "finishedAt"])
+    // The operator API's repository filter, newest first (operatorApi.ts). by_repo_finishedAt
+    // cannot serve it: it orders by finish time. Not staged, for the same reason.
+    .index("by_repo", ["repo"]),
 
   // Per-15-minute Attempt creation counts maintained on insert (attemptCounts.ts).
   // `attempts.runsToday` sums these rows instead of scanning every Attempt created

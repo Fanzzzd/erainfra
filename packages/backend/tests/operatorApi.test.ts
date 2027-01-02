@@ -373,6 +373,31 @@ describe("operator API reads", () => {
     expect(await repos(`since=${new Date(T0 - 2_000).toISOString()}`)).toHaveLength(3);
   });
 
+  it("reads a repository's Attempts without the other repositories' newer ones", async () => {
+    vi.setSystemTime(T0 - 60_000);
+    const { t } = await harness();
+    await seedAttempt(t, T0 - 50_000, { repo: "web", owner: "acme" });
+    await seedAttempt(t, T0 - 40_000, { repo: "web", owner: "other" });
+    await seedAttempt(t, T0 - 30_000, { repo: "web", owner: "acme" });
+    for (let index = 0; index < 20; index += 1) {
+      await seedAttempt(t, T0 + index, { repo: "busy", owner: "acme" });
+    }
+    // Convex ends a page at 16 MiB read, found or not; a small read budget stands in for that.
+    const page = async (repo: string, since?: number) => {
+      const result = await t.query(internal.operatorApi.attempts, {
+        repo,
+        since,
+        paginationOpts: { numItems: 10, cursor: null, maximumRowsRead: 5 },
+      });
+      expect(result.isDone).toBe(true);
+      return result.page.map((attempt) => attempt.createdAt);
+    };
+    expect(await page("acme/web")).toEqual([T0 - 30_000, T0 - 50_000]);
+    expect(await page("web")).toEqual([T0 - 30_000, T0 - 40_000, T0 - 50_000]);
+    expect(await page("acme/web", T0 - 35_000)).toEqual([T0 - 30_000]);
+    expect(await page("acme/none")).toEqual([]);
+  });
+
   it("refuses malformed filters and a cursor from nowhere with 400", async () => {
     const { t, token } = await fleet();
     await seedAttempt(t, T0);
