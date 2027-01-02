@@ -70,15 +70,18 @@ type hintCheck struct {
 	unlisted bool
 }
 
-// start reports whether the hint is due for a check at now, and starts it if so.
-func (c *hintCheck) start(now time.Time) bool {
+// start reports whether a hint is due for a check, and starts it if so. asked is
+// when the poll that returned the hint began. A hint listed before the latest
+// check ended says nothing about what that check achieved, however late the list
+// arrives.
+func (c *hintCheck) start(asked time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	quick := c.count == 0 || c.unlisted && c.count <= hintQuickRetries
-	if c.busy || !quick && now.Sub(c.last) < hintRetry {
+	if c.busy || !quick && asked.Sub(c.last) < hintRetry {
 		return false
 	}
-	c.last, c.busy, c.unlisted = now, true, false
+	c.last, c.busy, c.unlisted = asked, true, false
 	c.count++
 	return true
 }
@@ -122,11 +125,11 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	for {
+		asked := time.Now()
 		hints, err := source.PendingHints(ctx, []string{runnerPrefix})
 		if err != nil && ctx.Err() == nil {
 			s.logger.Debug("could not list job hints", "error", err)
 		}
-		now := time.Now()
 		var groups map[runRunnersKey][]checkedHint
 		for _, hint := range hints {
 			owner, name, found := strings.Cut(hint.Repository, "/")
@@ -138,7 +141,7 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 				check = &hintCheck{}
 				checks[hint.Runner] = check
 			}
-			if !check.start(now) {
+			if !check.start(asked) {
 				continue
 			}
 			if groups == nil {
@@ -153,7 +156,7 @@ func (s *Scaler) RunHintPoller(ctx context.Context, runnerPrefix string) {
 			})
 		}
 		for runner, check := range checks {
-			if check.stale(now) {
+			if check.stale(asked) {
 				delete(checks, runner)
 			}
 		}
@@ -238,9 +241,10 @@ func hintedJob(hint cachefacts.Hint) scaleset.JobMessageBase {
 // readAhead starts the lookups behind a run's facts while GitHub is still being
 // asked which runners the run has. publishEarlyFacts makes the same lookups once
 // a runner is confirmed, and *githubapi.Client joins a lookup in flight and
-// remembers its answer. So the facts of a branch push wait for two GitHub round
-// trips instead of four, and cost no more requests unless one fails. readAhead publishes nothing
-// and its result is dropped: only a confirmed runner gets facts.
+// remembers its answer. So the facts of a branch push usually wait for two GitHub
+// round trips instead of four, and cost no more requests unless one fails.
+// readAhead publishes nothing and its result is dropped: only a confirmed runner
+// gets facts.
 func (s *Scaler) readAhead(ctx context.Context, hint cachefacts.Hint) {
 	lookup, cancel := context.WithTimeout(ctx, s.cacheScopeBudget)
 	var reading sync.WaitGroup

@@ -373,6 +373,9 @@ func TestHintChecksAreRepeatedOnlyForAnUnlistedRunner(t *testing.T) {
 	}
 	pushed.end(false)
 	unlisted.end(true)
+	if pushed.start(now.Add(-time.Millisecond)) {
+		t.Error("a list from before the push started another check")
+	}
 	now = time.Now()
 	if pushed.start(now) {
 		t.Error("a hint was checked again right after its push")
