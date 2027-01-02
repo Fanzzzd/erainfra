@@ -24,10 +24,10 @@ func TestSettledHistoryDoesNotStopNewCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	// One rewrite writes the full journal. An append per key would fsync ten thousand times.
-	j.records[bindingKey] = record{Key: bindingKey, ID: url + "|node-a", Outcome: "success"}
+	j.records[bindingKey] = record{Key: bindingKey, ID: url + "|node-a", Outcome: outcomeSuccess}
 	for i := 0; len(j.records) < maxJournalKeys; i++ {
 		key := fmt.Sprintf("node-a:dep%05d:deploy:node-a", i)
-		j.records[key] = record{Key: key, ID: fmt.Sprintf("cmd%05d", i), Outcome: "success"}
+		j.records[key] = record{Key: key, ID: fmt.Sprintf("cmd%05d", i), Outcome: outcomeSuccess}
 	}
 	if err = j.rewrite(); err != nil {
 		t.Fatal(err)
@@ -38,6 +38,9 @@ func TestSettledHistoryDoesNotStopNewCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = next.Close() }()
+	if !next.journal.full() {
+		t.Fatalf("the reopened journal is not full: %d of %d records", len(next.journal.records), maxJournalKeys)
+	}
 	for i := 0; i < 3; i++ { // three polls: the same command is retried, nothing else runs
 		_, err = next.Step(context.Background())
 	}
