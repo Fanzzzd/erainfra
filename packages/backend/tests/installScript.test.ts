@@ -27,7 +27,7 @@ import path from "node:path";
  * The suite spawns bash and reads the filesystem, so it needs the real Node
  * runtime rather than the edge-runtime default the convex-test suites use.
  */
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import {
   AGENT_RELEASE,
@@ -1067,8 +1067,22 @@ done
 exec "$@"
 `;
 
+  // The fake clock hides a wait that would be too long for a real install. So no Node test may wait
+  // anywhere but after a restart, and then for one second.
+  const nodeSandboxes: Sandbox[] = [];
+  afterEach(() => {
+    for (const sandbox of nodeSandboxes.splice(0)) {
+      const events = readLog(path.join(sandbox.root, "service.log"))
+        .split("\n")
+        .filter((line) => line === "restart erainfra-node" || line.startsWith("sleep "));
+      const restarts = events.filter((line) => line === "restart erainfra-node");
+      expect(events).toEqual(restarts.flatMap((restart) => [restart, "sleep 1"]));
+    }
+  });
+
   function nodeSandbox() {
     const sandbox = createSandbox(CURRENT);
+    nodeSandboxes.push(sandbox);
     grantRoot(sandbox);
     const bin = path.join(sandbox.root, "bin");
     const units = path.join(sandbox.root, "units");
@@ -1142,8 +1156,6 @@ exec "$@"
       "sleep 1",
       "is-active --quiet erainfra-node",
     ]);
-    // It is the only wait of the whole install.
-    expect(box.serviceLog().filter((line) => line.startsWith("sleep "))).toEqual(["sleep 1"]);
     expect(readFileSync(box.installedAgent, "utf8")).toBe(FAKE_AGENT);
     expect(statSync(box.installedAgent).mode & 0o777).toBe(0o755);
     expect(unit).toMatch(/^Environment=ERAINFRA_CONVEX_SITE=https:\/\/example\.convex\.site$/m);
