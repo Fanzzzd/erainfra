@@ -106,13 +106,17 @@ still_alive() {
   case "$1" in
     -*)
       kill -0 "$1" 2>/dev/null || return 1
-      states="$(ps -A -o pgid=,state= 2>/dev/null | awk -v g="${1#-}" '$1 == g { print $2 }')"
+      # One letter per member. A `case` reads them, not `printf | grep -q`: grep
+      # exits at its first match, printf then dies of SIGPIPE on a later line,
+      # and under pipefail that reported a live group as dead and skipped KILL.
+      states="$(ps -A -o pgid=,state= 2>/dev/null |
+        awk -v g="${1#-}" '$1 == g { printf "%s", ($2 == "" ? "?" : substr($2, 1, 1)) }')" || return 0
       # If ps cannot say, fail safe and call it alive: the poll is bounded
       # anyway, and the alternative would skip the escalation.
-      if [ -z "$states" ]; then
-        return 0
-      fi
-      printf '%s\n' "$states" | grep -qv '^Z'
+      case "$states" in
+        '' | *[!Z]*) return 0 ;;
+      esac
+      return 1
       ;;
     *)
       kill -0 "$1" 2>/dev/null || return 1
@@ -405,7 +409,9 @@ preflight() {
   local vm_names
   vm_names="$("$TART" list --quiet 2>/dev/null || true)"
 
-  if printf '%s\n' "$vm_names" | grep -qxF "$VM_NAME"; then
+  # Here-strings, because a pipe into `grep -q` fails under pipefail when grep
+  # matches before printf has written every line.
+  if grep -qxF -- "$VM_NAME" <<<"$vm_names"; then
     die "A Tart VM named $VM_NAME already exists. Delete it with: $TART delete $VM_NAME"
   fi
 
@@ -416,7 +422,7 @@ preflight() {
     die "$running Tart VMs are already running; the configured allowance is $MAX_CONCURRENT_VMS."
   fi
 
-  if ! printf '%s\n' "$vm_names" | grep -qxF "$IMAGE"; then
+  if ! grep -qxF -- "$IMAGE" <<<"$vm_names"; then
     log "Base image $IMAGE is not in the local Tart cache; it will be pulled now (tens of GB). Pre-pull it with: $TART pull $IMAGE"
     # ghcr.io/v2/ answers 401 to an anonymous request, which still proves it is
     # reachable, so this deliberately does not use curl --fail.
