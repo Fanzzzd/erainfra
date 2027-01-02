@@ -288,27 +288,29 @@ func (g gatedRuns) RunRunners(ctx context.Context, repository string, runID int6
 // The run is read while GitHub is still being asked for its runners, and a
 // runner GitHub does not confirm gets no facts from that reading.
 func TestHintLookupsOverlapAndOnlyConfirmedRunnersGetFacts(t *testing.T) {
-	cache := &hintingCache{hints: []cachefacts.Hint{
-		{Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
-		{Runner: "erainfra-4vcpu-ubuntu-2404-liar", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
-	}}
-	runs := gatedRuns{
-		assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{7: {"erainfra-4vcpu-ubuntu-2404-a"}}},
-		run:          newSignal(), runners: newSignal(),
-	}
-	scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
-		WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
-	if err != nil {
-		t.Fatal(err)
-	}
-	scaler.hintPoll = 5 * time.Millisecond
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
-	scaler.publishing.Wait()
-	if pushed := cache.facts(); len(pushed) != 1 || pushed[0].Runner != "erainfra-4vcpu-ubuntu-2404-a" {
-		t.Fatalf("pushed %#v, want the facts of erainfra-4vcpu-ubuntu-2404-a once", pushed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cache := &hintingCache{hints: []cachefacts.Hint{
+			{Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+			{Runner: "erainfra-4vcpu-ubuntu-2404-liar", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+		}}
+		runs := gatedRuns{
+			assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{7: {"erainfra-4vcpu-ubuntu-2404-a"}}},
+			run:          newSignal(), runners: newSignal(),
+		}
+		scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
+			WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		scaler.hintPoll = 5 * time.Millisecond
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
+		scaler.publishing.Wait()
+		if pushed := cache.facts(); len(pushed) != 1 || pushed[0].Runner != "erainfra-4vcpu-ubuntu-2404-a" {
+			t.Fatalf("pushed %#v, want the facts of erainfra-4vcpu-ubuntu-2404-a once", pushed)
+		}
+	})
 }
 
 // countingRuns counts the lookups behind a run's facts. Unlike *githubapi.Client
@@ -331,31 +333,33 @@ func (c countingRuns) DefaultBranch(ctx context.Context, repository string) (str
 // Reading ahead costs a confirmed runner no second lookup, and two runners of one
 // run share one.
 func TestConfirmedRunnersUseWhatWasReadAhead(t *testing.T) {
-	cache := &hintingCache{hints: []cachefacts.Hint{
-		{Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
-		{Runner: "erainfra-4vcpu-ubuntu-2404-b", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
-	}}
-	runs := countingRuns{
-		assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{
-			7: {"erainfra-4vcpu-ubuntu-2404-a", "erainfra-4vcpu-ubuntu-2404-b"},
-		}},
-		run: &atomic.Int64{}, branch: &atomic.Int64{},
-	}
-	scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
-		WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
-	scaler.publishing.Wait()
-	if pushed := cache.facts(); len(pushed) != 2 || pushed[0].Runner == pushed[1].Runner {
-		t.Errorf("pushed %#v, want the facts of both runners", pushed)
-	}
-	if run, branch := runs.run.Load(), runs.branch.Load(); run != 1 || branch != 1 {
-		t.Errorf("read the run %d times and the default branch %d times, want once each", run, branch)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cache := &hintingCache{hints: []cachefacts.Hint{
+			{Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+			{Runner: "erainfra-4vcpu-ubuntu-2404-b", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+		}}
+		runs := countingRuns{
+			assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{
+				7: {"erainfra-4vcpu-ubuntu-2404-a", "erainfra-4vcpu-ubuntu-2404-b"},
+			}},
+			run: &atomic.Int64{}, branch: &atomic.Int64{},
+		}
+		scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
+			WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
+		scaler.publishing.Wait()
+		if pushed := cache.facts(); len(pushed) != 2 || pushed[0].Runner == pushed[1].Runner {
+			t.Errorf("pushed %#v, want the facts of both runners", pushed)
+		}
+		if run, branch := runs.run.Load(), runs.branch.Load(); run != 1 || branch != 1 {
+			t.Errorf("read the run %d times and the default branch %d times, want once each", run, branch)
+		}
+	})
 }
 
 // lateRuns lists no runner for a run until it has been asked misses times.
