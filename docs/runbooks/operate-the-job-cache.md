@@ -738,8 +738,8 @@ The controller reads the run, its ref and the default branch while the job list 
 so the facts of a branch push usually wait for two GitHub round trips, not four. A tag push waits for
 three. A run with more than 100 jobs has more pages to list and can take longer.
 The controller uses what it read only for a runner the job list confirms. GitHub can list a runner a
-moment late. The controller then asks again on the next polls, up to three times, and every five
-seconds after that.
+moment late. The controller then asks again on the next polls, up to three times, and after that on
+the first poll at least five seconds after the last answer.
 
 A request that still arrives before its facts waits up to `ERAINFRA_CACHE_FACTS_WAIT` (45s) on the
 service and is answered as soon as the push lands. The service log says

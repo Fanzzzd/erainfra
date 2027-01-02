@@ -189,7 +189,7 @@ func (s *Scaler) resolveHintGroup(
 	if len(hints) == 0 {
 		return
 	}
-	s.readAhead(ctx, hints[0].Hint)
+	read := s.readRunFacts(ctx, hints[0].Hint)
 	// Coalesce concurrent RunRunners lookups for the same (repository, runID)
 	// across overlapping poll ticks without caching completed results, so a
 	// runner GitHub assigns later is still picked up on retry.
@@ -228,59 +228,71 @@ func (s *Scaler) resolveHintGroup(
 		}
 		s.publishing.Go(func() {
 			defer hint.check.end(false)
-			s.publishEarlyFacts(ctx, hintedJob(hint.Hint), hint.Runner)
+			s.publishEarlyFacts(ctx, hint.Hint, read)
 		})
 	}
 }
 
-func hintedJob(hint cachefacts.Hint) scaleset.JobMessageBase {
+// readRunFacts starts the lookups behind a run's facts while GitHub is still being
+// asked which runners the run has, and returns a function that waits for their
+// result. So the facts of a branch push usually wait for two GitHub round trips
+// instead of four. It publishes nothing: only a confirmed runner gets the facts,
+// which name no runner until then.
+func (s *Scaler) readRunFacts(ctx context.Context, hint cachefacts.Hint) func() (cachefacts.Facts, error) {
+	lookup, cancel := context.WithTimeout(ctx, s.cacheScopeBudget)
+	runs := defaultBranchOnce{WorkflowRuns: s.runs, read: sync.OnceValues(func() (string, error) {
+		return s.runs.DefaultBranch(lookup, hint.Repository)
+	})}
 	owner, name, _ := strings.Cut(hint.Repository, "/")
-	return scaleset.JobMessageBase{OwnerName: owner, RepositoryName: name, WorkflowRunID: hint.RunID}
-}
-
-// readAhead starts the lookups behind a run's facts while GitHub is still being
-// asked which runners the run has. publishEarlyFacts makes the same lookups once
-// a runner is confirmed, and *githubapi.Client joins a lookup in flight and
-// remembers its answer. So the facts of a branch push usually wait for two GitHub
-// round trips instead of four, and cost no more requests unless one fails.
-// readAhead publishes nothing and its result is dropped: only a confirmed runner
-// gets facts.
-func (s *Scaler) readAhead(ctx context.Context, hint cachefacts.Hint) {
-	lookup, cancel := context.WithTimeout(ctx, s.cacheScopeBudget)
-	var reading sync.WaitGroup
-	reading.Go(func() { _, _ = s.runs.DefaultBranch(lookup, hint.Repository) })
-	reading.Go(func() {
-		started := scaleset.JobStarted{JobMessageBase: hintedJob(hint)}
-		if run, err := workflowRunOf(lookup, s.runs, &started); err == nil {
-			_, _ = cacheFactsFromRun(lookup, s.runs, &started, run)
-		}
-	})
+	started := scaleset.JobStarted{JobMessageBase: scaleset.JobMessageBase{
+		OwnerName: owner, RepositoryName: name, WorkflowRunID: hint.RunID,
+	}}
+	var (
+		facts cachefacts.Facts
+		err   error
+	)
+	done := make(chan struct{})
 	s.publishing.Go(func() {
-		reading.Wait()
-		cancel()
+		defer cancel()
+		var ahead sync.WaitGroup
+		ahead.Go(func() { _, _ = runs.read() })
+		var run githubapi.WorkflowRun
+		if run, err = workflowRunOf(lookup, s.runs, &started); err == nil {
+			facts, err = cacheFactsFromRun(lookup, runs, &started, run)
+		}
+		close(done)
+		ahead.Wait()
 	})
+	return func() (cachefacts.Facts, error) {
+		<-done
+		return facts, err
+	}
 }
 
-// publishEarlyFacts publishes one runner's facts from its run. Facts it cannot
-// establish are left to JobStarted, which publishes cold facts in that case.
-func (s *Scaler) publishEarlyFacts(ctx context.Context, message scaleset.JobMessageBase, runner string) {
-	started := scaleset.JobStarted{RunnerName: runner, JobMessageBase: message}
-	lookup, cancel := context.WithTimeout(ctx, s.cacheScopeBudget)
-	run, err := workflowRunOf(lookup, s.runs, &started)
-	var facts cachefacts.Facts
-	if err == nil {
-		facts, err = cacheFactsFromRun(lookup, s.runs, &started, run)
-	}
-	cancel()
+// defaultBranchOnce is a WorkflowRuns whose default branch is looked up ahead,
+// one time.
+type defaultBranchOnce struct {
+	WorkflowRuns
+	read func() (string, error)
+}
+
+func (o defaultBranchOnce) DefaultBranch(context.Context, string) (string, error) { return o.read() }
+
+// publishEarlyFacts publishes the facts of one runner GitHub confirmed. Facts
+// read could not establish are left to JobStarted, which publishes cold facts in
+// that case.
+func (s *Scaler) publishEarlyFacts(ctx context.Context, hint cachefacts.Hint, read func() (cachefacts.Facts, error)) {
+	facts, err := read()
 	if err != nil {
 		s.logger.Debug("could not establish early cache facts; JobStarted will publish them",
-			"runner", runner, "workflowRunID", message.WorkflowRunID, "error", err)
+			"runner", hint.Runner, "workflowRunID", hint.RunID, "error", err)
 		return
 	}
+	facts.Runner, facts.Repository = hint.Runner, hint.Repository
 	attempts, err := s.pushCacheFacts(ctx, facts)
 	if err != nil {
 		s.logger.Warn("could not publish early cache facts; JobStarted will publish them",
-			"runner", runner, "attempts", attempts, "error", err)
+			"runner", hint.Runner, "attempts", attempts, "error", err)
 		return
 	}
 	s.logger.Info("published cache facts early",

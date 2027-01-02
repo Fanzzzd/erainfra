@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Fanzzzd/erainfra/apps/controller/internal/cachefacts"
@@ -310,6 +311,53 @@ func TestHintLookupsOverlapAndOnlyConfirmedRunnersGetFacts(t *testing.T) {
 	}
 }
 
+// countingRuns counts the lookups behind a run's facts. Unlike *githubapi.Client
+// it remembers no answer.
+type countingRuns struct {
+	assignedRuns
+	run, branch *atomic.Int64
+}
+
+func (c countingRuns) WorkflowRun(ctx context.Context, repository string, runID int64) (githubapi.WorkflowRun, error) {
+	c.run.Add(1)
+	return c.assignedRuns.WorkflowRun(ctx, repository, runID)
+}
+
+func (c countingRuns) DefaultBranch(ctx context.Context, repository string) (string, error) {
+	c.branch.Add(1)
+	return c.assignedRuns.DefaultBranch(ctx, repository)
+}
+
+// Reading ahead costs a confirmed runner no second lookup, and two runners of one
+// run share one.
+func TestConfirmedRunnersUseWhatWasReadAhead(t *testing.T) {
+	cache := &hintingCache{hints: []cachefacts.Hint{
+		{Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+		{Runner: "erainfra-4vcpu-ubuntu-2404-b", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1},
+	}}
+	runs := countingRuns{
+		assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{
+			7: {"erainfra-4vcpu-ubuntu-2404-a", "erainfra-4vcpu-ubuntu-2404-b"},
+		}},
+		run: &atomic.Int64{}, branch: &atomic.Int64{},
+	}
+	scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
+		WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
+	scaler.publishing.Wait()
+	if pushed := cache.facts(); len(pushed) != 2 || pushed[0].Runner == pushed[1].Runner {
+		t.Errorf("pushed %#v, want the facts of both runners", pushed)
+	}
+	if run, branch := runs.run.Load(), runs.branch.Load(); run != 1 || branch != 1 {
+		t.Errorf("read the run %d times and the default branch %d times, want once each", run, branch)
+	}
+}
+
 // lateRuns lists no runner for a run until it has been asked misses times.
 type lateRuns struct {
 	assignedRuns
@@ -332,29 +380,31 @@ func TestAnUnconfirmedHintIsCheckedAgainSoonButNotForever(t *testing.T) {
 		"never listed": {misses: 1000, asked: hintQuickRetries + 1, pushed: 0},
 	} {
 		t.Run(name, func(t *testing.T) {
-			cache := &hintingCache{hints: []cachefacts.Hint{{
-				Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1,
-			}}}
-			runs := lateRuns{
-				assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{7: {"erainfra-4vcpu-ubuntu-2404-a"}}},
-				misses:       tc.misses, asked: &atomic.Int64{},
-			}
-			scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
-				WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
-			if err != nil {
-				t.Fatal(err)
-			}
-			scaler.hintPoll = 5 * time.Millisecond
-			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-			defer cancel()
-			scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
-			scaler.publishing.Wait()
-			if got := runs.asked.Load(); got != tc.asked {
-				t.Errorf("asked GitHub %d times, want %d", got, tc.asked)
-			}
-			if got := int64(len(cache.facts())); got != tc.pushed {
-				t.Errorf("pushed facts %d times, want %d", got, tc.pushed)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				cache := &hintingCache{hints: []cachefacts.Hint{{
+					Runner: "erainfra-4vcpu-ubuntu-2404-a", Repository: "Fanzzzd/erainfra", RunID: 7, RunAttempt: 1,
+				}}}
+				runs := lateRuns{
+					assignedRuns: assignedRuns{fakeRuns: fakeRuns{run: pushRun()}, runners: map[int64][]string{7: {"erainfra-4vcpu-ubuntu-2404-a"}}},
+					misses:       tc.misses, asked: &atomic.Int64{},
+				}
+				scaler, err := NewScaler(validConfig("erainfra-4vcpu-ubuntu-2404", 1), &fakeStore{}, &fakeIssuer{}, names("unused"),
+					WithCachePublisher(cache, nil), WithWorkflowRuns(runs))
+				if err != nil {
+					t.Fatal(err)
+				}
+				scaler.hintPoll = 5 * time.Millisecond
+				ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+				defer cancel()
+				scaler.RunHintPoller(ctx, "erainfra-4vcpu-ubuntu-2404-")
+				scaler.publishing.Wait()
+				if got := runs.asked.Load(); got != tc.asked {
+					t.Errorf("asked GitHub %d times, want %d", got, tc.asked)
+				}
+				if got := int64(len(cache.facts())); got != tc.pushed {
+					t.Errorf("pushed facts %d times, want %d", got, tc.pushed)
+				}
+			})
 		})
 	}
 }
