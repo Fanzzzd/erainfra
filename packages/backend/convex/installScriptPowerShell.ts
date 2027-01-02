@@ -1,6 +1,7 @@
 import type { AgentRelease } from "./agentRelease";
 import { WINDOWS_UPDATE_HEALTH_CHECK } from "./installScriptPowerShellUpdate.ts";
 import { UPDATE_READY_TIMEOUT_SECONDS } from "./updateHealthCheck.ts";
+import { MIN_WORKER_NODE_MAJOR } from "./workerNode.ts";
 
 /**
  * `/install.ps1`: the Windows installer. It installs the Worker role only.
@@ -320,19 +321,24 @@ __WINDOWS_UPDATE_HEALTH_CHECK__
   # already uses for exactly this case; Windows differs only in that the published artifact is a
   # .zip rather than a .tar.gz. Nothing is compiled here and no toolchain is installed.
   $nodeExe = ''
+  # No double quotes in the program: Windows PowerShell 5.1 strips them from a native argument.
   $onPath = Get-Command 'node.exe' -ErrorAction SilentlyContinue
   if (-not $onPath) { $onPath = Get-Command 'node' -ErrorAction SilentlyContinue }
   if ($onPath) {
     $candidate = $onPath.Source
     $major = 0
-    try { $major = [int](& $candidate -p 'Number(process.versions.node.split(".")[0])') } catch { $major = 0 }
-    if ($major -ge 20) { $nodeExe = $candidate }
+    try { $major = [int](& $candidate -p 'parseInt(process.versions.node)') } catch { $major = 0 }
+    # A node.exe with no npm.cmd beside it cannot install the Agent's packages.
+    if ($major -ge __MIN_NODE_MAJOR__ -and
+        (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $candidate) 'npm.cmd'))) {
+      $nodeExe = $candidate
+    }
   }
   $bundledNode = Join-Path (Join-Path $rcHome 'node') 'node.exe'
   if (-not $nodeExe -and (Test-Path -LiteralPath $bundledNode)) {
     $major = 0
-    try { $major = [int](& $bundledNode -p 'Number(process.versions.node.split(".")[0])') } catch { $major = 0 }
-    if ($major -ge 20) { $nodeExe = $bundledNode }
+    try { $major = [int](& $bundledNode -p 'parseInt(process.versions.node)') } catch { $major = 0 }
+    if ($major -ge __MIN_NODE_MAJOR__) { $nodeExe = $bundledNode }
   }
 
   if (-not $nodeExe) {
@@ -841,5 +847,6 @@ export function renderWindowsInstallScript(siteUrl: string, release: AgentReleas
     .replaceAll("__AGENT_REPO__", release.repo)
     .replaceAll("__AGENT_VERSION__", release.version)
     .replaceAll("__AGENT_SHA256__", release.sha256)
-    .replaceAll("__UPDATE_READY_TIMEOUT__", String(UPDATE_READY_TIMEOUT_SECONDS));
+    .replaceAll("__UPDATE_READY_TIMEOUT__", String(UPDATE_READY_TIMEOUT_SECONDS))
+    .replaceAll("__MIN_NODE_MAJOR__", String(MIN_WORKER_NODE_MAJOR));
 }

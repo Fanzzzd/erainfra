@@ -8,6 +8,7 @@ import {
   FIRECRACKER_RUNTIME_UNIT_SHA256,
 } from "./provisionerFirecrackerHost.generated.ts";
 import { UPDATE_READINESS_JS, UPDATE_READY_TIMEOUT_SECONDS } from "./updateHealthCheck.ts";
+import { MIN_WORKER_NODE_MAJOR } from "./workerNode.ts";
 
 const INSTALL_SCRIPT = String.raw`#!/usr/bin/env bash
 set -euo pipefail
@@ -1673,13 +1674,13 @@ NODE_BIN=""
 if command -v node >/dev/null 2>&1; then
   CANDIDATE_NODE=$(command -v node)
   NODE_MAJOR=$("$CANDIDATE_NODE" -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || printf '0')
-  if [ "$NODE_MAJOR" -ge 20 ]; then
+  if [ "$NODE_MAJOR" -ge __MIN_NODE_MAJOR__ ]; then
     NODE_BIN=$CANDIDATE_NODE
   fi
 fi
 if [ -z "$NODE_BIN" ] && [ -x "$RC_HOME/node/bin/node" ]; then
   NODE_MAJOR=$("$RC_HOME/node/bin/node" -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || printf '0')
-  if [ "$NODE_MAJOR" -ge 20 ]; then
+  if [ "$NODE_MAJOR" -ge __MIN_NODE_MAJOR__ ]; then
     NODE_BIN="$RC_HOME/node/bin/node"
   fi
 fi
@@ -2304,6 +2305,7 @@ export function renderInstallScript(siteUrl: string, release: AgentRelease) {
     .replaceAll("__AGENT_SHA256__", release.sha256)
     .replaceAll("__MESH_INSTALL_FUNCTIONS__", MESH_INSTALL_FUNCTIONS)
     .replaceAll("__UPDATE_READY_TIMEOUT__", String(UPDATE_READY_TIMEOUT_SECONDS))
+    .replaceAll("__MIN_NODE_MAJOR__", String(MIN_WORKER_NODE_MAJOR))
     .replaceAll("__UPDATE_READINESS_JS__", () => UPDATE_READINESS_JS)
     .replaceAll("__MESH_DIGESTS__", renderPinnedDigests(release.mesh, "Mesh"))
     .replaceAll("__INFRA_AGENT_DIGESTS__", renderPinnedDigests(release.infraAgent, "Infra Agent"))
