@@ -23,13 +23,14 @@ func TestSettledHistoryDoesNotStopNewCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = j.append("binding", url+"|node-a", "success"); err != nil {
-		t.Fatal(err)
-	}
+	// One rewrite writes the full journal. An append per key would fsync ten thousand times.
+	j.records[bindingKey] = record{Key: bindingKey, ID: url + "|node-a", Outcome: "success"}
 	for i := 0; len(j.records) < maxJournalKeys; i++ {
-		if err = j.append(fmt.Sprintf("node-a:dep%05d:deploy:node-a", i), fmt.Sprintf("cmd%05d", i), "success"); err != nil {
-			t.Fatal(err)
-		}
+		key := fmt.Sprintf("node-a:dep%05d:deploy:node-a", i)
+		j.records[key] = record{Key: key, ID: fmt.Sprintf("cmd%05d", i), Outcome: "success"}
+	}
+	if err = j.rewrite(); err != nil {
+		t.Fatal(err)
 	}
 	_ = j.Close()
 	next, err := New(Config{URL: url, Credential: first.cfg.Credential, StateDir: dir, AllowHTTPForTests: true}, exec)
