@@ -637,6 +637,11 @@ func TestALogInPiecesGoesThroughInOrder(t *testing.T) {
 	}
 	for _, piece := range []string{"a", "b", "c"} {
 		target = runner.sign("s2") // the runner asks again for each piece
+		// A slow signing inside the append would make the runner repeat it, and
+		// blob storage would hold the piece twice.
+		if !strings.HasPrefix(target, github.server.URL) {
+			t.Fatalf("a later piece got %q, not GitHub's URL", target)
+		}
 		if code, _ := runner.do(http.MethodPut, target+"&comp=appendblock", piece, http.Header{}); code != http.StatusCreated {
 			t.Fatalf("append answered %d", code)
 		}

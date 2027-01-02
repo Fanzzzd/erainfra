@@ -1359,7 +1359,8 @@ still sends the job's own log and its other requests one after another, which is
 - If uploads are left when the runner stops, the guest waits up to 15 more seconds for them before it
   resets. It writes the number it gave up on to the journal.
 - If Docker stops during a job, for example because the job restarts it, the redirect is withdrawn at
-  once (§8) and later requests go to GitHub directly. The relay still stores the logs it holds then,
-  at most a few. But GitHub can be told that such a log, or the job, is complete before the log is
-  stored.
+  once (§8) and later requests go to GitHub directly. The relay goes on storing the logs it holds
+  then: usually a few, but up to the 256 logs and 32 MiB above when storage is slow. GitHub can be told that
+  such a log, or the job, is complete before the log is stored. A log still left 15 seconds after the
+  runner stops is lost.
 - If the interceptor itself stops during a job, a log it holds or has given a URL for can be lost.

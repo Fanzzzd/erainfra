@@ -262,17 +262,19 @@ func (l *Relay) serveSign(w http.ResponseWriter, r, forward *http.Request, body 
 	log := &upload{id: id, step: step, signPath: r.URL.Path, signBody: body, header: header}
 	l.mu.Lock()
 	answer, earlier := l.answer, l.byOwner[owner]
-	taken := earlier != nil && earlier.written != nil
+	// The runner asks for a new URL for each piece of a log. Once one piece was
+	// forwarded, GitHub signs the rest: signing inside a blob write would use up
+	// that write's own timeout, and a repeated append stores its piece twice.
+	known := earlier != nil && (earlier.written != nil || earlier.forwarded)
 	full := len(l.logs) >= maxLogs
-	if answer != nil && !full && !taken {
+	if answer != nil && !full && !known {
 		if earlier != nil {
-			// The runner asks for a new URL for each piece of a log.
 			delete(l.logs, earlier.id)
 		}
 		l.logs[id], l.byOwner[owner] = log, log
 	}
 	l.mu.Unlock()
-	if full || taken {
+	if full || known {
 		github.ServeHTTP(w, forward)
 		return
 	}
