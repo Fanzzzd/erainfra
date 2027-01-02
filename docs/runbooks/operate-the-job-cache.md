@@ -1333,10 +1333,10 @@ unset both names and restart the runtime. Guests claimed afterwards forward ever
 Seconds from the end of the job's last command to the moment the runner reports the job complete:
 
 | Round trip to GitHub | Steps in the job | Relay off | Relay on |
-| --- | --- | --- | --- |
-| 240 ms | 15 | 16.0 | 6.1 |
-| 240 ms | 6 | 9.5 | 5.4 |
-| 20 ms | 6 | 1.7 | 1.4 |
+| -------------------- | ---------------- | --------- | -------- |
+| 240 ms               | 15               | 16.0      | 6.1      |
+| 240 ms               | 6                | 9.5       | 5.4      |
+| 20 ms                | 6                | 1.7       | 1.4      |
 
 These are medians of three to six alternating runs on 2027-01-02, with GitHub's runner, short steps
 and a local stand-in for GitHub that delays every answer. They are not production numbers. The runner
@@ -1344,7 +1344,7 @@ still sends the job's own log and its other requests one after another, which is
 
 ### Limits
 
-- The first log of a job is forwarded unchanged, because the relay learns the shape of GitHub's
+- The first log of a job is forwarded while the runner waits, because the relay learns the shape of GitHub's
   answer from it. It forwards every log until it gets an answer it knows.
 - A log over 1 MiB, and a log the runner writes in several pieces because its step runs long, is
   forwarded while the runner waits. The relay holds at most 32 MiB of log content in the guest's

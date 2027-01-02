@@ -445,8 +445,9 @@ func TestAForwardedLogIsNeverTaken(t *testing.T) {
 }
 
 // A log is replaced when the runner asks for its URL again. A write that was
-// under way then is refused, because nothing would wait for it.
-func TestAReplacedLogIsNotTaken(t *testing.T) {
+// under way then is refused, because nothing would wait for it. So is a write
+// that was under way while another write of the log was forwarded.
+func TestAReplacedOrForwardedLogIsNotTaken(t *testing.T) {
 	relay, err := New(Config{
 		Results: &url.URL{Scheme: "https", Host: "results"}, ResultsTransport: http.DefaultTransport, BlobTransport: http.DefaultTransport,
 	})
@@ -458,6 +459,11 @@ func TestAReplacedLogIsNotTaken(t *testing.T) {
 	if first, same := relay.take(old, [32]byte{}); first || same {
 		t.Error("took a log that was replaced")
 	}
+	current.forwarded = true
+	if first, same := relay.take(current, [32]byte{}); first || same {
+		t.Error("took a log that another write forwarded")
+	}
+	current.forwarded = false
 	if first, _ := relay.take(current, [32]byte{}); !first || relay.owed != 1 {
 		t.Errorf("the current log was not taken, owes %d", relay.owed)
 	}
