@@ -532,7 +532,8 @@ describe("right-sizing over stored metrics", () => {
             waiting -= 1;
           }
         };
-        // Counts every read under way: point reads by get, and queries once they are awaited.
+        // Counts the reads made once per Attempt: `get` and `unique`. The range scans before them,
+        // `take` and `collect`, pass through uncounted.
         const watch = <T extends object>(target: T): T =>
           new Proxy(target, {
             get(object, key) {
