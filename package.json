@@ -1,6 +1,6 @@
 {
   "name": "erainfra",
-  "version": "0.2.0-rc.31",
+  "version": "0.2.0-rc.32",
   "private": true,
   "type": "module",
   "scripts": {
@@ -33,7 +33,7 @@
     "typescript": "catalog:"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.19.0"
   },
   "packageManager": "pnpm@12.18.0"
 }

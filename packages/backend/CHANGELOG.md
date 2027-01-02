@@ -1,5 +1,11 @@
 # @erainfra/backend
 
+## 0.2.0-rc.32
+
+### Patch Changes
+
+- [#437](https://github.com/Fanzzzd/erainfra/pull/437) [`947114c`](https://github.com/Fanzzzd/erainfra/commit/947114c8df6487d693601c70be0ed20dd877ab92) Thanks [@Fanzzzd](https://github.com/Fanzzzd)! - An idle Runner kept by `minRunners` now stays until it takes a job, for at most 2 hours. The reconciler used to end it after 45 minutes and record a failed Attempt, "Executor did not become usable within 45 minutes", although its guest was healthy. A guest that sent no network traffic, has no recent resource samples, or runs an image the Profile no longer uses keeps the 45-minute limit.
+
 ## 0.2.0-rc.31
 
 ### Minor Changes
