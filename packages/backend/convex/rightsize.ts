@@ -62,13 +62,14 @@ async function measuredAll(ctx: QueryCtx, windowStart: number) {
     .order("desc")
     .take(MAX_SCANNED_SUMMARIES + 1);
   const summaries = rows.slice(0, MAX_SCANNED_SUMMARIES);
-  const measured: Measured[] = [];
-  for (const summary of summaries) {
-    // A series still growing says nothing yet about the job's peak.
-    if (!summary.final) continue;
-    const attempt = await ctx.db.get(summary.attemptId);
-    if (attempt !== null) measured.push({ summary, attempt });
-  }
+  // Started together: one read at a time waits out a database round trip per Attempt.
+  const pairs = await Promise.all(
+    summaries
+      // A series still growing says nothing yet about the job's peak.
+      .filter((summary) => summary.final)
+      .map(async (summary) => ({ summary, attempt: await ctx.db.get(summary.attemptId) })),
+  );
+  const measured = pairs.filter((pair): pair is Measured => pair.attempt !== null);
   return { measured, scanned: summaries.length, truncated: rows.length > MAX_SCANNED_SUMMARIES };
 }
 
@@ -112,15 +113,19 @@ async function measuredForRepo(ctx: QueryCtx, windowStart: number, wanted: strin
   );
   truncated ||= attempts.length > MAX_SCANNED_SUMMARIES;
   const newest = attempts.slice(0, MAX_SCANNED_SUMMARIES);
-  const measured: Measured[] = [];
-  for (const attempt of newest) {
-    const summary = await ctx.db
-      .query("attemptMetricSummaries")
-      .withIndex("by_attempt", (q) => q.eq("attemptId", attempt._id))
-      .unique();
-    if (summary === null || summary.updatedAt < windowStart || !summary.final) continue;
-    measured.push({ summary, attempt });
-  }
+  const pairs = await Promise.all(
+    newest.map(async (attempt) => ({
+      attempt,
+      summary: await ctx.db
+        .query("attemptMetricSummaries")
+        .withIndex("by_attempt", (q) => q.eq("attemptId", attempt._id))
+        .unique(),
+    })),
+  );
+  const measured = pairs.filter(
+    (pair): pair is Measured =>
+      pair.summary !== null && pair.summary.updatedAt >= windowStart && pair.summary.final,
+  );
   return { measured, scanned: newest.length, truncated };
 }
 

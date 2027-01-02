@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { parseRightsizeQuery } from "../convex/operatorHttp";
-import { MAX_SCANNED_SUMMARIES, windowStartFor } from "../convex/rightsize";
+import { MAX_SCANNED_SUMMARIES, rightsizeReport, windowStartFor } from "../convex/rightsize";
 import {
   MAX_WINDOW_MS,
   MIN_ATTEMPTS,
@@ -514,6 +514,44 @@ describe("right-sizing over stored metrics", () => {
 
     const filtered = await operator.query(api.rightsize.report, { repo: "other" });
     expect(filtered.recommendations.map((entry) => entry.repo)).toEqual(["acme/other"]);
+  });
+
+  it("starts the reads of every Attempt together instead of waiting for each one", async () => {
+    const t = convexTest(schema, modules);
+    await seed(t);
+    const mostAtOnce = (repo?: string) =>
+      t.run(async (ctx) => {
+        let waiting = 0;
+        let most = 0;
+        const counted = async <T>(read: Promise<T>) => {
+          waiting += 1;
+          most = Math.max(most, waiting);
+          try {
+            return await read;
+          } finally {
+            waiting -= 1;
+          }
+        };
+        // Counts every read under way: point reads by get, and queries once they are awaited.
+        const watch = <T extends object>(target: T): T =>
+          new Proxy(target, {
+            get(object, key) {
+              const value = Reflect.get(object, key, object);
+              if (typeof value !== "function") return value;
+              return (...args: unknown[]) => {
+                const result = value.apply(object, args);
+                if (key === "get" || key === "unique") return counted(result);
+                return key === "query" || key === "withIndex" ? watch(result) : result;
+              };
+            },
+          });
+        const report = await rightsizeReport({ ...ctx, db: watch(ctx.db) }, { repo }, T0);
+        expect(report.recommendations[0]).toMatchObject({ repo: "acme/app", attempts: 6 });
+        return most;
+      });
+    // Every series the scan kept, and every finished Attempt of the repository.
+    expect(await mostAtOnce()).toBe(8);
+    expect(await mostAtOnce("acme/app")).toBe(8);
   });
 
   it("reads one repository's runs by its index, past a busier repository's newer ones", async () => {
