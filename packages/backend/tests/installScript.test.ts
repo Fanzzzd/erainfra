@@ -375,16 +375,28 @@ function spawnOptions(sandbox: Sandbox, options: { connect?: boolean; npmFails?:
 }
 
 /**
- * Replaces `sleep` with one that returns at once and records its argument. Returns the recorded
- * waits, so a test can check how long the script would have waited without waiting itself.
+ * Replaces `sleep` with one that returns at once and logs its call next to the service manager's,
+ * and `date +%s` with a clock that only those sleeps advance. Returns the recorded waits, so a
+ * test can check how long the script would have waited without waiting itself.
  */
 function recordSleeps(sandbox: Sandbox) {
-  const log = path.join(sandbox.root, "sleep.log");
+  const bin = path.join(sandbox.root, "bin");
   writeExecutable(
-    path.join(sandbox.root, "bin", "sleep"),
-    `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> '${log}'\n`,
+    path.join(bin, "sleep"),
+    `#!/usr/bin/env bash\nprintf 'sleep %s\\n' "$*" >> "$RC_TEST_SERVICE_LOG"\n`,
   );
-  return () => readLog(log).split("\n").filter(Boolean);
+  writeExecutable(
+    path.join(bin, "date"),
+    `#!/usr/bin/env bash
+[ "$*" = "+%s" ] || exec /bin/date "$@"
+touch "$RC_TEST_SERVICE_LOG"
+awk '$1 == "sleep" { slept += $2 } END { printf "%d\\n", 1800000000 + slept }' "$RC_TEST_SERVICE_LOG"
+`,
+  );
+  return () =>
+    readLog(path.join(sandbox.root, "service.log"))
+      .split("\n")
+      .filter((line) => line.startsWith("sleep "));
 }
 
 function readLog(filePath: string) {
@@ -616,8 +628,8 @@ describe("checksum verification", () => {
 });
 
 describe("rollback", { timeout: 120_000 }, () => {
-  // The wait is the behaviour under test: the script must give the new agent its full 20 seconds
-  // to connect before it rolls back, and must not declare success early.
+  // The wait is the behaviour under test: the script must give the new Action Runner Agent
+  // its full 20 seconds to connect before it rolls back, and must not declare success early.
   it("restores the previous agent when the new one never connects", () => {
     const sandbox = createSandbox(CURRENT);
     publishRelease(sandbox, CURRENT, "new agent");
@@ -629,7 +641,7 @@ describe("rollback", { timeout: 120_000 }, () => {
     const result = run(sandbox, ["--update"], { connect: false });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/rolled back to the previous installation/);
-    expect(waits()).toEqual(Array.from({ length: 20 }, () => "1"));
+    expect(waits()).toEqual(Array.from({ length: 20 }, () => "sleep 1"));
     expect(agentMarker(sandbox)).toBe("// older agent");
     expect(!existsSync(path.join(sandbox.rcHome, "agent.previous"))).toBeTruthy();
     expect(metaField(sandbox, "AGENT_VERSION")).toBe("1.3.0");
@@ -736,6 +748,7 @@ describe("update health check", { timeout: 120_000 }, () => {
 
   it("rolls back an update whose Profile is still preparing at the deadline", () => {
     const sandbox = updateFrom(BEFORE);
+    const waits = recordSleeps(sandbox);
     readinessAfterStart(sandbox, CURRENT.version, [
       fresh(SMALL, "ready"),
       { ...fresh(LARGE, "preparing"), detail: "Checking firecracker and prewarming the image" },
@@ -748,11 +761,13 @@ describe("update health check", { timeout: 120_000 }, () => {
         `Profile ${LARGE} did not report ready within 2 seconds; it last reported preparing: Checking firecracker`,
       ),
     );
+    expect(waits()).toEqual(["sleep 2"]);
     expectRolledBack(sandbox);
   });
 
   it("does not count a ready report from before the restart", () => {
     const sandbox = updateFrom(BEFORE);
+    const waits = recordSleeps(sandbox);
     // The control plane never hears from the new Agent: it still holds the old reports.
 
     const result = run(sandbox, ["--update", "--ready-timeout", "2"]);
@@ -762,6 +777,7 @@ describe("update health check", { timeout: 120_000 }, () => {
         `Profile ${SMALL} did not report ready within 2 seconds; it has not reported since the Agent restarted`,
       ),
     );
+    expect(waits()).toEqual(["sleep 2"]);
     expectRolledBack(sandbox);
   });
 
@@ -1025,7 +1041,7 @@ exec "$@"
     writeExecutable(path.join(bin, "sudo"), SYSTEMD_ROOT_SUDO_STUB);
     writeExecutable(path.join(bin, "systemctl"), statefulSystemctl(units));
     writeExecutable(path.join(bin, "uname"), UNAME_STUB);
-    const waits = recordSleeps(sandbox);
+    recordSleeps(sandbox);
 
     const base = `https://github.com/${CURRENT.repo}/releases/download/v${CURRENT.version}`;
     const agent = path.join(sandbox.fixtures, `infra-agent-${TARGET}`);
@@ -1062,7 +1078,6 @@ exec "$@"
         "erainfra-node",
       ),
       unitFile: (name: string) => path.join(sandbox.sudoRoot, "etc", "systemd", "system", name),
-      waits,
       isLive: (unit: string, state: "active" | "enabled") =>
         existsSync(path.join(units, `${unit}.${state}`)),
       serviceLog: () => readLog(path.join(sandbox.root, "service.log")).trimEnd().split("\n"),
@@ -1087,7 +1102,11 @@ exec "$@"
       "ExecStart=/usr/local/lib/erainfra/erainfra-node connect-convex --credential-file /etc/erainfra-node.credential --state-dir /var/lib/erainfra-node\n",
     );
     // The unit gets a second to fail before the script asks whether it is active.
-    expect(box.waits()).toEqual(["1"]);
+    expect(box.serviceLog().slice(-3)).toEqual([
+      "restart erainfra-node",
+      "sleep 1",
+      "is-active --quiet erainfra-node",
+    ]);
     expect(readFileSync(box.installedAgent, "utf8")).toBe(FAKE_AGENT);
     expect(statSync(box.installedAgent).mode & 0o777).toBe(0o755);
     expect(unit).toMatch(/^Environment=ERAINFRA_CONVEX_SITE=https:\/\/example\.convex\.site$/m);
