@@ -32,6 +32,9 @@ type fakeGitHub struct {
 	gate chan struct{}
 	// notOK makes the completion of this owner's log answer {"ok":false}.
 	notOK string
+	// slowSign holds the first signing of this owner's log until the caller
+	// gives up.
+	slowSign string
 	// putStatus answers the nth write of an owner's blob; zero stores it, and so
 	// does storedButLost, which answers 500 like a front end that lost the
 	// answer. A later write of a stored blob is a conflict, as in Azure.
@@ -114,6 +117,16 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case signStep, receiver + "GetJobLogsSignedBlobURL":
+		g.mu.Lock()
+		slow := owner == g.slowSign
+		if slow {
+			g.slowSign = ""
+		}
+		g.mu.Unlock()
+		if slow {
+			<-r.Context().Done()
+			return
+		}
 		g.record("sign " + owner)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"logs_url": g.server.URL + "/blob/" + owner + "?sig=secret", "blob_storage_type": g.storage, "soft_size_limit": "10",
@@ -355,6 +368,44 @@ func TestAnotherConflictIsNotAStoredLog(t *testing.T) {
 	}
 }
 
+// A signing request that times out does not use up the write's own time.
+func TestASlowSigningLeavesTheWriteItsAttempts(t *testing.T) {
+	github := newFakeGitHub(t)
+	github.slowSign = "s2"
+	github.putStatus = func(owner string, try int) int {
+		if owner == "s2" && try < attempts {
+			return http.StatusServiceUnavailable
+		}
+		return 0
+	}
+	runner, relay, lines := start(t, github)
+	relay.attemptTimeout = 200 * time.Millisecond
+	runner.upload("s1", "log")
+	runner.upload("s2", "log")
+	relay.Wait(t.Context())
+	if !slices.Contains(github.seen(), "done s2") || lines.String() != "" {
+		t.Errorf("events %v, logged %q", github.seen(), lines)
+	}
+}
+
+// Logs signed at the same time share the limit.
+func TestTheLimitHoldsForConcurrentSigning(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, relay, _ := start(t, github)
+	runner.upload("s1", "log")
+	relay.Wait(t.Context())
+	var signing sync.WaitGroup
+	for i := range maxLogs + 64 {
+		signing.Go(func() { runner.call(signStep, fmt.Sprintf("n%d", i)) })
+	}
+	signing.Wait()
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	if len(relay.logs) != maxLogs || len(relay.byOwner) != maxLogs {
+		t.Errorf("keeps %d logs and %d owners", len(relay.logs), len(relay.byOwner))
+	}
+}
+
 // A write that breaks off on its way to the relay can be sent again.
 func TestABrokenWriteCanBeSentAgain(t *testing.T) {
 	github := newFakeGitHub(t)
@@ -372,6 +423,10 @@ func TestABrokenWriteCanBeSentAgain(t *testing.T) {
 	}
 	if code, _ := runner.do(http.MethodPut, target, "whole", blockBlob()); code != http.StatusCreated {
 		t.Fatalf("the second write answered %d", code)
+	}
+	// The runner sends the same write again when it did not get the answer.
+	if code, _ := runner.do(http.MethodPut, target, "whole", blockBlob()); code != http.StatusCreated {
+		t.Errorf("a repeated write answered %d", code)
 	}
 	if code, _ := runner.do(http.MethodPut, target, "other", blockBlob()); code != http.StatusConflict {
 		t.Errorf("a write after the log was taken answered %d", code)
@@ -476,6 +531,10 @@ func TestALogThatCannotBeStoredIsReportedAndNotCompleted(t *testing.T) {
 	events := github.seen()
 	if slices.Contains(events, "done s2") || !slices.Contains(events, "done s3") {
 		t.Errorf("events %v", events)
+	}
+	// A completion the runner sends again must not reach GitHub without its log.
+	if code, _ := runner.call(stepDone, "s2"); code != http.StatusOK || slices.Contains(github.seen(), "done s2") {
+		t.Errorf("a repeated completion answered %d, events %v", code, github.seen())
 	}
 	if github.tries["s2"] != 1 {
 		t.Errorf("a refused write was tried %d times", github.tries["s2"])

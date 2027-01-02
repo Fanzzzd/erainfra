@@ -29,6 +29,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,6 +93,8 @@ type Config struct {
 type Relay struct {
 	config Config
 	slots  chan struct{}
+	// attemptTimeout is the constant, except in a test.
+	attemptTimeout time.Duration
 
 	mu      sync.Mutex
 	answer  map[string]any     // GitHub's first signed-URL answer
@@ -112,6 +115,9 @@ type upload struct {
 	signOnce sync.Once
 	signed   *url.URL
 	signErr  error
+
+	// sum is the content's checksum, set with written.
+	sum [sha256.Size]byte
 
 	// written is nil until the relay has the log's whole content, and never
 	// changes after that; Relay.mu guards it. It is closed when blob storage has
@@ -140,6 +146,9 @@ func New(config Config) (*Relay, error) {
 	return &Relay{
 		config:  config,
 		slots:   make(chan struct{}, parallelUploads),
+
+		attemptTimeout: attemptTimeout,
+
 		logs:    map[string]*upload{},
 		byOwner: map[string]*upload{},
 	}, nil
@@ -242,10 +251,21 @@ func ownerOf(body []byte) (string, bool) {
 // first answer is GitHub's own and is remembered: every step log gets the same
 // fields.
 func (l *Relay) serveSign(w http.ResponseWriter, r, forward *http.Request, body []byte, owner string, github http.Handler) {
+	id := rand.Text()
+	header := r.Header.Clone()
+	header.Del("Accept-Encoding")
+	log := &upload{id: id, signPath: r.URL.Path, signBody: body, header: header}
 	l.mu.Lock()
-	answer, full := l.answer, len(l.logs) >= maxLogs
-	earlier := l.byOwner[owner]
+	answer, earlier := l.answer, l.byOwner[owner]
 	taken := earlier != nil && earlier.written != nil
+	full := len(l.logs) >= maxLogs
+	if answer != nil && !full && !taken {
+		if earlier != nil {
+			// The runner asks for a new URL for each piece of a log.
+			delete(l.logs, earlier.id)
+		}
+		l.logs[id], l.byOwner[owner] = log, log
+	}
 	l.mu.Unlock()
 	if full || taken {
 		github.ServeHTTP(w, forward)
@@ -259,18 +279,6 @@ func (l *Relay) serveSign(w http.ResponseWriter, r, forward *http.Request, body 
 		l.learn(recorder)
 		return
 	}
-	id := rand.Text()
-	header := r.Header.Clone()
-	header.Del("Accept-Encoding")
-	log := &upload{id: id, signPath: r.URL.Path, signBody: body, header: header}
-	l.mu.Lock()
-	if earlier != nil {
-		// The runner asks for a new URL for each piece of a log.
-		delete(l.logs, earlier.id)
-	}
-	l.logs[id], l.byOwner[owner] = log, log
-	l.mu.Unlock()
-
 	local := make(map[string]any, len(answer))
 	for key, value := range answer {
 		local[key] = value
@@ -319,21 +327,24 @@ func (l *Relay) serveBlob(w http.ResponseWriter, r *http.Request, id string) {
 		http.Error(w, "log unreadable", http.StatusBadRequest)
 		return
 	}
-	if !l.take(log) {
-		// Azure's answer to a second write with "If-None-Match: *".
+	first, same := l.take(log, sha256.Sum256(content))
+	if !first {
 		l.release(size)
+	}
+	if !same {
+		// Azure's answer to a second write with "If-None-Match: *".
 		w.Header().Set("X-Ms-Error-Code", blobExists)
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	header, query := r.Header.Clone(), r.URL.Query()
-	go func() {
-		l.slots <- struct{}{}
-		defer func() { <-l.slots }()
-		l.settle(log, size, l.retry(func(ctx context.Context, again bool) (bool, error) {
-			return l.put(ctx, log, header, query, content, again)
-		}))
-	}()
+	if first {
+		header, query := r.Header.Clone(), r.URL.Query()
+		go func() {
+			l.slots <- struct{}{}
+			defer func() { <-l.slots }()
+			l.settle(log, size, l.store(log, header, query, content))
+		}()
+	}
 	// What Azure's client reads from a finished upload.
 	now := time.Now().UTC().Format(http.TimeFormat)
 	w.Header().Set("ETag", `"`+id+`"`)
@@ -361,16 +372,18 @@ func (l *Relay) release(size int) {
 	l.pending -= size
 }
 
-// take makes the relay responsible for a log's content, once.
-func (l *Relay) take(log *upload) bool {
+// take makes the relay responsible for a log's content, once. same reports
+// whether the log's content has this checksum: the runner repeats a write whose
+// answer it did not get.
+func (l *Relay) take(log *upload, sum [sha256.Size]byte) (first, same bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if log.written != nil {
-		return false
+		return false, log.sum == sum
 	}
-	log.written = make(chan struct{})
+	log.written, log.sum = make(chan struct{}), sum
 	l.owe()
-	return true
+	return true, true
 }
 
 // forget drops a log whose completion the relay has dealt with.
@@ -420,11 +433,13 @@ func (l *Relay) serveStepDone(w http.ResponseWriter, r, forward *http.Request, b
 	header.Del("Accept-Encoding")
 	go func() {
 		defer l.paid()
-		defer l.forget(owner, log)
 		<-log.written
 		if log.writeErr != nil {
+			// The log stays known, so a repeated completion does not reach GitHub
+			// without its blob.
 			return
 		}
+		defer l.forget(owner, log)
 		l.slots <- struct{}{}
 		defer func() { <-l.slots }()
 		err := l.retry(func(ctx context.Context, _ bool) (bool, error) {
@@ -495,12 +510,19 @@ func (l *Relay) call(ctx context.Context, path string, header http.Header, body 
 	return answer, true, err
 }
 
-// put writes a whole log to blob storage with the runner's own headers.
-func (l *Relay) put(ctx context.Context, log *upload, header http.Header, query url.Values, content []byte, again bool) (bool, error) {
+// store signs a whole log and writes it to blob storage.
+func (l *Relay) store(log *upload, header http.Header, query url.Values, content []byte) error {
 	signed, err := l.sign(log)
 	if err != nil {
-		return false, fmt.Errorf("sign: %w", err)
+		return fmt.Errorf("sign: %w", err)
 	}
+	return l.retry(func(ctx context.Context, again bool) (bool, error) {
+		return l.put(ctx, signed, header, query, content, again)
+	})
+}
+
+// put writes a whole log to blob storage once, with the runner's own headers.
+func (l *Relay) put(ctx context.Context, signed *url.URL, header http.Header, query url.Values, content []byte, again bool) (bool, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPut, blobURL(signed, query), bytes.NewReader(content))
 	if err != nil {
 		return false, errors.New("build the blob request")
@@ -574,7 +596,7 @@ func blobURL(signed *url.URL, operation url.Values) string {
 func (l *Relay) retry(attempt func(ctx context.Context, again bool) (retry bool, err error)) error {
 	wait := l.config.RetryWait
 	for try := 1; ; try++ {
-		ctx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), l.attemptTimeout)
 		retry, err := attempt(ctx, try > 1)
 		cancel()
 		if err == nil || !retry || try == attempts {

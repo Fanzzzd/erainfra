@@ -1324,7 +1324,7 @@ RC_LOG_RELAY=on
 `ERAINFRA_LOG_RELAY` is read too. The value is `on` or `off`, `1` or `0`, `true` or `false`.
 
 The runtime refuses to start with `RC_LOG_RELAY=on` and no `RC_CACHE_SERVICE_URL`. To roll back,
-unset it and restart the runtime. Guests claimed afterwards forward every log request unchanged.
+unset both names and restart the runtime. Guests claimed afterwards forward every log request unchanged.
 
 ### Limits
 
