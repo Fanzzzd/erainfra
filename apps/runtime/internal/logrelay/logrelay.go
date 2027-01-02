@@ -9,11 +9,11 @@
 // seconds after its work is done, and hold every job that needs it too.
 //
 // The guest already terminates TLS for GitHub's results host (package
-// cacheintercept). For a log the runner writes in one piece, the relay answers
-// each of the three requests at once and sends the real ones in the
-// background, several logs at a time. The runner sends the job's own log last.
-// Its completion is the barrier: the relay answers that request with GitHub's
-// answer, and only after every upload it still owes has ended or
+// cacheintercept). For a step log the runner writes in one piece, the relay
+// answers each of the three requests at once and sends the real ones in the
+// background, several logs at a time. The runner uploads the job's own log last,
+// to GitHub, without the relay. That log's completion is the barrier: the relay
+// lets it through only after every upload it still owes has ended or
 // barrierTimeout has passed. So a job GitHub shows as completed has its logs
 // stored, except a log that failed or was still stuck then, which the journal
 // names.
@@ -43,7 +43,6 @@ import (
 const (
 	receiver    = "/twirp/results.services.receiver.Receiver/"
 	signStep    = receiver + "GetStepLogsSignedBlobURL"
-	signJob     = receiver + "GetJobLogsSignedBlobURL"
 	stepDone    = receiver + "CreateStepLogsMetadata"
 	jobDone     = receiver + "CreateJobLogsMetadata"
 	localPrefix = "/_erainfra-log/"
@@ -67,7 +66,7 @@ const (
 	attempts       = 4
 	attemptTimeout = 30 * time.Second
 	// barrierTimeout is how long the job log's completion waits for the
-	// uploads before it. The runner gives up on a request after 100 seconds,
+	// step logs before it. The runner gives up on a request after 100 seconds,
 	// and a step log that is stuck must not cost the job its whole log.
 	barrierTimeout = 90 * time.Second
 )
@@ -119,6 +118,9 @@ type upload struct {
 	// the log or the relay gave up, which writeErr says.
 	written  chan struct{}
 	writeErr error
+	// completed is true once the runner has sent the log's completion. Relay.mu
+	// guards it.
+	completed bool
 }
 
 // New returns a Relay for one guest.
@@ -143,8 +145,9 @@ func New(config Config) (*Relay, error) {
 	}, nil
 }
 
-// Serve answers r when it is one of the runner's log requests, and reports
-// whether it did. github forwards a request unchanged.
+// Serve answers r when it is one of the runner's step log requests, and reports
+// whether it did. github forwards a request unchanged. The completion of the
+// job's own log is not answered here, only held back.
 func (l *Relay) Serve(w http.ResponseWriter, r *http.Request, github http.Handler) bool {
 	if id, ok := strings.CutPrefix(r.URL.Path, localPrefix); ok {
 		l.serveBlob(w, r, id)
@@ -158,11 +161,9 @@ func (l *Relay) Serve(w http.ResponseWriter, r *http.Request, github http.Handle
 		// The barrier. The runner reports the job's result after this answer.
 		ctx, cancel := context.WithTimeout(r.Context(), l.config.Barrier)
 		l.Wait(ctx)
-		if ctx.Err() != nil {
-			l.config.Logf("log relay: the job log completes before every step log reached GitHub")
-		}
 		cancel()
-	case signStep, signJob, stepDone:
+		return false
+	case signStep, stepDone:
 	default:
 		return false
 	}
@@ -173,23 +174,21 @@ func (l *Relay) Serve(w http.ResponseWriter, r *http.Request, github http.Handle
 	}
 	forward := r.Clone(r.Context())
 	forward.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
-	owner, ok := ownerOf(r.URL.Path, body)
+	owner, ok := ownerOf(body)
 	if !ok || len(body) > maxMessageBytes {
 		github.ServeHTTP(w, forward)
 		return true
 	}
-	switch r.URL.Path {
-	case signStep, signJob:
+	if r.URL.Path == signStep {
 		l.serveSign(w, r, forward, body, owner, github)
-	case stepDone:
+	} else {
 		l.serveStepDone(w, r, forward, body, owner, github)
-	case jobDone:
-		l.serveJobDone(w, forward, owner, github)
 	}
 	return true
 }
 
-// Wait returns when no upload is owed, or when ctx ends.
+// Wait returns when no upload is owed, or when ctx ends. It logs how many
+// requests are still owed then, because the guest may reset before they end.
 func (l *Relay) Wait(ctx context.Context) {
 	l.mu.Lock()
 	idle := l.idle
@@ -200,6 +199,12 @@ func (l *Relay) Wait(ctx context.Context) {
 	select {
 	case <-idle:
 	case <-ctx.Done():
+		l.mu.Lock()
+		owed := l.owed
+		l.mu.Unlock()
+		if owed > 0 {
+			l.config.Logf("log relay: stopped waiting for %d step log requests that have not reached GitHub", owed)
+		}
 	}
 }
 
@@ -221,29 +226,28 @@ func (l *Relay) paid() {
 
 // ownerOf names the log a message is about. The signing and the completing
 // message of one log carry the same backend IDs.
-func ownerOf(path string, body []byte) (string, bool) {
+func ownerOf(body []byte) (string, bool) {
 	var ids struct {
 		Run  string `json:"workflow_run_backend_id"`
 		Job  string `json:"workflow_job_run_backend_id"`
 		Step string `json:"step_backend_id"`
 	}
-	if json.Unmarshal(body, &ids) != nil || ids.Run == "" || ids.Job == "" {
+	if json.Unmarshal(body, &ids) != nil || ids.Run == "" || ids.Job == "" || ids.Step == "" {
 		return "", false
 	}
-	if path == signJob || path == jobDone {
-		return ids.Run + "/" + ids.Job, ids.Step == ""
-	}
-	return ids.Run + "/" + ids.Job + "/" + ids.Step, ids.Step != ""
+	return ids.Run + "/" + ids.Job + "/" + ids.Step, true
 }
 
 // serveSign gives the runner a URL on this relay instead of a signed one. The
-// first answer is GitHub's own and is remembered: both kinds of log get
-// the same fields.
+// first answer is GitHub's own and is remembered: every step log gets the same
+// fields.
 func (l *Relay) serveSign(w http.ResponseWriter, r, forward *http.Request, body []byte, owner string, github http.Handler) {
 	l.mu.Lock()
 	answer, full := l.answer, len(l.logs) >= maxLogs
+	earlier := l.byOwner[owner]
+	taken := earlier != nil && earlier.written != nil
 	l.mu.Unlock()
-	if full {
+	if full || taken {
 		github.ServeHTTP(w, forward)
 		return
 	}
@@ -260,6 +264,10 @@ func (l *Relay) serveSign(w http.ResponseWriter, r, forward *http.Request, body 
 	header.Del("Accept-Encoding")
 	log := &upload{id: id, signPath: r.URL.Path, signBody: body, header: header}
 	l.mu.Lock()
+	if earlier != nil {
+		// The runner asks for a new URL for each piece of a log.
+		delete(l.logs, earlier.id)
+	}
 	l.logs[id], l.byOwner[owner] = log, log
 	l.mu.Unlock()
 
@@ -391,12 +399,21 @@ func (l *Relay) serveStepDone(w http.ResponseWriter, r, forward *http.Request, b
 	l.mu.Lock()
 	log := l.byOwner[owner]
 	taken := log != nil && log.written != nil
-	if taken {
+	repeated := taken && log.completed
+	if taken && !repeated {
+		log.completed = true
 		l.owe()
 	}
 	l.mu.Unlock()
 	if !taken {
 		github.ServeHTTP(w, forward)
+		if log != nil {
+			l.forget(owner, log)
+		}
+		return
+	}
+	if repeated {
+		writeJSON(w, map[string]any{"ok": true})
 		return
 	}
 	header, path := r.Header.Clone(), r.URL.Path
@@ -428,32 +445,6 @@ func (l *Relay) serveStepDone(w http.ResponseWriter, r, forward *http.Request, b
 		}
 	}()
 	writeJSON(w, map[string]any{"ok": true})
-}
-
-// serveJobDone completes the job's own log, once Serve has waited for the
-// uploads. A log that is not in blob storage is not completed, which is what the
-// runner does when its own upload fails.
-func (l *Relay) serveJobDone(w http.ResponseWriter, forward *http.Request, owner string, github http.Handler) {
-	l.mu.Lock()
-	log := l.byOwner[owner]
-	var written chan struct{} // nil for a log the runner wrote itself
-	if log != nil {
-		written = log.written
-	}
-	l.mu.Unlock()
-	if written != nil {
-		stored := false
-		select {
-		case <-written:
-			stored = log.writeErr == nil
-		default:
-		}
-		if !stored {
-			http.Error(w, "the job log was not stored", http.StatusBadGateway)
-			return
-		}
-	}
-	github.ServeHTTP(w, forward)
 }
 
 // sign asks GitHub for the log's real URL, once.

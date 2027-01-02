@@ -44,8 +44,8 @@ The caches of `actions/cache`, `setup-node` and `setup-go` all take this path.
   cache failure makes the cache step warn; it does not fail the job.
 - **Passthrough.** The cache host also serves Artifacts v4 (`upload-artifact` and
   `download-artifact` v4+). The interceptor serves only the cache path, and the step log requests
-  when the log relay is on. Every other request, artifacts included, goes to GitHub with its method, path, query, headers and body unchanged, and
-  GitHub's reply comes back the same way.
+  when the log relay is on. Every other request, artifacts included, goes to GitHub with its
+  method, path, query, headers and body unchanged, and GitHub's reply comes back the same way.
 - **Coverage.** Every process on the guest is redirected, as any user. Docker containers have their
   own hosts file and an image does not trust the guest's CA, so a container is redirected only when
   it opts in. A buildx builder for `type=gha` adds one `driver-opts` line, and a `container:` job

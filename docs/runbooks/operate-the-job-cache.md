@@ -1306,10 +1306,10 @@ after its work is done. A job that `needs` it waits too, and so does the microVM
 
 The interceptor (§8) already terminates TLS for the host that takes these requests. With the relay
 on, it answers each of the three at once and sends the real ones in the background, up to eight
-requests at a time (`apps/runtime/internal/logrelay`). The runner sends the job's own log last. The
-relay completes that log only after every upload before it has ended, or after 90 seconds. So a job
-that GitHub shows as completed has its logs stored, except a log whose upload failed or was still
-stuck then. The guest journal names both cases.
+requests at a time (`apps/runtime/internal/logrelay`). The runner uploads the job's own log last, and
+the relay does not take that one. It only holds back that log's completion until every step log has
+ended, or for 90 seconds. So a job that GitHub shows as completed has its logs stored, except a log
+whose upload failed or was still stuck then. The guest journal reports both cases.
 
 ### Turn it on
 
@@ -1318,8 +1318,10 @@ Release whose guest carries the relay, then add the switch to `runner-center-run
 environment and restart the runtime:
 
 ```bash
-RC_LOG_RELAY=on      # also read as ERAINFRA_LOG_RELAY; on/off, 1/0, true/false
+RC_LOG_RELAY=on
 ```
+
+`ERAINFRA_LOG_RELAY` is read too. The value is `on` or `off`, `1` or `0`, `true` or `false`.
 
 The runtime refuses to start with `RC_LOG_RELAY=on` and no `RC_CACHE_SERVICE_URL`. To roll back,
 unset it and restart the runtime. Guests claimed afterwards forward every log request unchanged.
@@ -1327,7 +1329,7 @@ unset it and restart the runtime. Guests claimed afterwards forward every log re
 ### Limits
 
 - The first log of a job is forwarded unchanged, because the relay learns the shape of GitHub's
-  answer from it. If that first answer has an unknown shape, the relay forwards every log.
+  answer from it. It forwards every log until it gets an answer it knows.
 - A log over 1 MiB, and a log the runner writes in several pieces because its step runs long, is
   forwarded while the runner waits. The relay holds at most 32 MiB of log content in the guest's
   memory, and the requests of at most 256 logs that are not complete. Past either limit it forwards.
@@ -1338,6 +1340,6 @@ unset it and restart the runtime. Guests claimed afterwards forward every log re
 - The job log's completion waits at most 90 seconds for the uploads before it. A step log that takes
   longer can appear after the job completes, or not at all.
 - If the runner stops without sending the job's log, the guest waits up to 15 seconds for the
-  uploads before it resets.
+  uploads before it resets. It writes the number it gave up on to the journal.
 - If the interceptor stops during a job, a log it holds or has given a URL for can be lost. Later
   logs go to GitHub directly.

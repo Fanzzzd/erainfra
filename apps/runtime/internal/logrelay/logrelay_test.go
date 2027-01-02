@@ -28,7 +28,7 @@ type fakeGitHub struct {
 	blobs   map[string]string
 	headers map[string]http.Header
 	storage string
-	// gate holds every blob write while it is not nil.
+	// gate holds every step log's write while it is not nil.
 	gate chan struct{}
 	// notOK makes the completion of this owner's log answer {"ok":false}.
 	notOK string
@@ -61,7 +61,7 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		gate := g.gate
 		g.mu.Unlock()
-		if gate != nil {
+		if gate != nil && owner != "job" {
 			<-gate
 		}
 		if r.URL.Query().Get("sig") != "secret" {
@@ -113,7 +113,7 @@ func (g *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
-	case signStep, signJob:
+	case signStep, receiver + "GetJobLogsSignedBlobURL":
 		g.record("sign " + owner)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"logs_url": g.server.URL + "/blob/" + owner + "?sig=secret", "blob_storage_type": g.storage, "soft_size_limit": "10",
@@ -217,7 +217,7 @@ func (r *runner) sign(step string) string {
 	r.t.Helper()
 	path := signStep
 	if step == "" {
-		path = signJob
+		path = receiver + "GetJobLogsSignedBlobURL"
 	}
 	code, answer := r.call(path, step)
 	var fields map[string]string
@@ -281,7 +281,11 @@ func TestStepLogsDoNotHoldTheRunnerAndTheJobLogWaitsForThem(t *testing.T) {
 	close(gate)
 	<-finished
 
+	if !strings.HasPrefix(runner.sign(""), github.server.URL) {
+		t.Error("the relay took the job's own log")
+	}
 	events := github.seen()
+	events = events[:len(events)-1]
 	if last := events[len(events)-1]; last != "done job" {
 		t.Fatalf("last request was %q, want the job log's completion: %v", last, events)
 	}
@@ -383,6 +387,41 @@ type errorReader struct{}
 
 func (errorReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
+// A completion sent again while the log is on its way is answered, and GitHub
+// gets one.
+func TestARepeatedCompletionIsSentOnce(t *testing.T) {
+	github := newFakeGitHub(t)
+	runner, relay, _ := start(t, github)
+	runner.upload("s1", "log")
+	gate := make(chan struct{})
+	github.mu.Lock()
+	github.gate = gate
+	github.mu.Unlock()
+	runner.upload("s2", "log")
+	for range 3 {
+		if code, _ := runner.call(stepDone, "s2"); code != http.StatusOK {
+			t.Errorf("a repeated completion answered %d", code)
+		}
+	}
+	relay.mu.Lock()
+	owed := relay.owed
+	relay.mu.Unlock()
+	if owed != 2 {
+		t.Errorf("owes %d requests, want the write and one completion", owed)
+	}
+	close(gate)
+	relay.Wait(t.Context())
+	count := 0
+	for _, event := range github.seen() {
+		if event == "done s2" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("GitHub got %d completions", count)
+	}
+}
+
 func TestACompletionGitHubRefusesIsReported(t *testing.T) {
 	github := newFakeGitHub(t)
 	github.notOK = "s2"
@@ -424,7 +463,7 @@ func TestTheRelayForgetsFinishedLogsAndBoundsOpenOnes(t *testing.T) {
 func TestALogThatCannotBeStoredIsReportedAndNotCompleted(t *testing.T) {
 	github := newFakeGitHub(t)
 	github.putStatus = func(owner string, _ int) int {
-		if owner == "s2" || owner == "job" {
+		if owner == "s2" {
 			return http.StatusForbidden
 		}
 		return 0
@@ -433,14 +472,9 @@ func TestALogThatCannotBeStoredIsReportedAndNotCompleted(t *testing.T) {
 	runner.upload("s1", "log")
 	runner.upload("s2", "log")
 	runner.upload("s3", "log")
-	if code, _ := runner.do(http.MethodPut, runner.sign(""), "job", blockBlob()); code != http.StatusCreated {
-		t.Fatalf("job log write answered %d", code)
-	}
-	if code, _ := runner.call(jobDone, ""); code != http.StatusBadGateway {
-		t.Errorf("completion of a job log that was not stored answered %d", code)
-	}
+	runner.upload("", "job")
 	events := github.seen()
-	if slices.Contains(events, "done s2") || slices.Contains(events, "done job") || !slices.Contains(events, "done s3") {
+	if slices.Contains(events, "done s2") || !slices.Contains(events, "done s3") {
 		t.Errorf("events %v", events)
 	}
 	if github.tries["s2"] != 1 {
@@ -455,13 +489,14 @@ func TestALogThatCannotBeStoredIsReportedAndNotCompleted(t *testing.T) {
 // matters there, so the relay passes each piece on while the runner waits.
 func TestALogInPiecesGoesThroughInOrder(t *testing.T) {
 	github := newFakeGitHub(t)
-	runner, _, _ := start(t, github)
+	runner, relay, _ := start(t, github)
 	runner.upload("s1", "log")
 	target := runner.sign("s2")
 	if code, _ := runner.do(http.MethodPut, target, "", http.Header{"X-Ms-Blob-Type": {"AppendBlob"}}); code != http.StatusCreated {
 		t.Fatalf("create answered %d", code)
 	}
 	for _, piece := range []string{"a", "b", "c"} {
+		target = runner.sign("s2") // the runner asks again for each piece
 		if code, _ := runner.do(http.MethodPut, target+"&comp=appendblock", piece, http.Header{}); code != http.StatusCreated {
 			t.Fatalf("append answered %d", code)
 		}
@@ -469,10 +504,15 @@ func TestALogInPiecesGoesThroughInOrder(t *testing.T) {
 	if code, _ := runner.call(stepDone, "s2"); code != http.StatusOK {
 		t.Fatalf("completion answered %d", code)
 	}
-	want := []string{"sign s1", "blob s1", "done s1", "sign s2", "blob s2", "blob s2 appendblock", "blob s2 appendblock", "blob s2 appendblock", "done s2"}
+	want := []string{"sign s1", "blob s1", "done s1", "sign s2", "blob s2",
+		"sign s2", "blob s2 appendblock", "sign s2", "blob s2 appendblock", "sign s2", "blob s2 appendblock", "done s2"}
 	if got := github.seen(); !slices.Equal(got, want) {
 		t.Errorf("GitHub saw %v, want %v", got, want)
 	}
+	if relay.mu.Lock(); len(relay.logs) != 0 || len(relay.byOwner) != 0 {
+		t.Errorf("kept %d logs", len(relay.logs))
+	}
+	relay.mu.Unlock()
 	if github.blobs["s2"] != "abc" {
 		t.Errorf("stored %q", github.blobs["s2"])
 	}
@@ -559,7 +599,7 @@ func TestTheBarrierGivesUpOnAStuckStepLog(t *testing.T) {
 	if !slices.Contains(events, "done job") || slices.Contains(events, "done s2") {
 		t.Errorf("events %v", events)
 	}
-	if !strings.Contains(lines.String(), "before every step log reached GitHub") {
+	if !strings.Contains(lines.String(), "stopped waiting for 2 step log requests") {
 		t.Errorf("logged %q", lines)
 	}
 	close(release)
